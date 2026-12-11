@@ -4,10 +4,10 @@
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "dependencies": {
-    "preact": "^11.2.0"
+    "preact": "^11.3.0"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "playwright": "^1.65.1"
+    "playwright": "^1.65.2"
   }
 }
