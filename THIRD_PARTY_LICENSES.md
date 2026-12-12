@@ -74,7 +74,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## github.com/coder/websocket@v1.8.15
+## github.com/coder/websocket@v1.8.16
 
 ### LICENSE.txt
 
@@ -415,7 +415,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## golang.org/x/crypto@v0.59.0
+## golang.org/x/crypto@v0.60.0
 
 ### LICENSE
 
@@ -541,7 +541,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/net@v0.62.0
+## golang.org/x/net@v0.63.0
 
 ### LICENSE
 
@@ -1657,7 +1657,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## modernc.org/sqlite@v1.62.0
+## modernc.org/sqlite@v1.64.0
 
 ### AUTHORS
 
@@ -1672,8 +1672,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 # Please keep the list sorted.
 
+andig <cpuidle@gmail.com>
 Angus Dippenaar <angusdippenaar@gmail.com>
 Artyom Pervukhin <github@artyom.dev>
+Ashton Kinslow <github@ashtonkinslow.com>
 Chris Gianelloni <wolf31o2@blinklabs.io>
 Dan Kortschak <dan@kortschak.io>
 Dan Peterson <danp@danp.net>
@@ -1687,6 +1689,7 @@ Jan Mercl <0xjnml@gmail.com>
 Josh Bleecher Snyder <josharian@gmail.com>
 Josh Klein <josh.klein@outlook.com>
 Logan Snow <logansnow@protonmail.com>
+Michael Haddon <michael@politepixels.io>
 Michael Hoffmann <mhoffm@posteo.de>
 Michael Rykov <mrykov@gmail.com>
 Morgan Bazalgette <morgan@howl.moe>
@@ -3411,7 +3414,7 @@ SOFTWARE.
 
 ---
 
-## npm: preact@11.2.0
+## npm: preact@11.3.0
 
 ### LICENSE
 
