@@ -541,7 +541,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/net@v0.63.0
+## golang.org/x/net@v0.64.0
 
 ### LICENSE
 
