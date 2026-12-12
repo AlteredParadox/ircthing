@@ -20,6 +20,21 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # Indirect modules too: the default is direct-only, and x/net (indirect,
+    # but linked via net/http and idna) twice shipped fixable advisories
+    # that only govulncheck -mode=binary caught at release time.
+    allow:
+      - dependency-type: all
+    ignore:
+      # modernc.org/sqlite needs exactly the libc/memory/mathutil versions
+      # in its own go.mod; a mismatch can corrupt memory at runtime with no
+      # compile error. They move only when sqlite does.
+      - dependency-name: modernc.org/libc
+      - dependency-name: modernc.org/memory
+      - dependency-name: modernc.org/mathutil
+      # Pseudo-versioned snapshot pinned by golang.zx2c4.com/wireguard; it
+      # moves only with wireguard.
+      - dependency-name: gvisor.dev/gvisor
     groups:
       go:
         patterns:
