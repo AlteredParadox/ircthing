@@ -126,7 +126,7 @@ SOFTWARE.
 
 ---
 
-## github.com/google/btree@v1.1.2
+## github.com/google/btree@v1.1.3
 
 ### LICENSE
 
@@ -604,7 +604,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/sys@v0.50.0
+## golang.org/x/sys@v0.51.0
 
 ### LICENSE
 
@@ -730,7 +730,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/time@v0.7.0
+## golang.org/x/time@v0.16.0
 
 ### LICENSE
 
