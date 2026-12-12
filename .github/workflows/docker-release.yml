@@ -43,7 +43,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27'   # latest 1.27.x ≥ the go.mod toolchain floor
+          # Same as ci.yml: setup-go honours go.mod's `toolchain` line. A bare
+          # '1.27' takes whatever 1.27.x the runner has cached, which lagged
+          # the toolchain floor and failed go-version-gate on the v0.3.3 tag.
+          go-version-file: go.mod
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
