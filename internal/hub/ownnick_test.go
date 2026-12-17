@@ -76,3 +76,43 @@ func TestOwnNickChangeIsAnnounced(t *testing.T) {
 	recv(t, s, "history_changed", "event", "members_changed")
 	expectSilence(t, s)
 }
+
+// A live MODE on our own nick has no buffer to persist into; it is shown as
+// a server-buffer line instead of vanishing. Channel modes and other users'
+// modes are not announced this way.
+func TestOwnUserModeIsAnnounced(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+
+	ev := func(line string) irc.Event {
+		return irc.Event{
+			Network: "libera", Kind: irc.EventMessage,
+			Msg: ircv4.MustParseMessage(line), Time: time.Now(),
+		}
+	}
+
+	conn.ch <- ev(":AlteredParadox!u@h MODE alteredparadox :+i")
+	info := decode[ServerInfoData](t, recv(t, s, "server_info", "members_changed"))
+	if info.Network != "libera" || info.Text != "User mode AlteredParadox +i" {
+		t.Fatalf("server_info push = %+v", info)
+	}
+
+	// The reply to "/mode <ournick>" is forwarded too.
+	conn.ch <- ev(":srv 221 AlteredParadox +Zi")
+	if info := decode[ServerInfoData](t, recv(t, s, "server_info")); info.Text != "+Zi" {
+		t.Fatalf("221 push = %+v", info)
+	}
+
+	// A channel MODE stays a channel scrollback event, with no extra line.
+	conn.ch <- ev(":op!u@h MODE #go +m")
+	if got := decode[EventData](t, recv(t, s, "event", "members_changed")); got.Command != "MODE" || got.Buffer != "#go" {
+		t.Fatalf("channel MODE push = %+v", got)
+	}
+	expectSilence(t, s)
+}

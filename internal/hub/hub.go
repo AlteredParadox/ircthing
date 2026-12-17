@@ -539,8 +539,29 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		}
 		h.persistMembership(ctx, c, ev, replay, batch)
 		return nil
+	case "MODE":
+		if !replay {
+			h.announceOwnUserMode(c, ev)
+		}
 	}
 	return h.persistEvent(ctx, c, ev, replay, batch)
+}
+
+// announceOwnUserMode shows a live MODE on our own nick ("/mode <nick> +i",
+// or the modes the server sets at connect) as a server-buffer line. A user
+// MODE names no channel, so persistEvent files it nowhere; without this the
+// command succeeded silently. Channel MODEs are untouched (they persist to
+// the channel as before).
+func (h *Hub) announceOwnUserMode(c Conn, ev irc.Event) {
+	m := ev.Msg
+	nick := c.Nick()
+	if nick == "" || len(m.Params) < 2 || c.IsChannel(m.Param(0)) || c.Fold(m.Param(0)) != c.Fold(nick) {
+		return
+	}
+	h.broadcast(envelope("server_info", 0, ServerInfoData{
+		Network: ev.Network,
+		Text:    clampServerInfo("User mode " + nick + " " + strings.Join(m.Params[1:], " ")),
+	}))
 }
 
 // announceOwnNick tells every session when a live NICK renamed US. The
@@ -1210,6 +1231,7 @@ var serverInfoNumerics = map[string]bool{
 	"314": true, "369": true, // WHOWAS
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
+	"221": true,                                        // our user modes ("/mode <ournick>")
 	"324": true, "329": true, "367": true, "368": true, // MODE queries
 	"341": true, // INVITE ack
 }
