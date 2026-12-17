@@ -1268,6 +1268,23 @@ func (m *Manager) SendAll(msgs []*ircv4.Message) error {
 // connection and consumed by the next — the registered check and the
 // enqueue happen atomically with respect to disconnect and drain.
 func (m *Manager) sendAll(msgs []*ircv4.Message) error {
+	return m.sendAllChecked(msgs, false)
+}
+
+// ErrInsecure is returned by SendSecret when the connection the command
+// would go out on is not encrypted.
+var ErrInsecure = errors.New("irc: not sending a secret over an unencrypted connection")
+
+// SendSecret queues a command that carries a secret (REGISTER's password)
+// and refuses unless the connection it would go out on is encrypted. The
+// check is made under the lifecycle lock, together with the registered
+// check and the enqueue: a caller that looked at Secure() a moment ago may
+// have been looking at the previous connection.
+func (m *Manager) SendSecret(msg *ircv4.Message) error {
+	return m.sendAllChecked([]*ircv4.Message{msg}, true)
+}
+
+func (m *Manager) sendAllChecked(msgs []*ircv4.Message, secret bool) error {
 	limit := m.lineLen()
 	prefix := m.ownPrefixLen()
 	for _, msg := range msgs {
@@ -1295,6 +1312,9 @@ func (m *Manager) sendAll(msgs []*ircv4.Message) error {
 	defer m.sendMu.Unlock()
 	if !m.registered.Load() {
 		return ErrNotConnected
+	}
+	if secret && !m.secure.Load() {
+		return ErrInsecure
 	}
 	if cap(m.out)-len(m.out) < len(msgs) {
 		return ErrSendQueueFull

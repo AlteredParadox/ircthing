@@ -50,8 +50,10 @@ export function registrationStep(state, ev) {
 	return state;
 }
 
-// REGISTRATION_WAIT_MS is how long the dialog waits for the server's answer
-// (the hub holds the network's registration slot for 60 s).
+// REGISTRATION_WAIT_MS is how long the dialog waits for the server's answer.
+// (The hub keeps the network's one registration slot until the answer
+// arrives or the network reconnects; a retry before that is refused as
+// busy, with a message saying so.)
 export const REGISTRATION_WAIT_MS = 45000;
 
 // registrationTimeout is what the dialog falls back to when no answer came:

@@ -671,6 +671,14 @@ func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
 func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
 func (f *fakeConn) Secure() bool                { return !f.plaintext }
 
+// SendSecret mirrors the manager's: refused over plaintext, else a Send.
+func (f *fakeConn) SendSecret(m *ircv4.Message) error {
+	if f.plaintext {
+		return irc.ErrInsecure
+	}
+	return f.Send(m)
+}
+
 // ClientTagAllowed: every client-only tag except those in denyTags.
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
 
