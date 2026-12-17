@@ -1957,7 +1957,14 @@ func (m *Manager) readMessage(lc *liveConn) (*ircv4.Message, error) {
 			return nil, fmt.Errorf("ping timeout: no traffic for %s after keepalive PING", m.cfg.PingTimeout)
 		}
 		pinged = true
-		if err := lc.send([]*ircv4.Message{newMsg("PING", "keepalive")}); err != nil {
+		// On the urgent lane, like a PONG: PingTimeout is already running, so
+		// the probe must not sit behind throttled traffic. After a large
+		// multiline batch the flood bucket can be minutes in debt (the batch
+		// is charged, not paced — see writeBatchBody), and a PING queued on
+		// the internal lane would still be waiting when the timeout declared
+		// a healthy connection dead.
+		lc.sendUrgent(newMsg("PING", "keepalive"))
+		if err := context.Cause(lc.cctx); err != nil {
 			return nil, err
 		}
 	}

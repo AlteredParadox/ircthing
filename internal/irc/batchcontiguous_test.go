@@ -253,3 +253,46 @@ func TestWaitSlotServesUrgentLines(t *testing.T) {
 		t.Fatal("failed urgent write not reported")
 	}
 }
+
+// Our own keepalive PING goes out on the urgent lane. After a large batch
+// the flood bucket is far in debt and the throttled lanes do not move for
+// minutes; a probe queued there would still be waiting when PingTimeout —
+// which starts the moment it is queued — declared a healthy connection dead.
+func TestKeepalivePingUsesTheUrgentLane(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6667", Nick: "AlteredParadox", AllowPlaintext: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.PingInterval = 20 * time.Millisecond
+	m.cfg.PingTimeout = 300 * time.Millisecond
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	cctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	blr := newBoundedLineReader(client)
+	throttled := 0
+	lc := &liveConn{
+		conn: client, cctx: cctx, r: ircv4.NewReader(blr), blr: blr,
+		urgent:   make(chan *ircv4.Message, 8),
+		internal: make(chan *ircv4.Message, 8),
+		send: func(msgs []*ircv4.Message) error {
+			throttled += len(msgs)
+			return nil
+		},
+	}
+	// The server says nothing until it sees the probe, then answers it.
+	go func() {
+		probe := <-lc.urgent
+		if probe.Command == "PING" {
+			server.Write([]byte(":srv PONG srv :keepalive\r\n"))
+		}
+	}()
+	in, err := m.readMessage(lc)
+	if err != nil || in.Command != "PONG" {
+		t.Fatalf("readMessage = %v, %v; want the PONG that answers our probe", in, err)
+	}
+	if throttled != 0 || len(lc.internal) != 0 {
+		t.Fatalf("the keepalive went through a throttled lane (%d sent, %d queued)", throttled, len(lc.internal))
+	}
+}

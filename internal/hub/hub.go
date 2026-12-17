@@ -1883,10 +1883,11 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
 		h.markJoinHistoryRead(ctx, c, b)
 	}
-	if b.kind == histDiscover {
+	if b.kind == histDiscover || b.kind == histReopen {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
 		h.resolveDiscovery(ctx, c, b.target, true)
+		h.fetchDiscoveredMarker(ctx, c, b.target)
 	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
@@ -1896,7 +1897,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if b.kind == histAfter && moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if (b.kind == histAfter || b.kind == histReopen) && moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
 		// Only a resume (AFTER) page is followed forward. A LATEST page is
 		// already the newest there is; what lies before it is fetched on
 		// request (see fetchOlder).
