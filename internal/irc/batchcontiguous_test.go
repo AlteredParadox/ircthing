@@ -39,7 +39,7 @@ func TestManagerMultilineBatchIsContiguous(t *testing.T) {
 	}
 	conns := listen(t, ln)
 	cfg := testCfg(ln.Addr().String())
-	const interval = 150 * time.Millisecond
+	const interval = 300 * time.Millisecond
 	cfg.SendBurst, cfg.SendInterval = 1, interval
 	m := startManager(t, cfg)
 	s := accept(t, conns)
