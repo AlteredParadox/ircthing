@@ -261,7 +261,10 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 	// Own messages can be deleted, and so can anyone's while we hold status
 	// in the channel (message-redaction: "clients SHOULD allow users to
 	// attempt to delete any message"). The server decides authorization.
-	const canRedact = (self || canModerate) && ev.msgid && onRedact;
+	// Not on a +channel-context row: it was sent privately, so a REDACT
+	// naming the channel it is shown in is the wrong request, and status in
+	// that channel gives no say over a private message.
+	const canRedact = (self || canModerate) && ev.msgid && onRedact && !r.private;
 	// Actions show "*" in the nick column (the sender leads the body); a
 	// real nick can carry a user-chosen separator ("AlteredParadox:").
 	const isAction = r.kind === "action";
