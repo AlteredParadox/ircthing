@@ -1088,7 +1088,11 @@ export function App() {
 		});
 
 		on("state", (d) => {
-			setNetworks((n) => ({ ...n, [d.network]: { ...n[d.network], state: d.state } }));
+			// `nick` rides along only when our own nick just changed.
+			setNetworks((n) => ({
+				...n,
+				[d.network]: { ...n[d.network], state: d.state, ...(d.nick ? { nick: d.nick } : {}) },
+			}));
 			// A (re)registered network's ISUPPORT (chantypes, nick) lands
 			// just after 001; refresh the buffer list once it settles.
 			if (d.state === "registered") {

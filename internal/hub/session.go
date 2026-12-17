@@ -344,9 +344,11 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 		return
 	}
 	if isServerBuffer(d.Target) {
-		// The synthetic server buffer is read-only; a PRIVMSG * would leak the
-		// placeholder name onto the wire.
-		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer is read-only"))
+		// The synthetic server buffer is not an IRC target: it accepts
+		// commands (the "command" request), never messages — a PRIVMSG * would
+		// leak the placeholder name onto the wire. The client refuses plain
+		// text there itself; this is the backstop.
+		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer takes commands only"))
 		return
 	}
 	conn, ok := s.conn(env.Seq, d.Network)
@@ -460,6 +462,9 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	}
 	s.hub.bufferMutationMu.Lock()
 	defer s.hub.bufferMutationMu.Unlock()
+	// What we say to services is not kept (services.go) — the same body the
+	// echo/replay path stores, so the two still dedup.
+	text = servicesText(target, text)
 	// The target is client-supplied: file under the canonical stored
 	// spelling (atomically, so "/msg #Go" cannot race the event
 	// consumer into a second buffer next to #go). Strip a leading STATUSMSG

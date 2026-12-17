@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { groupMembers, parseInput } from "../src/irc.js";
+import { COMMANDS, groupMembers, parseInput, SERVER_BUFFER, SERVER_BUFFER_HINT } from "../src/irc.js";
 
 test("parseInput", () => {
 	const cases = [
@@ -77,6 +77,40 @@ test("parseInput /part in a query errors without an explicit channel", () => {
 
 test("parseInput /topic outside a channel errors", () => {
 	is(parseInput("/topic something", "alice").type, "error");
+});
+
+test("parseInput in the server buffer takes commands, not text", () => {
+	// Commands that name their own target work exactly as elsewhere.
+	eq(parseInput("/nick newnick", SERVER_BUFFER), { type: "cmd", command: "NICK", params: ["newnick"] });
+	eq(
+		parseInput("/msg NickServ identify hunter2", SERVER_BUFFER),
+		{ type: "msg", target: "NickServ", text: "identify hunter2" },
+	);
+	eq(
+		parseInput("/join #go", SERVER_BUFFER),
+		{ type: "cmd", command: "JOIN", params: ["#go"], switchTo: "#go" },
+	);
+	eq(parseInput("/mode me +i", SERVER_BUFFER), { type: "cmd", command: "MODE", params: ["me", "+i"] });
+	// Plain text, an escaped slash and /me have no target here.
+	for (const text of ["hello", "//not a command", "/me waves"]) {
+		eq(parseInput(text, SERVER_BUFFER), { type: "error", message: SERVER_BUFFER_HINT }, text);
+	}
+});
+
+test("parseInput never puts the server-buffer placeholder on the wire", () => {
+	// Every command, with no arguments and with arguments that name no
+	// target: whatever defaults to "the current buffer" must error in the
+	// server buffer rather than emit "*" as a target or parameter.
+	const args = ["", "+i", "someone", "some words here", "someone some words"];
+	for (const cmd of COMMANDS) {
+		for (const a of args) {
+			const line = a ? `/${cmd} ${a}` : `/${cmd}`;
+			const got = parseInput(line, SERVER_BUFFER);
+			is(got.type === "text", false, `${line}: sent as text`);
+			is(got.target === SERVER_BUFFER, false, `${line}: target is the placeholder`);
+			is((got.params || []).includes(SERVER_BUFFER), false, `${line}: ${JSON.stringify(got)}`);
+		}
+	}
 });
 
 test("groupMembers", () => {

@@ -569,6 +569,21 @@ export function rankBuffers(buffers, query) {
 //   { type: "cmd", command, params, switchTo? }
 //   { type: "error", message }
 export function parseInput(input, buffer, chantypes) {
+	const p = parseComposerLine(input, buffer, chantypes);
+	// The server buffer is not an IRC target, so it takes commands only:
+	// plain text (and /me, which is text) has nowhere to go, and sending it
+	// would put a literal "PRIVMSG *" on the wire.
+	if (buffer === SERVER_BUFFER && p.type === "text") {
+		return { type: "error", message: SERVER_BUFFER_HINT };
+	}
+	return p;
+}
+
+// SERVER_BUFFER_HINT is the error for plain text typed into the server buffer.
+export const SERVER_BUFFER_HINT =
+	"this buffer takes commands only — try /msg NickServ help, /nick <newnick> or /join <channel>";
+
+function parseComposerLine(input, buffer, chantypes) {
 	if (!input.startsWith("/")) return { type: "text", text: input };
 	if (input.startsWith("//")) return { type: "text", text: input.slice(1) };
 	const err = (message) => ({ type: "error", message });
@@ -584,6 +599,34 @@ export function parseInput(input, buffer, chantypes) {
 	// `/__proto__` selected an object and then threw when invoked.
 	const parse = Object.hasOwn(CMD_PARSERS, cmd) ? CMD_PARSERS[cmd] : null;
 	return parse ? parse(rest, buffer, chantypes, err) : err("unknown command /" + cmd);
+}
+
+// servicesTarget mirrors the hub's rule (internal/hub/services.go): a
+// message target that names a services bot — an explicit list of names,
+// with or without "@server", and the "Q@…" / "X@…" forms.
+const SERVICES_NAMES = new Set([
+	"nickserv", "chanserv", "authserv", "userserv", "saslserv", "operserv",
+	"memoserv", "hostserv", "botserv", "groupserv", "helpserv", "infoserv",
+]);
+export function servicesTarget(target) {
+	const [name, server] = (target || "").toLowerCase().split("@");
+	if (SERVICES_NAMES.has(name)) return true;
+	return !!server && (name === "q" || name === "x");
+}
+
+// sensitiveInput reports whether a composer line is SENT to services —
+// where passwords are typed ("/msg NickServ IDENTIFY …") — and so must not
+// be kept for Up/Down recall. It goes by where the line ends up: /msg,
+// /query and /notice by the target they name; everything that is sent to
+// the current buffer (plain text, "//text", /me) by that buffer. Other
+// commands go nowhere near services. The hub does not store such messages
+// either.
+export function sensitiveInput(text, buffer) {
+	if (!text) return false;
+	const m = /^\/(msg|query|notice)\s+(\S+)/i.exec(text);
+	if (m) return servicesTarget(m[2]);
+	const toBuffer = !text.startsWith("/") || text.startsWith("//") || /^\/me(\s|$)/i.test(text);
+	return toBuffer && servicesTarget(buffer);
 }
 
 // One parser per command, uniform (rest, buffer, chantypes, err)
@@ -689,6 +732,9 @@ function parseModeCmd(rest, buffer, _ct, err) {
 	const parts = rest ? rest.split(/\s+/) : [];
 	let target = buffer;
 	if (parts.length && !/^[+-]/.test(parts[0])) target = parts.shift();
+	// The server buffer has no target to default to ("MODE *" would leak the
+	// placeholder onto the wire).
+	if (target === SERVER_BUFFER) return err("usage: /mode <nick|channel> [modes]");
 	if (parts.length > 5) return err("/mode: too many parameters");
 	return { type: "cmd", command: "MODE", params: [target, ...parts] };
 }
