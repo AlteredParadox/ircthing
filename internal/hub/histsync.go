@@ -30,16 +30,20 @@ import (
 // Chathistory request bookkeeping (draft/chathistory,
 // https://ircv3.net/specs/extensions/chathistory, fetched 2026-12-17).
 //
-// We issue four kinds of CHATHISTORY request and each reply batch has to be
-// finished differently, but a reply does not say which request it answers
+// We issue several kinds of CHATHISTORY request and each reply batch has to
+// be finished differently, but a reply does not say which request it answers
 // (labeled-response would, where offered; this works everywhere). A server
 // answers the commands of one connection in order, so per target the oldest
 // outstanding request is the one the next batch — or FAIL — for that target
-// belongs to: a FIFO of kinds per folded target. Should the two ever fall
-// out of step (a request the server silently drops), the worst case is a
-// batch finished as the wrong kind — a resume page not followed up, or a
-// history_changed instead of history_older — and the state is discarded
-// with the connection.
+// belongs to: a FIFO of kinds per folded target.
+//
+// That only holds if the FIFO is in WIRE order, and requests come from two
+// goroutines (the hub loop, and sessions asking for older history). So
+// recording a kind and enqueueing its command are one step under
+// h.histSendMu (see sendHistory); Conn's request methods never block.
+// Should the two still fall out of step (a request the server silently
+// drops), the worst case is a batch finished as the wrong kind, and the
+// state is discarded with the connection.
 
 // histKind is what a CHATHISTORY reply batch answers.
 type histKind uint8
@@ -49,9 +53,13 @@ const (
 	// forward until the gap is closed. Also the kind of a batch nobody
 	// asked for.
 	histAfter histKind = iota
-	// histLatest is the newest page of a target we held nothing of
-	// (LATEST *): a first join, or a conversation found via TARGETS.
+	// histLatest is the newest page of a channel we held nothing of
+	// (LATEST *), fetched on a first join.
 	histLatest
+	// histDiscover is the newest page of a conversation TARGETS told us
+	// about and we hold no buffer for (LATEST *). Finished like histLatest,
+	// and its completion is what lets the TARGETS watermark move past it.
+	histDiscover
 	// histBefore is a page older than everything stored (BEFORE <oldest
 	// stored>), fetched when the user asks for it.
 	histBefore
@@ -63,33 +71,53 @@ const (
 	// maxPendingPerTarget bounds one target's FIFO; real use is one or two.
 	maxPendingPerTarget = 8
 	// maxTargetDiscoveries bounds how many unknown conversations one
-	// TARGETS reply may open (one LATEST request and one new buffer each).
-	maxTargetDiscoveries = 50
+	// TARGETS round may open (one LATEST request and one new buffer each).
+	// Not below the largest page a reply can have (100), so the bound only
+	// bites on a server that ignores our limit; what it skips holds the
+	// watermark back rather than being lost.
+	maxTargetDiscoveries = 100
 	// targetsLookback is the TARGETS window on a network we have never
-	// asked before; targetsOverlap re-covers the end of the previous window
-	// to absorb clock skew between us and the server.
+	// asked before.
 	targetsLookback = 7 * 24 * time.Hour
-	targetsOverlap  = 2 * time.Minute
+	// beforeBusyTTL is how long a BEFORE may stay "in flight" without a
+	// reply before another may be sent. Without it a request the server
+	// never answers (or fails without naming the target) would leave "load
+	// older history" acknowledged but dead until the next reconnect.
+	beforeBusyTTL = 30 * time.Second
 )
 
 // histSync is one network's connection-scoped chathistory bookkeeping,
 // reset on every new connection. Guarded by h.mu.
 type histSync struct {
-	// endTagSeen records that this server has sent draft/chathistory-end at
-	// least once on this connection. From then on the tag — not whether a
-	// page came back full — says whether more history follows (see
-	// moreHistory).
-	endTagSeen bool
 	// pending is the per-target FIFO of outstanding request kinds.
 	pending map[string][]histKind
-	// beforeBusy marks targets with a BEFORE in flight; beforeDone those the
-	// server has nothing older for (an empty or end-tagged reply, or a FAIL).
-	beforeBusy map[string]bool
+	// beforeBusy records when a BEFORE for a target was sent and is still
+	// unanswered; beforeDone the targets the server has nothing older for
+	// (an empty or end-tagged reply, or a FAIL naming it).
+	beforeBusy map[string]time.Time
 	beforeDone map[string]bool
-	// targetsUntil is the upper bound (unix ms) of the outstanding TARGETS
-	// request, 0 when none; discovered counts the conversations it opened.
-	targetsUntil int64
-	discovered   int
+	// targets is the TARGETS round in progress, nil when there is none.
+	targets *targetsRound
+}
+
+// targetsRound tracks one CHATHISTORY TARGETS request until its watermark
+// can be saved: the reply batch has closed AND every conversation it made us
+// fetch has arrived. The watermark is in the SERVER's clock — the target
+// times it sent — so no allowance for skew between us and it is needed.
+type targetsRound struct {
+	closed bool // the draft/chathistory-targets batch has ended
+	// maxDone is the newest target time among targets dealt with: ones we
+	// already hold, ones that need nothing (channels, ourselves), and
+	// discoveries whose page has arrived.
+	maxDone int64
+	// minOpen is the oldest target time among targets NOT dealt with — a
+	// discovery that could not be queued or was over the bound; 0 if none.
+	// The watermark must stay below it, or that conversation would fall
+	// out of every later window without ever having been fetched.
+	minOpen int64
+	// fetching holds discoveries in flight: folded target -> its time.
+	fetching map[string]int64
+	started  int // discoveries started this round
 }
 
 // histStateLocked returns the network's bookkeeping, creating it. Caller
@@ -99,7 +127,7 @@ func (h *Hub) histStateLocked(network string) *histSync {
 	if hs == nil {
 		hs = &histSync{
 			pending:    make(map[string][]histKind),
-			beforeBusy: make(map[string]bool),
+			beforeBusy: make(map[string]time.Time),
 			beforeDone: make(map[string]bool),
 		}
 		h.histSync[network] = hs
@@ -113,57 +141,20 @@ func (h *Hub) clearHistSync(network string) {
 	h.mu.Unlock()
 }
 
-// noteHistEndTag records that the server uses draft/chathistory-end.
-func (h *Hub) noteHistEndTag(network string) {
-	h.mu.Lock()
-	h.histStateLocked(network).endTagSeen = true
-	h.mu.Unlock()
-}
-
-func (h *Hub) histEndTagSeen(network string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	hs := h.histSync[network]
-	return hs != nil && hs.endTagSeen
-}
-
-// moreHistory decides whether a finished replay batch may be followed by
-// more history. The spec (2026-05): servers "MAY return more or fewer
-// [messages than the limit] due to implementation constraints. The
-// draft/chathistory-end tag indicates whether more messages are available."
-//
-//   - The batch carried the tag: no.
-//   - This server is known to send the tag (seen earlier on this
-//     connection) and did not: yes, whatever the page size, as long as the
-//     page was not empty — a short page is then just a short page.
-//   - Otherwise the pre-tag heuristic: only a full page suggests more.
-//     Paging "until empty" instead would cost a tag-less server one extra
-//     request per target on every reconnect.
-func (h *Hub) moreHistory(network string, b *histBatch, pageSize int) bool {
-	switch {
-	case b.end:
-		return false
-	case h.histEndTagSeen(network):
-		return b.count > 0
-	default:
-		return b.count >= pageSize
-	}
-}
-
-// expectHistory records an outstanding request BEFORE it is sent (the reply
-// is consumed on another goroutine when a session issued the request, and
-// must not find the FIFO empty); unexpectHistory takes it back when the
-// send failed. Both bound the bookkeeping: a target or FIFO over the cap is
-// simply not tracked, and its batch then closes as a plain resume page.
-func (h *Hub) expectHistory(network, folded string, kind histKind) {
+// expectHistory records an outstanding request; unexpectHistory takes it
+// back when the send failed. Both bound the bookkeeping: expectHistory
+// reports false for a target or FIFO over the cap, and the request is then
+// not sent at all — a reply we could not attribute is worse than no request.
+func (h *Hub) expectHistory(network, folded string, kind histKind) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	hs := h.histStateLocked(network)
 	q, known := hs.pending[folded]
 	if (!known && len(hs.pending) >= maxBackfillTargets) || len(q) >= maxPendingPerTarget {
-		return
+		return false
 	}
 	hs.pending[folded] = append(q, kind)
+	return true
 }
 
 func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
@@ -207,22 +198,31 @@ func (h *Hub) claimHistory(network, folded string) histKind {
 	return kind
 }
 
-// requestAfter resumes target after the given point; requestLatest fetches
-// the newest page of a target we hold nothing of.
-func (h *Hub) requestAfter(c Conn, target string, sinceMs int64, msgid string) {
+// sendHistory records a request's kind and enqueues it as ONE step, so the
+// FIFO order is the wire order whichever goroutine sends. It reports whether
+// the request went out; if not, nothing stays recorded.
+func (h *Hub) sendHistory(c Conn, target string, kind histKind, send func() bool) bool {
 	folded := c.Fold(target)
-	h.expectHistory(c.Name(), folded, histAfter)
-	if !c.RequestChatHistory(target, sinceMs, msgid) {
-		h.unexpectHistory(c.Name(), folded, histAfter)
+	h.histSendMu.Lock()
+	defer h.histSendMu.Unlock()
+	if !h.expectHistory(c.Name(), folded, kind) {
+		return false
 	}
+	if !send() {
+		h.unexpectHistory(c.Name(), folded, kind)
+		return false
+	}
+	return true
+}
+
+// requestAfter resumes target after the given point; requestLatest fetches
+// the newest page of a channel we hold nothing of.
+func (h *Hub) requestAfter(c Conn, target string, sinceMs int64, msgid string) {
+	h.sendHistory(c, target, histAfter, func() bool { return c.RequestChatHistory(target, sinceMs, msgid) })
 }
 
 func (h *Hub) requestLatest(c Conn, target string) {
-	folded := c.Fold(target)
-	h.expectHistory(c.Name(), folded, histLatest)
-	if !c.RequestHistoryLatest(target) {
-		h.unexpectHistory(c.Name(), folded, histLatest)
-	}
+	h.sendHistory(c, target, histLatest, func() bool { return c.RequestHistoryLatest(target) })
 }
 
 // markJoinHistoryRead keeps the page fetched on a first join from showing
@@ -249,70 +249,142 @@ func (h *Hub) markJoinHistoryRead(ctx context.Context, c Conn, b *histBatch) {
 	}
 }
 
-// targetsSettingKey is where a network's TARGETS watermark is kept: the
-// upper bound (unix ms) of the last window the server answered for.
+// targetsSettingKey is where a network's TARGETS watermark is kept: a
+// server-clock time (unix ms) up to which every conversation the server
+// listed has been dealt with.
 func targetsSettingKey(network string) string { return "chathistory_targets_until:" + network }
 
+func (h *Hub) targetsWatermark(ctx context.Context, network string) int64 {
+	v, err := h.store.Setting(ctx, targetsSettingKey(network))
+	if err != nil || v == "" {
+		return 0
+	}
+	ms, perr := strconv.ParseInt(v, 10, 64)
+	if perr != nil || ms < 0 {
+		return 0
+	}
+	return ms
+}
+
+// raiseTargetsWatermark moves the watermark forward to ms; it never moves
+// it back.
+func (h *Hub) raiseTargetsWatermark(ctx context.Context, network string, ms int64) {
+	if ms <= 0 || ms <= h.targetsWatermark(ctx, network) {
+		return
+	}
+	if err := h.store.SetSetting(ctx, targetsSettingKey(network), strconv.FormatInt(ms, 10)); err != nil {
+		log.Printf("irc[%s]: saving the chathistory TARGETS watermark: %v", network, err)
+	}
+}
+
+// purgedWatermark returns the time of the newest stored message of a query
+// buffer about to be closed with purge (0 otherwise). After the purge the
+// TARGETS watermark is raised to it: the user has seen and dismissed that
+// conversation, so only something said AFTER it should bring it back.
+// Without this the next TARGETS reply would list it, find no buffer, and
+// re-open it on every reconnect. Raising is safe: everything up to a message
+// we received live was either delivered live too or dealt with by the
+// TARGETS round at registration.
+func (h *Hub) purgedWatermark(ctx context.Context, network, buffer string, purge bool, fold func(string) string) int64 {
+	if !purge || isServerBuffer(buffer) {
+		return 0
+	}
+	if c := h.network(network); c != nil && c.IsChannel(buffer) {
+		return 0
+	}
+	ts, _ := h.lastStored(ctx, network, h.store.CanonicalBuffer(ctx, network, buffer, fold))
+	return ts
+}
+
 // requestTargets asks, once per registration, which targets have history
-// newer than the last window we asked about. The window starts at a
-// PERSISTED watermark rather than at the newest stored message: a query the
-// user closed (purging its rows) would otherwise fall back inside the window
-// and be re-opened by every reconnect.
+// newer than the watermark — conversations we hold no buffer for, such as a
+// direct message from someone new while we were away. The window's end is
+// set generously in OUR clock (a selector is required); the watermark that
+// comes out of it is taken from the server's own target times.
 func (h *Hub) requestTargets(ctx context.Context, c Conn) {
 	if !c.CapEnabled("draft/chathistory") {
 		return
 	}
-	now := time.Now().UnixMilli()
-	from := now - targetsLookback.Milliseconds()
-	if v, err := h.store.Setting(ctx, targetsSettingKey(c.Name())); err == nil && v != "" {
-		if ms, perr := strconv.ParseInt(v, 10, 64); perr == nil && ms > 0 && ms <= now {
-			from = ms - targetsOverlap.Milliseconds()
-		}
+	now := time.Now()
+	from := h.targetsWatermark(ctx, c.Name())
+	if from == 0 || from > now.Add(serverTimeSkew).UnixMilli() {
+		from = now.Add(-targetsLookback).UnixMilli()
 	}
+	h.histSendMu.Lock()
+	defer h.histSendMu.Unlock()
 	h.mu.Lock()
 	hs := h.histStateLocked(c.Name())
-	hs.targetsUntil, hs.discovered = now, 0
+	hs.targets = &targetsRound{fetching: make(map[string]int64)}
 	h.mu.Unlock()
-	if !c.RequestHistoryTargets(from, now) {
+	if !c.RequestHistoryTargets(from, now.Add(serverTimeSkew).UnixMilli()) {
 		h.mu.Lock()
-		hs.targetsUntil = 0
+		hs.targets = nil
 		h.mu.Unlock()
 	}
 }
 
-// onHistoryTarget handles one "CHATHISTORY TARGETS <name> <time>" line: a
-// correspondent we hold no buffer for gets its latest page fetched, which
-// creates the query buffer through the ordinary replay path. Channels are
-// left to their JOIN, and a target we already hold was resumed by backfill.
-func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event, b *histBatch) {
+// onHistoryTarget handles one "CHATHISTORY TARGETS <name> <time>" line.
+// Most targets need nothing: channels resume on their JOIN, a conversation
+// we hold was resumed by backfill, our own nick is not a conversation. A
+// correspondent we hold no buffer for is a discovery: its latest page is
+// fetched, which creates the query buffer through the ordinary replay path.
+func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 	if ev.Msg.Param(0) != "TARGETS" {
 		return
 	}
-	b.count++
-	if t, err := time.Parse(time.RFC3339Nano, ev.Msg.Param(2)); err == nil {
-		if ms := t.UnixMilli(); ms > b.lastTS {
-			b.lastTS = ms // newest target time seen, see finishTargets
+	t, err := time.Parse(time.RFC3339Nano, ev.Msg.Param(2))
+	if err != nil {
+		return // no usable time: it can neither be fetched for nor counted
+	}
+	ms := t.UnixMilli()
+	name := clampDetach(ev.Msg.Param(1))
+	needsFetch := plainNick(name) && !c.IsChannel(name) && !isServerBuffer(name) && c.Fold(name) != c.Fold(c.Nick())
+	if needsFetch {
+		if _, known, ferr := h.store.FindBuffer(ctx, ev.Network, name, c.Fold); ferr != nil || known {
+			needsFetch = false
 		}
 	}
-	name := clampDetach(ev.Msg.Param(1))
-	if !plainNick(name) || c.IsChannel(name) || isServerBuffer(name) || c.Fold(name) == c.Fold(c.Nick()) {
+	if !needsFetch {
+		h.noteTarget(ev.Network, ms, true)
 		return
 	}
-	if _, known, err := h.store.FindBuffer(ctx, ev.Network, name, c.Fold); err != nil || known {
-		return
-	}
-	if h.recentlyClosed(ev.Network, c.Fold(name)) {
-		return
-	}
+	folded := c.Fold(name)
 	h.mu.Lock()
-	hs := h.histStateLocked(ev.Network)
-	allowed := hs.discovered < maxTargetDiscoveries
-	if allowed {
-		hs.discovered++
+	round := h.histStateLocked(ev.Network).targets
+	room := round != nil && round.started < maxTargetDiscoveries
+	if room {
+		round.started++
+		round.fetching[folded] = ms
 	}
 	h.mu.Unlock()
-	if allowed {
-		h.requestLatest(c, name)
+	if round == nil {
+		return // a targets batch we did not ask for
+	}
+	if room && h.sendHistory(c, name, histDiscover, func() bool { return c.RequestHistoryLatest(name) }) {
+		return
+	}
+	// Over the bound, or it could not be queued: not fetched, so the
+	// watermark has to stay below it.
+	h.mu.Lock()
+	delete(round.fetching, folded)
+	h.mu.Unlock()
+	h.noteTarget(ev.Network, ms, false)
+}
+
+// noteTarget records a target of the current round as dealt with (done) or
+// as left open.
+func (h *Hub) noteTarget(network string, ms int64, done bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	hs := h.histSync[network]
+	if hs == nil || hs.targets == nil {
+		return
+	}
+	round := hs.targets
+	if done {
+		round.maxDone = max(round.maxDone, ms)
+	} else if round.minOpen == 0 || ms < round.minOpen {
+		round.minOpen = ms
 	}
 }
 
@@ -323,31 +395,65 @@ func plainNick(name string) bool {
 	return name != "" && len(name) <= 64 && !strings.ContainsAny(name, " ,*?!@\r\n\x00")
 }
 
-// finishTargets advances the TARGETS watermark once the server has
-// answered. A reply that filled the whole page may have been cut short —
-// the listing runs oldest-first from the window's start — so the watermark
-// then only moves to the newest target time it actually covered, and the
-// next registration continues from there.
-func (h *Hub) finishTargets(ctx context.Context, c Conn, b *histBatch) {
+// resolveDiscovery marks a discovery as arrived (its reply batch closed, or
+// the server refused it) and saves the watermark if that completes the
+// round.
+func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string) {
+	folded := c.Fold(target)
 	h.mu.Lock()
-	hs := h.histStateLocked(c.Name())
-	until := hs.targetsUntil
-	hs.targetsUntil = 0
+	hs := h.histSync[c.Name()]
+	if hs == nil || hs.targets == nil {
+		h.mu.Unlock()
+		return
+	}
+	if ms, ok := hs.targets.fetching[folded]; ok {
+		delete(hs.targets.fetching, folded)
+		hs.targets.maxDone = max(hs.targets.maxDone, ms)
+	}
 	h.mu.Unlock()
-	if until == 0 {
-		return // not a reply to a request of ours
+	h.finishTargetsRound(ctx, c)
+}
+
+// finishTargets notes that the draft/chathistory-targets batch has ended.
+func (h *Hub) finishTargets(ctx context.Context, c Conn) {
+	h.mu.Lock()
+	if hs := h.histSync[c.Name()]; hs != nil && hs.targets != nil {
+		hs.targets.closed = true
 	}
-	if !b.end && b.count >= c.HistoryPageSize() && b.lastTS > 0 && b.lastTS < until {
-		until = b.lastTS
+	h.mu.Unlock()
+	h.finishTargetsRound(ctx, c)
+}
+
+// finishTargetsRound saves the watermark once the round is complete: the
+// reply has ended and no discovery is still in flight. Until then nothing is
+// saved — if the connection drops first, the next registration asks for the
+// same window again, and what did arrive is then simply a buffer we hold.
+//
+// The watermark is the newest target time dealt with, kept below any target
+// that was not (see targetsRound.minOpen). A reply cut short at the limit
+// loses nothing by this: the selection has "the same semantics as BETWEEN",
+// counted from the first selector — our watermark — onward, so what did not
+// fit is newer than everything that did, and stays inside the next window.
+func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
+	h.mu.Lock()
+	hs := h.histSync[c.Name()]
+	if hs == nil || hs.targets == nil || !hs.targets.closed || len(hs.targets.fetching) > 0 {
+		h.mu.Unlock()
+		return
 	}
-	if err := h.store.SetSetting(ctx, targetsSettingKey(c.Name()), strconv.FormatInt(until, 10)); err != nil {
-		log.Printf("irc[%s]: saving the chathistory TARGETS watermark: %v", c.Name(), err)
+	round := hs.targets
+	hs.targets = nil
+	h.mu.Unlock()
+	until := round.maxDone
+	if round.minOpen > 0 && round.minOpen-1 < until {
+		until = round.minOpen - 1
 	}
+	h.raiseTargetsWatermark(ctx, c.Name(), until)
 }
 
 // upstreamOlder reports, for a buffer whose LOCAL history is exhausted,
 // whether the server may hold older messages (more) and whether a fetch for
-// them is already in flight (pending).
+// them is in flight (pending).
 func (h *Hub) upstreamOlder(network, buffer string) (more, pending bool) {
 	c := h.network(network)
 	if c == nil || isServerBuffer(buffer) || !c.CapEnabled("draft/chathistory") {
@@ -360,12 +466,13 @@ func (h *Hub) upstreamOlder(network, buffer string) (more, pending bool) {
 	if hs == nil {
 		return true, false
 	}
-	return !hs.beforeDone[key], hs.beforeBusy[key]
+	since, busy := hs.beforeBusy[key]
+	return !hs.beforeDone[key], busy && time.Since(since) < beforeBusyTTL
 }
 
 // Outcomes of fetchOlder.
 const (
-	olderRequested   = iota // a BEFORE went out (or one already was)
+	olderRequested   = iota // a BEFORE went out (or one is in flight)
 	olderUnavailable        // no chathistory on this network / for this buffer
 	olderExhausted          // the server has nothing older
 	olderSendFailed         // could not be queued; try again
@@ -390,23 +497,28 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	key := c.Fold(buffer)
 	h.mu.Lock()
 	hs := h.histStateLocked(network)
+	since, busy := hs.beforeBusy[key]
 	switch {
 	case hs.beforeDone[key]:
 		h.mu.Unlock()
 		return olderExhausted
-	case hs.beforeBusy[key]:
+	case busy && time.Since(since) < beforeBusyTTL:
 		h.mu.Unlock()
 		return olderRequested
-	case len(hs.beforeBusy) >= maxBackfillTargets:
+	case !busy && len(hs.beforeBusy) >= maxBackfillTargets:
 		h.mu.Unlock()
 		return olderSendFailed
 	}
-	hs.beforeBusy[key] = true
+	hs.beforeBusy[key] = time.Now()
 	h.mu.Unlock()
-
-	h.expectHistory(network, key, histBefore)
-	if !c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID) {
+	if busy {
+		// The earlier request outlived beforeBusyTTL unanswered: stop
+		// waiting for its reply before asking again.
 		h.unexpectHistory(network, key, histBefore)
+	}
+	if !h.sendHistory(c, buffer, histBefore, func() bool {
+		return c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID)
+	}) {
 		h.mu.Lock()
 		delete(hs.beforeBusy, key)
 		h.mu.Unlock()
@@ -440,7 +552,10 @@ func (h *Hub) finishBefore(ctx context.Context, c Conn, target string, count int
 // historyFailed pairs a FAIL CHATHISTORY with the request it answers. The
 // codes that concern one target carry it after the subcommand ("FAIL
 // CHATHISTORY INVALID_TARGET <subcommand> <target> :…"); the request is
-// popped like a reply batch would, and a failed BEFORE ends the fetch.
+// popped like a reply batch would, a failed BEFORE ends the fetch, and a
+// failed discovery stops holding the TARGETS watermark back. A FAIL that
+// names no target cannot be attributed; a BEFORE it answers is recovered by
+// beforeBusyTTL.
 func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	switch ev.Msg.Param(1) {
 	case "INVALID_TARGET", "MESSAGE_ERROR", "INVALID_MSGREFTYPE":
@@ -454,7 +569,10 @@ func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	if target == "" {
 		return
 	}
-	if kind := h.claimHistory(ev.Network, c.Fold(target)); kind == histBefore {
+	switch h.claimHistory(ev.Network, c.Fold(target)) {
+	case histBefore:
 		h.finishBefore(ctx, c, target, 0, true)
+	case histDiscover:
+		h.resolveDiscovery(ctx, c, target)
 	}
 }
