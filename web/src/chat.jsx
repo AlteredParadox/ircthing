@@ -15,6 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
 import { menuTrigger } from "./menu.jsx";
@@ -531,7 +532,9 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 				// Record in Up/Down history only once the send is ACCEPTED —
 				// same rule as clearing — so a rejected line isn't recallable
 				// as if it had been sent. Commands count as entries too.
-				inputHistory.push(key, text);
+				// ...except what was said to services: a password must not
+				// come back at the press of Up.
+				if (!sensitiveInput(text, key.split("\n")[1])) inputHistory.push(key, text);
 				setDrafts((old) => {
 					if (old.get(key) !== raw) return old;
 					const next = new Map(old);
