@@ -24,6 +24,7 @@ import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
 import { applyStatusMode, customNickColor, firstURL, fmtTime, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
+import { typingClock } from "./irc.js"; // own line: the long irc.js import above is edited by several open branches
 import { WhoisCard } from "./whois.jsx";
 import { estimateMsgHeight } from "./vmath.js";
 import { readTimestamp } from "./readts.js";
@@ -378,6 +379,10 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		const net = buf?.network, name = buf?.buffer;
 		return new TypingSender((state) => onTypingRef.current(state, net, name));
 	}, [buf?.key]);
+	// One throttle clock per target, shared by every sender made for it (the
+	// memo above makes a new sender on each buffer switch). Idempotent: the
+	// same key always yields the same clock.
+	typing.shared = typingClock(buf?.key || "");
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
 		clearTimeout(pauseTimer.current);

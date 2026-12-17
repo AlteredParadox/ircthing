@@ -521,7 +521,8 @@ func (s *Session) handleTyping(ctx context.Context, env Envelope) {
 	ok := d.Network != "" && d.Buffer != "" && !isServerBuffer(d.Buffer) &&
 		(d.State == "active" || d.State == "paused" || d.State == "done")
 	if ok {
-		if conn := s.hub.network(d.Network); conn != nil && conn.CapEnabled("message-tags") {
+		// Skipped where the server would drop the tag anyway (CLIENTTAGDENY).
+		if conn := s.hub.network(d.Network); conn != nil && conn.CapEnabled("message-tags") && conn.ClientTagAllowed("typing") {
 			_ = conn.Send(&ircv4.Message{
 				Tags:    ircv4.Tags{"+typing": d.State},
 				Command: "TAGMSG",
