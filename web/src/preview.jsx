@@ -559,6 +559,14 @@ export function NetIcon({ url, net }) {
 	return <img class="net-icon" src={src} alt="" />;
 }
 
+// Avatar is a user's picture (draft/metadata-2 "avatar") for the member
+// list — fetched like NetIcon, through the thumbnail proxy only.
+export function Avatar({ url, net }) {
+	const src = useThumb(url, net);
+	if (!src || src === UNPREVIEWABLE) return null;
+	return <img class="member-avatar" src={src} alt="" />;
+}
+
 function ImageThumb({ url, net }) {
 	const src = useThumb(url, net);
 	// Too large / undecodable to thumbnail: show a compact card explaining why and

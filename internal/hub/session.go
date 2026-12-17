@@ -1041,6 +1041,7 @@ func fillChannelMembers(data *ChannelData, members []irc.Member, paged bool) {
 		md := MemberData{
 			Nick: m.Nick, Prefix: m.Prefix, Away: m.Away,
 			Account: m.Account, Bot: m.Bot, User: m.User, Host: m.Host,
+			DisplayName: clampServerInfo(m.DisplayName), Avatar: networkIcon(m.Avatar),
 		}
 		encoded, _ := json.Marshal(md)
 		extra := len(encoded)

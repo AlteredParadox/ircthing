@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import { Avatar } from "./preview.jsx";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { groupMembers, nickColor } from "./irc.js";
 import { flattenGroups, memberWindow } from "./memberlist.js";
@@ -34,6 +35,7 @@ const WINDOW_ROWS = 400;
 
 function memberTitle(m, ignored) {
 	let t = m.nick;
+	if (m.display_name) t = `${m.display_name} — ${m.nick}`;
 	if (m.user || m.host) t += ` (${m.user || ""}@${m.host || ""})`;
 	if (m.account) t += m.nick === m.account ? " — identified" : ` — identified as ${m.account}`;
 	if (m.bot) t += " — bot";
@@ -41,7 +43,11 @@ function memberTitle(m, ignored) {
 	return t;
 }
 
-function MemberRow({ m, group, theme, nickColors, ignored, onNick }) {
+// avatars is the network name when avatars may be fetched (the previews
+// switch is on), "" otherwise. The nick stays the row's name: it is the
+// identity the network vouches for; a display name is whatever its owner
+// typed, shown beside it.
+function MemberRow({ m, group, theme, nickColors, ignored, onNick, avatars }) {
 	const isIgnored = ignored.has(m.nick.toLowerCase());
 	return (
 		<div
@@ -54,15 +60,18 @@ function MemberRow({ m, group, theme, nickColors, ignored, onNick }) {
 			<span class={"member-glyph" + (group === "Ops" ? " op" : " voice")}>
 				{(m.prefix || "")[0] || ""}
 			</span>
+			{avatars && m.avatar && <Avatar url={m.avatar} net={avatars} />}
 			<span class="member-nick" style={{ color: nickColor(m.nick, theme, nickColors) }}>
 				{m.nick}
+				{m.display_name && <span class="member-display">{m.display_name}</span>}
 			</span>
 			{m.bot && <span class="bot-chip">bot</span>}
 		</div>
 	);
 }
 
-export function Members({ info, theme, nickColors, ignoredNicks, onNick }) {
+export function Members({ info, theme, nickColors, ignoredNicks, onNick, previews }) {
+	const avatars = previews === true ? info?.network || "" : "";
 	const members = info?.members || [];
 	const ignored = new Set(ignoredNicks || []);
 	// Live filter: the header doubles as a filter field (placeholder "Members"),
@@ -136,7 +145,7 @@ export function Members({ info, theme, nickColors, ignoredNicks, onNick }) {
 				{r.label} — {r.count}
 			</div>
 		) : (
-			<MemberRow key={r.m.nick} m={r.m} group={r.group} theme={theme} nickColors={nickColors} ignored={ignored} onNick={onNick} />
+			<MemberRow key={r.m.nick} m={r.m} group={r.group} theme={theme} nickColors={nickColors} ignored={ignored} onNick={onNick} avatars={avatars} />
 		);
 	return (
 		<div class="right-inner">
@@ -177,7 +186,7 @@ export function Members({ info, theme, nickColors, ignoredNicks, onNick }) {
 								{g.label} — {g.members.length}
 							</div>
 							{g.members.map((m) => (
-								<MemberRow key={m.nick} m={m} group={g.label} theme={theme} nickColors={nickColors} ignored={ignored} onNick={onNick} />
+								<MemberRow key={m.nick} m={m} group={g.label} theme={theme} nickColors={nickColors} ignored={ignored} onNick={onNick} avatars={avatars} />
 							))}
 						</div>
 					))

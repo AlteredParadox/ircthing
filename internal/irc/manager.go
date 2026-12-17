@@ -171,8 +171,17 @@ type Manager struct {
 	// lastSecretGen is the generation SendSecret last queued on.
 	connGen       atomic.Uint64
 	lastSecretGen atomic.Uint64
-	namesReq      map[string]bool
-	namesGen      uint64
+	// metaSyncs are postponed METADATA SYNC requests (metadata.go); owned by
+	// the connection goroutine, reset per connection.
+	metaSyncs map[string]*metaSync
+	// metaJoinTokens/metaJoinAt are the budget for syncing the metadata of
+	// users who join (see joinSync); connection goroutine only.
+	metaJoinTokens int
+	metaJoinAt     time.Time
+	// metaSubscribed: METADATA SUB has been sent on this connection.
+	metaSubscribed bool
+	namesReq       map[string]bool
+	namesGen       uint64
 
 	// whoxDone tracks channels already WHOX-queried this connection (see
 	// maybeWHOX). Only the read loop touches it.
@@ -1815,9 +1824,10 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	rejoins := m.rejoinList()
 	internal := make(chan *ircv4.Message, 16+len(rejoins))
 	urgent := make(chan *ircv4.Message, 8)
+	optional := make(chan *ircv4.Message, optionalLane)
 	go func() {
 		defer close(writerDone)
-		m.writeLoop(ctx, cctx, cancel, conn, w, urgent, internal)
+		m.writeLoop(ctx, cctx, cancel, conn, w, urgent, internal, optional)
 	}()
 
 	send := func(msgs []*ircv4.Message) error {
@@ -1830,7 +1840,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 		}
 		return nil
 	}
-	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, addr: addr, secure: secure}
+	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, optional: optional, addr: addr, secure: secure}
 	m.liveSecure = secure
 
 	hs, err := m.register(ctx, lc)
@@ -1874,6 +1884,8 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	// Attendance may have changed while we were registering, or the pre-
 	// registration AWAY was not possible (draft/pre-away).
 	m.SyncPresence()
+	// Subscriptions start empty: ask for the keys we show (draft/metadata-2).
+	m.serviceMetadata(nil, lc.trySend, time.Now())
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -1892,6 +1904,7 @@ type liveConn struct {
 	send     func([]*ircv4.Message) error
 	internal chan *ircv4.Message
 	urgent   chan *ircv4.Message // top-priority, unthrottled lane (PONG)
+	optional chan *ircv4.Message // lowest-priority, paced lane (see trySend)
 	addr     string
 	secure   bool
 }
@@ -1903,6 +1916,27 @@ func (lc *liveConn) sendUrgent(msg *ircv4.Message) {
 	select {
 	case lc.urgent <- msg:
 	case <-lc.cctx.Done():
+	}
+}
+
+// optionalLane is the capacity of the lane for optional work.
+const optionalLane = 32
+
+// trySend queues an OPTIONAL message (metadata housekeeping) and reports
+// whether it could. It never blocks — the read loop uses it, and a reader
+// that waits for the paced writer is not reading the server's PING.
+//
+// Optional messages have a lane of their own, which the writer serves last:
+// after PONGs, after the protocol's own traffic on the internal lane, and
+// after what the user sends. So they can neither fill the lane that required
+// housekeeping (SASL re-authentication, CAP handling) queues on, nor — being
+// a steady trickle in a busy channel — keep a message or a PART waiting.
+func (lc *liveConn) trySend(msg *ircv4.Message) bool {
+	select {
+	case lc.optional <- msg:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1925,6 +1959,9 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 	hs.secure = lc.secure
 	m.secure.Store(lc.secure)
 	m.resetAway()
+	m.metaSyncs = make(map[string]*metaSync)
+	m.metaJoinTokens, m.metaJoinAt = 0, time.Time{}
+	m.metaSubscribed = false
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err
 	}
@@ -2030,6 +2067,11 @@ func (m *Manager) processLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		var err error
 		if affected, err = m.onLiveLine(in, lc.send); err != nil {
 			return err
+		}
+		// Someone joined a channel we are in: ask for the metadata they
+		// already have (draft/metadata-2; see joinSync).
+		if in.Command == "JOIN" && in.Prefix != nil && !m.isup.FoldEqual(in.Prefix.Name, m.Nick()) {
+			m.joinSync(in.Prefix.Name, in.Param(0), time.Now(), lc.trySend)
 		}
 	}
 	m.emit(ctx, Event{Kind: EventMessage, Msg: in, Affected: affected})
@@ -2146,6 +2188,10 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 			return err
 		}
 	}
+	// draft/metadata-2 housekeeping: the subscription (also when the
+	// capability arrives late), syncs to schedule, syncs that are due. All
+	// of it non-blocking — see serviceMetadata.
+	m.serviceMetadata(in, lc.trySend, time.Now())
 	if m.reauthDeferred {
 		// Every line the server sends (its PINGs and the replies to our
 		// keepalive at the very least) is a chance to answer a deferred
@@ -2707,7 +2753,7 @@ func summarizeIRCLine(line string) string {
 // handshake/PONG traffic and user messages onto the socket through the
 // flood-protection token bucket. On write failure it cancels the
 // connection context with the error, which the read loop reports.
-func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCauseFunc, conn net.Conn, w *ircv4.Writer, urgent, internal <-chan *ircv4.Message) {
+func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCauseFunc, conn net.Conn, w *ircv4.Writer, urgent, internal, optional <-chan *ircv4.Message) {
 	tb := newTokenBucket(m.cfg.SendBurst, m.cfg.SendInterval)
 	// writeOne emits one message and returns false on a fatal error (the loop
 	// then exits). throttle applies the flood token bucket — NEVER to urgent
@@ -2750,7 +2796,7 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 	}
 	batchOpen := false
 	for {
-		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out)
+		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out, optional)
 		if !ok || !writeOne(out, throttle) {
 			break
 		}
@@ -2899,7 +2945,7 @@ func (m *Manager) sayQuit(parent, cctx context.Context, conn net.Conn, w *ircv4.
 // neither is overtaken by a queued user message. throttle is false only
 // for urgent messages (PONGs bypass the flood bucket); ok is false when
 // ctx ended.
-func nextOutbound(ctx context.Context, urgent, internal, out <-chan *ircv4.Message) (*ircv4.Message, bool, bool) {
+func nextOutbound(ctx context.Context, urgent, internal, out, optional <-chan *ircv4.Message) (*ircv4.Message, bool, bool) {
 	select {
 	case <-ctx.Done():
 		return nil, false, false
@@ -2924,6 +2970,23 @@ func nextOutbound(ctx context.Context, urgent, internal, out <-chan *ircv4.Messa
 	case msg := <-internal:
 		return msg, true, true
 	case msg := <-out:
+		return msg, true, true
+	default:
+	}
+	// Nothing else is waiting: only now is the optional lane considered
+	// (metadata housekeeping — see liveConn.trySend). It is paced like
+	// everything throttled, and BEHIND user traffic: a steady trickle of
+	// optional work must not hold up a message, a PART or a history request.
+	select {
+	case <-ctx.Done():
+		return nil, false, false
+	case msg := <-urgent:
+		return msg, false, true
+	case msg := <-internal:
+		return msg, true, true
+	case msg := <-out:
+		return msg, true, true
+	case msg := <-optional:
 		return msg, true, true
 	}
 }

@@ -554,6 +554,14 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 			}
 			return true
 		}
+		// Standard replies about METADATA answer requests the connection
+		// makes on its own (subscription, syncs — see irc/metadata.go), never
+		// something the user typed: "FAIL METADATA INVALID_TARGET <nick>"
+		// for a sync of someone who left again a moment after joining is
+		// routine, and would fill the server buffer in any busy channel.
+		if ev.Msg.Param(0) == "METADATA" {
+			return true
+		}
 		if ev.Msg.Command == "FAIL" {
 			h.onServerFailure(ctx, c, ev)
 		}
@@ -674,6 +682,7 @@ func (h *Hub) handledWithoutPersist(ctx context.Context, c Conn, ev irc.Event, r
 		if !replay {
 			h.applyRename(ctx, c, ev)
 		}
+	case "METADATA": // draft/metadata-2: roster state (see membersHint), never a line
 	case "REGISTER", "VERIFY": // draft/account-registration answers, never persisted
 		if !replay {
 			h.relayRegistration(ev)
@@ -2267,6 +2276,10 @@ func membersHint(m *ircv4.Message) (buffer string, affected bool) {
 		return m.Param(1), true
 	case "QUIT", "NICK", "AWAY", "ACCOUNT", "CHGHOST": // span channels the hub doesn't track
 		return "", true
+	case "METADATA", "761", "766": // draft/metadata-2: a display name or avatar changed
+		if irc.MetadataShown(m) {
+			return "", true
+		}
 	}
 	return "", false
 }

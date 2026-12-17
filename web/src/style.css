@@ -1462,6 +1462,21 @@ input::placeholder {
 	text-overflow: ellipsis;
 }
 
+/* draft/metadata-2: a user's avatar and display name in the member list. */
+.member-avatar {
+	flex: 0 0 auto;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	object-fit: cover;
+}
+
+.member-display {
+	margin-left: 6px;
+	font-weight: 400;
+	opacity: 0.65;
+}
+
 /* bot-mode chip, on message rows and in the members panel */
 .bot-chip {
 	display: inline-block;

@@ -2654,6 +2654,7 @@ export function App() {
 				<div class={"rightbar" + (rightOpen ? " open" : "")}>
 					<Members
 							info={activeChanInfo} theme={theme} nickColors={prefs.nickColors} ignoredNicks={ignoredHere}
+							previews={previews}
 							onNick={(nick, x, y) => openUserMenu(activeBuf.network, nick, x, y)}
 						/>
 				</div>
