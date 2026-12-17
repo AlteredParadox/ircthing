@@ -128,3 +128,41 @@ func TestPurgeBufferMessagesLeavesLaterRows(t *testing.T) {
 		t.Fatalf("unknown buffer: %d, %v", n, err)
 	}
 }
+
+// A row id can be reused: once a chunk has deleted the table's highest id,
+// the next append may be given an id inside the purge's bound, and a later
+// chunk deletes it. Its time must still be counted — the purge reports the
+// newest time of what it actually deleted, not of what was there at first.
+func TestPurgeBufferMessagesCountsAReusedRowID(t *testing.T) {
+	s, _ := openTest(t, 0)
+	ctx := context.Background()
+	add := func(id string, ms int64) int64 {
+		t.Helper()
+		m, err := s.Append(ctx, "libera", "frank", Message{Time: time.UnixMilli(ms), MsgID: id, Sender: "frank", Command: "PRIVMSG", Raw: ":frank PRIVMSG me :" + id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+	add("a", 1000)
+	top := add("b", 2000)
+	var bufID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT buffer_id FROM messages WHERE id = ?`, top).Scan(&bufID); err != nil {
+		t.Fatal(err)
+	}
+	// One chunk of the purge has run and taken the highest id...
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, top); err != nil {
+		t.Fatal(err)
+	}
+	// ...and a message arriving now is given that id again.
+	if reused := add("late", 9000); reused != top {
+		t.Skipf("SQLite did not reuse row id %d (got %d); nothing to check", top, reused)
+	}
+	n, newest, err := s.purgeChunkReturning(ctx, bufID, top)
+	if err != nil || n != 2 {
+		t.Fatalf("chunk: n=%d err=%v, want the two rows within the bound", n, err)
+	}
+	if newest != 9000 {
+		t.Fatalf("newest deleted = %d, want 9000: the late row was deleted and must be counted", newest)
+	}
+}
