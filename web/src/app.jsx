@@ -1428,9 +1428,15 @@ export function App() {
 				if (!cur) return m;
 				const list = applyReactionPush(cur.list, d);
 				if (list === cur.list) return m;
-				// Reactions count towards the buffer's byte budget, and a
-				// change to them is enforced against it like an append.
-				const t = trimBuffer(list, listBytes(list), cur.reachedTop);
+				// Reactions count towards the buffer's byte budget. At the
+				// tail a change to them is enforced against it like an
+				// append (oldest rows go). In a window paged back into
+				// history nothing is trimmed here — as for live appends:
+				// dropping from the front would take away the very rows
+				// being read; that window is bounded when it next pages.
+				const bytes = listBytes(list);
+				if (cur.atTail === false) return { ...m, [key]: { ...cur, list, bytes } };
+				const t = trimBuffer(list, bytes, cur.reachedTop);
 				return { ...m, [key]: { ...cur, list: t.list, bytes: t.bytes, reachedTop: t.reachedTop } };
 			});
 		});
