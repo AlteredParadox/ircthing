@@ -77,6 +77,16 @@ func (h *Hub) applyReaction(ctx context.Context, c Conn, ev irc.Event, replay bo
 	if !ok {
 		return
 	}
+	if !replay {
+		// A live change and its push are one observable mutation, like a
+		// live append (persistEvent): were another writer — a browser's own
+		// reaction on a network without echo-message — to store and
+		// publish in between, the pushes would go out in the opposite
+		// order to the stored changes and leave every browser showing the
+		// older state.
+		h.bufferMutationMu.Lock()
+		defer h.bufferMutationMu.Unlock()
+	}
 	buffer := h.store.CanonicalBuffer(ctx, ev.Network, target, c.Fold)
 	changed, err := h.store.SetReactionFolded(ctx, ev.Network, buffer, parent, m.Prefix.Name, value, messageTime(ev), add, c.Fold)
 	if err != nil {
@@ -147,15 +157,28 @@ func (s *Session) handleReact(ctx context.Context, env Envelope) {
 		return
 	}
 	if !conn.CapEnabled("echo-message") {
-		buffer := s.hub.store.CanonicalBuffer(ctx, d.Network, d.Buffer, conn.Fold)
-		if changed, err := s.hub.store.SetReactionFolded(ctx, d.Network, buffer, d.MsgID, conn.Nick(), d.Reaction, time.Now(), !d.Remove, conn.Fold); err == nil && changed {
-			s.hub.broadcast(envelope("reaction", 0, ReactionPush{
-				Network: d.Network, Buffer: buffer, MsgID: d.MsgID, Nick: conn.Nick(), Reaction: d.Reaction, Removed: d.Remove,
-				Casemapping: casemappingOf(conn.Fold),
-			}))
-		}
+		s.hub.recordOwnReaction(ctx, conn, d)
 	}
 	s.push(envelope("ok", env.Seq, nil))
+}
+
+// recordOwnReaction stores and announces a reaction of ours that the server
+// will not echo back. The change and its push are one observable mutation
+// (see applyReaction): two sessions toggling at once must publish in the
+// order they stored. The time is taken inside the lock for the same reason
+// — the store keeps the newest change, and "newest" has to mean "last in".
+func (h *Hub) recordOwnReaction(ctx context.Context, conn Conn, d ReactReq) {
+	h.bufferMutationMu.Lock()
+	defer h.bufferMutationMu.Unlock()
+	buffer := h.store.CanonicalBuffer(ctx, d.Network, d.Buffer, conn.Fold)
+	changed, err := h.store.SetReactionFolded(ctx, d.Network, buffer, d.MsgID, conn.Nick(), d.Reaction, time.Now(), !d.Remove, conn.Fold)
+	if err != nil || !changed {
+		return
+	}
+	h.broadcast(envelope("reaction", 0, ReactionPush{
+		Network: d.Network, Buffer: buffer, MsgID: d.MsgID, Nick: conn.Nick(), Reaction: d.Reaction, Removed: d.Remove,
+		Casemapping: casemappingOf(conn.Fold),
+	}))
 }
 
 // casemappingOf names a connection's casemapping from how it folds: the

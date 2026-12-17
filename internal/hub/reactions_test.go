@@ -296,3 +296,38 @@ func TestCasemappingOf(t *testing.T) {
 		}
 	}
 }
+
+// A reaction's stored change and its push are one step, ordered with every
+// other buffer mutation: while another writer is in the middle of its own
+// (bufferMutationMu held), neither a browser's reaction on a network
+// without echo-message nor one arriving from IRC is stored or published.
+// Otherwise two changes could be stored in one order and announced in the
+// other, leaving every browser on the older state.
+func TestReactionChangeAndPushAreOneStep(t *testing.T) {
+	rh := newReactHarness(t, map[string]bool{"message-tags": true})
+	rh.h.bufferMutationMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		rh.s.Handle(rh.ctx, request(t, "react", 1, ReactReq{Network: "libera", Buffer: "#go", MsgID: "m1", Reaction: "👍"}))
+		close(done)
+	}()
+	rh.feed("@+draft/react=🎉;+reply=m1 :alice!u@h TAGMSG #go")
+	select {
+	case <-done:
+		t.Fatal("a reaction was recorded while another mutation held the lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := rh.stored("#go", "m1"); len(got) != 0 {
+		t.Fatalf("stored while locked out: %+v", got)
+	}
+	expectSilence(t, rh.s)
+	rh.h.bufferMutationMu.Unlock()
+	<-done
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		seen[decode[ReactionPush](t, recv(t, rh.s, "reaction", "ok")).Reaction] = true
+	}
+	if got := rh.stored("#go", "m1"); len(got) != 2 {
+		t.Fatalf("stored = %+v, want both reactions", got)
+	}
+}
