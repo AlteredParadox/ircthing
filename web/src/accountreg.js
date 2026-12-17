@@ -35,17 +35,26 @@ export function registrationProblem(info, { account, email, password }) {
 }
 
 // registrationStep folds one "account_registration" push into the dialog's
-// state: { phase, note, error }. Phases: "form" (fill in and send),
+// state: { phase, note, error, pending }. Phases: "form" (fill in and send),
 // "sending", "verify" (the server wants a code), "verifying", "done".
-// A push only counts while we are waiting for one.
+//
+// pending names the exchange whose answer is still owed ("register" |
+// "verify" | ""), separately from the phase: the dialog stops WAITING after
+// a while (registrationTimeout), but the answer can still come — the hub
+// keeps the request's slot until it does — and must then complete the
+// exchange it belongs to. So a push counts while its step is pending,
+// whatever the phase shows.
 export function registrationStep(state, ev) {
-	if (state.phase !== "sending" && state.phase !== "verifying") return state;
+	const waiting = state.phase === "sending" || state.phase === "verifying";
+	const owed = state.pending || (state.phase === "sending" ? "register" : state.phase === "verifying" ? "verify" : "");
+	if (!owed || (ev.step && ev.step !== owed)) return state;
 	const said = ev.message || "";
-	if (ev.result === "success") return { phase: "done", note: said, error: "" };
-	if (ev.result === "verification_required") return { phase: "verify", note: said, error: "" };
+	if (ev.result === "success") return { phase: "done", note: said, error: "", pending: "" };
+	if (ev.result === "verification_required") return { phase: "verify", note: said, error: "", pending: "" };
 	if (ev.result === "failed") {
 		const error = (said || "The server refused the request.") + (ev.code ? ` (${ev.code})` : "");
-		return { phase: state.phase === "verifying" ? "verify" : "form", note: state.note, error };
+		const back = owed === "verify" ? "verify" : "form";
+		return { phase: waiting ? back : state.phase, note: state.note, error, pending: "" };
 	}
 	return state;
 }
@@ -60,9 +69,12 @@ export const REGISTRATION_WAIT_MS = 45000;
 // the step it was on, with an explanation. Not waiting: unchanged.
 export function registrationTimeout(state) {
 	if (state.phase !== "sending" && state.phase !== "verifying") return state;
+	const verifying = state.phase === "verifying";
 	return {
-		phase: state.phase === "verifying" ? "verify" : "form",
+		phase: verifying ? "verify" : "form",
 		note: state.note,
-		error: "No answer from the server. It may still have gone through — check the server buffer before trying again.",
+		error: "No answer from the server yet. If it still comes, this dialog will pick it up; a new attempt is refused until it does or the network reconnects.",
+		// Still owed: see registrationStep.
+		pending: verifying ? "verify" : "register",
 	};
 }

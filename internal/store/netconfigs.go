@@ -603,32 +603,37 @@ func (s *Store) purgeNetworkMessages(ctx context.Context, netID int64) error {
 // the final row delete + tombstone, not the bulk. New messages that land
 // meanwhile are legitimate (there is no tombstone yet), are NOT touched
 // here, and are removed by the final delete. A buffer with no stored row is
-// a no-op.
-func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string, fold func(string) string) error {
+// a no-op. It reports the time (unix ms) of the newest message it set out
+// to delete.
+func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string, fold func(string) string) (newestMs int64, err error) {
 	s.mu.Lock()
 	_, bufID, err := s.resolveBufferLocked(ctx, network, target, fold)
 	s.mu.Unlock()
 	if err != nil || bufID == 0 {
-		return err
+		return 0, err
 	}
 	// Only what is stored NOW. A row that lands while this runs is left for
 	// the final delete (DeleteBufferFolded), which the hub runs with appends
 	// held off — so the hub can still see, at that point, the newest message
 	// the purge is about to take with it (the conversation's purge cutoff
 	// must not be older than something the purge deleted).
-	var upTo sql.NullInt64
+	//
+	// The row bound and the newest time come from ONE statement: read
+	// separately, a message appended in between would fall inside the bound
+	// (and be deleted here) without its time ever being seen.
+	var upTo, newest sql.NullInt64
 	s.mu.Lock()
-	err = s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo)
+	err = s.db.QueryRowContext(ctx, `SELECT MAX(id), MAX(ts) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo, &newest)
 	s.mu.Unlock()
 	if err != nil || !upTo.Valid {
-		return err
+		return 0, err
 	}
 	_, err = s.deleteChunked(ctx, nil,
 		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE buffer_id = ? AND id <= ? LIMIT ?)`, bufID, upTo.Int64)
 	s.mu.Lock()
 	s.dropRingLocked(bufID)
 	s.mu.Unlock()
-	return err
+	return newest.Int64, err
 }
 
 // purgeBufferMessages chunk-deletes one buffer's rows (s.mu taken per chunk;

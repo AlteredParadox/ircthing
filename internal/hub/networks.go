@@ -801,9 +801,18 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 		// long enough to back up the IRC read loops). Lines that land meanwhile
 		// are ordinary traffic (no tombstone yet); the row delete below, still
 		// under the mutex with the tombstone, cascades them.
-		if err := s.hub.store.PurgeBufferMessages(ctx, d.Network, d.Buffer, fold); err != nil {
+		bulkNewest, err := s.hub.store.PurgeBufferMessages(ctx, d.Network, d.Buffer, fold)
+		if err != nil {
 			s.push(errEnvelope(env.Seq, "internal", "closing buffer failed"))
 			return
+		}
+		// What the bulk purge deleted may be newer than the look taken
+		// before it began (a message that arrived in between): the store
+		// reports the newest time within the very bound it deleted up to.
+		if purgedUpTo > 0 || bulkNewest > 0 {
+			if c := s.hub.network(d.Network); !isServerBuffer(d.Buffer) && (c == nil || !c.IsChannel(d.Buffer)) {
+				purgedUpTo = max(purgedUpTo, bulkNewest)
+			}
 		}
 	}
 	// Mutation+tombstone+publication is one observable mutation. Live append

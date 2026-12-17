@@ -80,7 +80,11 @@ type Conn interface {
 	// SendSecret is Send for a command carrying a secret: it is refused
 	// (irc.ErrInsecure) unless the connection it would go out on is
 	// encrypted, checked at the moment of queueing.
-	SendSecret(*ircv4.Message) error
+	// It reports the connection generation the command was queued on.
+	SendSecret(*ircv4.Message) (uint64, error)
+	// ConnGeneration numbers the connection attempts; it has already gone
+	// up when the StateConnecting of a new attempt is delivered.
+	ConnGeneration() uint64
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
@@ -198,6 +202,7 @@ type Hub struct {
 	// regPending is, per network, the session awaiting a REGISTER/VERIFY
 	// answer (accountreg.go). Guarded by mu.
 	regPending map[string]pendingRegistration
+	regSeq     uint64 // numbers the reservations (guarded by mu)
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
@@ -363,7 +368,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					h.clearMOTD(ev.Network)
 					h.clearHistSync(ev.Network)
 					h.clearRedirects(ev.Network)
-					h.clearRegistration(ev.Network)
+					h.clearRegistration(ev.Network, c.ConnGeneration())
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -922,9 +927,13 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
 		// Our JOIN of a channel a CHANNEL_RENAMED redirect sent us to: the
 		// destination is confirmed, so the old entry is replaced by it in
 		// one write (see followRename).
-		if old := h.takeRedirect(ev.Network, c.Fold(chans[0])); old != "" {
-			if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
-				log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+		if olds := h.takeRedirect(ev.Network, c.Fold(chans[0])); len(olds) > 0 {
+			// Every saved name the redirect stood for goes; the new one is
+			// added by the first swap and merely confirmed by the rest.
+			for _, old := range olds {
+				if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
+					log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+				}
 			}
 			return
 		}
@@ -981,7 +990,10 @@ func (h *Hub) adoptReplayedOwn(ctx context.Context, c Conn, ev irc.Event, target
 	sender := ev.Msg.Prefix.Name
 	own := store.OwnMsg{
 		Network: ev.Network, Target: target, Sender: sender,
-		Text: searchText(ev.Msg), MsgID: mid, SinceMs: since,
+		// The text as STORED: what was said to services is kept as a
+		// placeholder (services.go), by our own send and by this replay
+		// alike, and the match below is exact.
+		Text: searchText(scrubServices(ev.Msg)), MsgID: mid, SinceMs: since,
 	}
 	if _, aerr := h.store.AdoptOwnMsgID(ctx, own, c.Fold); aerr != nil {
 		h.errLog.adopt.printf("irc[%s]: own-message dedup for %q: %v", ev.Network, target, aerr)
@@ -1999,7 +2011,16 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover || b.kind == histReopen {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target, true)
+		// "Fetched" means retained, not merely received: a page that had
+		// messages but left no buffer behind — the network is at its
+		// buffer limit, the store failed — was not stored, and the
+		// conversation must stay below the watermark so that a later
+		// connection asks for it again.
+		retained := b.count == 0
+		if !retained {
+			_, retained, _ = h.store.FindBuffer(ctx, c.Name(), b.target, c.Fold)
+		}
+		h.resolveDiscovery(ctx, c, b.target, retained)
 		h.fetchDiscoveredMarker(ctx, c, b.target)
 	}
 	key := c.Fold(b.target)

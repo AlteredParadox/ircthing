@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -651,6 +652,7 @@ type fakeConn struct {
 	presenceSyncs int               // SyncPresence calls
 	capVals       map[string]string // CapValue
 	plaintext     bool              // Secure reports false
+	connGen       atomic.Uint64     // added to the base generation 1 (ConnGeneration)
 	hist          []string          // RequestChatHistory calls as "target@sinceMs"
 	histOther     []string          // BEFORE / LATEST / TARGETS requests
 	histWire      []string          // every queued request as "<SUB> <target>", in send order
@@ -671,13 +673,17 @@ func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
 func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
 func (f *fakeConn) Secure() bool                { return !f.plaintext }
 
-// SendSecret mirrors the manager's: refused over plaintext, else a Send.
-func (f *fakeConn) SendSecret(m *ircv4.Message) error {
+// SendSecret mirrors the manager's: refused over plaintext, else a Send on
+// the current connection generation.
+func (f *fakeConn) SendSecret(m *ircv4.Message) (uint64, error) {
 	if f.plaintext {
-		return irc.ErrInsecure
+		return f.ConnGeneration(), irc.ErrInsecure
 	}
-	return f.Send(m)
+	return f.ConnGeneration(), f.Send(m)
 }
+
+// ConnGeneration is 1 unless a test moves it on (connGen).
+func (f *fakeConn) ConnGeneration() uint64 { return f.connGen.Load() + 1 }
 
 // ClientTagAllowed: every client-only tag except those in denyTags.
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }

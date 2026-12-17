@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { REGISTRATION_WAIT_MS, registrationProblem, registrationStep, registrationTimeout } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
@@ -29,7 +29,11 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
 	const [code, setCode] = useState("");
-	const [state, setState] = useState({ phase: "form", note: "", error: "" });
+	const [state, setState] = useState({ phase: "form", note: "", error: "", pending: "" });
+	// What was actually SENT. A late answer completes that exchange — with
+	// those credentials, not with whatever has been typed into the fields
+	// since.
+	const submitted = useRef({ account: "", password: "" });
 	// The account the server answered for, once it has (it may fold case).
 	const [registered, setRegistered] = useState("");
 	useEffect(() => {
@@ -58,17 +62,29 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	}, [phase]);
 	const name = info?.custom_name ? account.trim() : nick || "";
 	useEffect(() => {
-		if (phase === "done") onRegistered({ account: registered || name, password });
+		if (phase === "done") onRegistered({ account: registered || submitted.current.account || name, password: submitted.current.password });
 	}, [phase]);
 
 	const problem = registrationProblem(info, { account, email, password });
-	const fail = (e) => setState((st) => ({ ...st, phase: st.phase === "verifying" ? "verify" : "form", error: e?.message || "The request could not be sent." }));
+	// The request was not accepted (busy, not sent): nothing is owed for it —
+	// unless an earlier exchange is still pending, which this must not erase.
+	const fail = (e) => setState((st) => {
+		const waiting = st.phase === "sending" || st.phase === "verifying";
+		const busy = e?.code === "busy";
+		return {
+			...st,
+			phase: waiting ? (st.phase === "verifying" ? "verify" : "form") : st.phase,
+			error: e?.message || "The request could not be sent.",
+			pending: busy ? st.pending : "",
+		};
+	});
 
 	function submit(e) {
 		e.preventDefault();
 		if (phase === "form") {
 			if (problem) return setState((st) => ({ ...st, error: problem }));
-			setState({ phase: "sending", note: "", error: "" });
+			submitted.current = { account: name, password };
+			setState({ phase: "sending", note: "", error: "", pending: "register" });
 			request("register_account", {
 				network,
 				account: info?.custom_name && name !== nick ? name : "",
@@ -76,8 +92,8 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 				password,
 			}).catch(fail);
 		} else if (phase === "verify" && code.trim()) {
-			setState((st) => ({ ...st, phase: "verifying", error: "" }));
-			request("verify_account", { network, account: registered || name, code: code.trim() }).catch(fail);
+			setState((st) => ({ ...st, phase: "verifying", error: "", pending: "verify" }));
+			request("verify_account", { network, account: registered || submitted.current.account || name, code: code.trim() }).catch(fail);
 		}
 	}
 

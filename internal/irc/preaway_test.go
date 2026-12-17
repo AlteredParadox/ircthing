@@ -233,11 +233,11 @@ func TestSendSecretNeedsAnEncryptedConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := newMsg("REGISTER", "*", "*", "s3cret")
-	if err := m.SendSecret(reg); err != ErrNotConnected {
+	if _, err := m.SendSecret(reg); err != ErrNotConnected {
 		t.Fatalf("while disconnected: %v", err)
 	}
 	m.setRegistered(true)
-	if err := m.SendSecret(reg); err != ErrInsecure || len(m.out) != 0 {
+	if _, err := m.SendSecret(reg); err != ErrInsecure || len(m.out) != 0 {
 		t.Fatalf("over plaintext: err=%v queued=%d, want ErrInsecure and nothing queued", err, len(m.out))
 	}
 	if err := m.Send(newMsg("PRIVMSG", "#go", "hi")); err != nil {
@@ -245,7 +245,9 @@ func TestSendSecretNeedsAnEncryptedConnection(t *testing.T) {
 	}
 	<-m.out
 	m.secure.Store(true)
-	if err := m.SendSecret(reg); err != nil || len(m.out) != 1 {
-		t.Fatalf("over TLS: err=%v queued=%d", err, len(m.out))
+	m.connGen.Store(7)
+	// It reports the generation of the connection it queued on.
+	if gen, err := m.SendSecret(reg); err != nil || len(m.out) != 1 || gen != 7 || m.ConnGeneration() != 7 {
+		t.Fatalf("over TLS: gen=%d err=%v queued=%d", gen, err, len(m.out))
 	}
 }

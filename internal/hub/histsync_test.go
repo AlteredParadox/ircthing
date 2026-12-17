@@ -1015,3 +1015,39 @@ func TestEmptyReopenKeepsThePurgeCutoff(t *testing.T) {
 		}
 	}
 }
+
+// A discovery whose page arrives but is not stored — here the buffer was
+// closed a moment ago, so its replayed lines are dropped; a network at its
+// buffer limit behaves the same — is not "fetched": the watermark stays
+// below that conversation and a later connection asks again.
+func TestUnstoredDiscoveryHoldsTheWatermark(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.conn.pageSize = 100
+	sh.h.markClosed("libera", "dave", time.Now().UnixMilli()) // replayed lines for dave are dropped
+	sh.register()
+	sh.other(1, "registration")
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS dave 2026-07-15T00:00:05.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS #seen 2026-07-15T00:00:09.000Z",
+		":srv BATCH -t1",
+	)
+	sh.other(2, "dave's page is requested")
+	sh.feed(
+		":srv BATCH +l1 chathistory dave",
+		"@batch=l1;msgid=d1;time=2026-07-15T00:00:05.000Z :dave!u@h PRIVMSG AlteredParadox :hello?",
+		":srv BATCH -l1",
+	)
+	want := strconv.FormatInt(time.Date(2026, 7, 15, 0, 0, 5, 0, time.UTC).UnixMilli()-1, 10)
+	deadline := time.Now().Add(5 * time.Second)
+	watermark := func() string {
+		v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera"))
+		return v
+	}
+	for watermark() != want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := watermark(); got != want {
+		t.Fatalf("watermark = %q, want %s: below dave, whose page was received but not stored", got, want)
+	}
+}

@@ -416,3 +416,53 @@ func TestCleanDisplayName(t *testing.T) {
 		}
 	}
 }
+
+// Optional metadata requests never take the last slots of the internal
+// lane: those are kept for what the protocol requires of the read loop
+// (SASL re-authentication, CAP housekeeping), which must not find the lane
+// full and wait for the paced writer.
+func TestMetadataLeavesRoomForProtocolHousekeeping(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	m.caps.Store(map[string]bool{metadataCap: true})
+	lc := &liveConn{internal: make(chan *ircv4.Message, 16)}
+	now := time.Unix(1000, 0)
+	// Far more metadata work than the lane holds: a subscription and a
+	// hundred channels whose member lists just completed.
+	for i := 0; i < 100; i++ {
+		m.noteNamesComplete(fmt.Sprintf("#chan%d", i), now)
+	}
+	m.serviceMetadata(nil, lc.trySend, now)
+	if free := cap(lc.internal) - len(lc.internal); free != internalReserve {
+		t.Fatalf("%d slots left free after metadata queued what it could, want the reserve of %d", free, internalReserve)
+	}
+	// Required housekeeping still fits without waiting.
+	for i := 0; i < internalReserve; i++ {
+		select {
+		case lc.internal <- newMsg("AUTHENTICATE", "+"):
+		default:
+			t.Fatalf("required message %d found the lane full", i+1)
+		}
+	}
+	// The rest of the metadata work is still pending, and goes out as the
+	// writer makes room.
+	waiting := 0
+	for _, s := range m.metaSyncs {
+		if s.waiting {
+			waiting++
+		}
+	}
+	if waiting == 0 {
+		t.Fatal("metadata work that did not fit was dropped instead of kept")
+	}
+	for len(lc.internal) > 0 {
+		<-lc.internal
+	}
+	m.serviceMetadata(nil, lc.trySend, now)
+	if len(lc.internal) != cap(lc.internal)-internalReserve {
+		t.Fatalf("after the lane drained, %d queued, want %d", len(lc.internal), cap(lc.internal)-internalReserve)
+	}
+}
