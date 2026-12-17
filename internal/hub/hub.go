@@ -2269,7 +2269,7 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	t, err := time.Parse(time.RFC3339Nano, v)
+	t, err := parseServerTime(v)
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -2286,6 +2286,43 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+// parseServerTime parses a server-time tag value. It also accepts a leap
+// second — the server-time spec's own example is
+// "@time=2012-06-30T23:59:60.419Z" — which Go's parser rejects as "second
+// out of range", so that such a message is not discarded for the receipt
+// time.
+//
+// A leap second has no instant of its own in Unix time, so it is pinned to
+// the LAST millisecond before the minute rolls over (23:59:59.999), not
+// pushed one second forward. Forward would put it after real messages from
+// the first second of the next day, and — used as the exclusive cursor of a
+// timestamp-only CHATHISTORY AFTER — make the resume skip them. Pinned back,
+// everything that really came later still sorts and resumes after it; the
+// cost is that messages within the leap second share one timestamp and keep
+// their arrival order.
+//
+// Accepted residual: as a timestamp cursor the pinned value sits BEFORE the
+// leap second, so a resume from it is sent the leap second's messages again.
+// That is an overlap, not a gap, and the store drops the repeats by msgid.
+// Only a server that both stamps :60 and withholds msgids can duplicate
+// them, and only one that also holds a whole page inside the one leap second
+// can fail to advance (bounded by maxBackfillPages). Resuming exactly would
+// take keeping the wire timestamp next to the stored one, for a second that
+// last occurred in 2016.
+func parseServerTime(v string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err == nil {
+		return t, nil
+	}
+	// YYYY-MM-DDThh:mm:60…: the seconds field sits at bytes 17–18.
+	if len(v) >= 20 && v[10] == 'T' && v[16] == ':' && v[17:19] == "60" {
+		if t, lerr := time.Parse(time.RFC3339Nano, v[:17]+"59"+v[19:]); lerr == nil {
+			return t.Truncate(time.Second).Add(999 * time.Millisecond), nil
+		}
+	}
+	return time.Time{}, err
 }
 
 // serverTimeSkew is how far ahead of receipt a server-time tag may be
