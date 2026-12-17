@@ -1656,7 +1656,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	case histBefore:
 		// Strictly older rows: nothing a client has loaded is invalidated,
 		// so this is announced as history_older, not history_changed.
-		h.finishBefore(ctx, c, b.target, b.count, b.end)
+		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
 		return
 	}
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
@@ -1665,7 +1665,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target)
+		h.resolveDiscovery(ctx, c, b.target, true)
 	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
