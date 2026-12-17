@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -618,22 +619,68 @@ func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string,
 	// the purge is about to take with it (the conversation's purge cutoff
 	// must not be older than something the purge deleted).
 	//
-	// The row bound and the newest time come from ONE statement: read
-	// separately, a message appended in between would fall inside the bound
-	// (and be deleted here) without its time ever being seen.
-	var upTo, newest sql.NullInt64
+	// The time reported is that of the newest row ACTUALLY deleted, taken
+	// from each delete itself (RETURNING) — not from a look at the table
+	// beforehand. A row id can be reused: when a chunk deletes the table's
+	// highest id, the next append may be given an id at or below the bound,
+	// and a later chunk then deletes that newer row too. Whatever goes, its
+	// time is counted.
+	var upTo sql.NullInt64
 	s.mu.Lock()
-	err = s.db.QueryRowContext(ctx, `SELECT MAX(id), MAX(ts) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo, &newest)
+	err = s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo)
 	s.mu.Unlock()
 	if err != nil || !upTo.Valid {
 		return 0, err
 	}
-	_, err = s.deleteChunked(ctx, nil,
-		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE buffer_id = ? AND id <= ? LIMIT ?)`, bufID, upTo.Int64)
+	for {
+		n, newest, cerr := s.purgeChunkReturning(ctx, bufID, upTo.Int64)
+		newestMs = max(newestMs, newest)
+		if cerr != nil {
+			err = cerr
+			break
+		}
+		if n < pruneChunk {
+			break // last (partial) batch
+		}
+		// Yield to waiting appends/history reads, as deleteChunked does.
+		pause := time.NewTimer(pruneChunkPause)
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			err = ctx.Err()
+		case <-pause.C:
+		}
+		if err != nil {
+			break
+		}
+	}
 	s.mu.Lock()
 	s.dropRingLocked(bufID)
 	s.mu.Unlock()
-	return newest.Int64, err
+	return newestMs, err
+}
+
+// purgeChunkReturning deletes one chunk of a buffer's rows with id <= upTo
+// and reports how many went and the newest time among them.
+func (s *Store) purgeChunkReturning(ctx context.Context, bufID, upTo int64) (n int, newestMs int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx,
+		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE buffer_id = ? AND id <= ? LIMIT ?) RETURNING ts`,
+		bufID, upTo, pruneChunk)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return n, newestMs, err
+		}
+		n++
+		newestMs = max(newestMs, ts)
+	}
+	return n, newestMs, rows.Err()
 }
 
 // purgeBufferMessages chunk-deletes one buffer's rows (s.mu taken per chunk;
