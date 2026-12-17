@@ -185,6 +185,40 @@ func TestRosterMetadataFromNumerics(t *testing.T) {
 	}
 }
 
+// When a channel's member list completes, the channel is synced: only then
+// do we know who was already there, and so only then can their metadata be
+// kept. Once per completion, a bounded number of times per connection.
+func TestMetadataSyncWhenNamesComplete(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	now := time.Unix(1000, 0)
+	m.noteNamesComplete("#Meta", now)
+	m.noteNamesComplete("#meta", now) // the same channel again before it was sent
+	if got := wireOf(m.dueMetadataSyncs(now)); got != "METADATA #meta SYNC" {
+		t.Fatalf("after NAMES: %q, want one sync of the channel, at once", got)
+	}
+	if got := wireOf(m.dueMetadataSyncs(now.Add(time.Hour))); got != "" {
+		t.Fatalf("synced twice for one NAMES: %q", got)
+	}
+	asked := 1
+	for i := 0; i < 20; i++ {
+		m.noteNamesComplete("#meta", now)
+		if wireOf(m.dueMetadataSyncs(now)) != "" {
+			asked++
+		}
+	}
+	if asked != metaSyncAttempts {
+		t.Fatalf("%d syncs of one channel on one connection, want at most %d", asked, metaSyncAttempts)
+	}
+	m.noteNamesComplete("", now)
+	if len(m.metaSyncs) != 1 {
+		t.Fatalf("%d sync entries, want just the channel's", len(m.metaSyncs))
+	}
+}
+
 // A newcomer's existing metadata is asked for, within a budget; a flood of
 // joins falls back to one sync of the channel.
 func TestMetadataJoinSyncBudget(t *testing.T) {

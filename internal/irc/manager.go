@@ -2120,6 +2120,9 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 	if in.Command == "774" { // RPL_METADATASYNCLATER
 		m.noteSyncLater(in, time.Now())
 	}
+	if in.Command == "366" && m.CapEnabled(metadataCap) { // a member list is complete
+		m.noteNamesComplete(in.Param(1), time.Now())
+	}
 	if len(m.metaSyncs) > 0 {
 		if out := m.dueMetadataSyncs(time.Now()); len(out) > 0 {
 			if err := lc.send(out); err != nil {

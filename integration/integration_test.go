@@ -585,6 +585,29 @@ func TestAccountRegistration(t *testing.T) {
 // when they join) and changes afterwards — and clearing one removes it.
 func TestMetadataDisplayNameAndAvatar(t *testing.T) {
 	addr := startErgo(t)
+
+	// Someone who is in the channel, with a display name, before we arrive.
+	early := dialRaw(t, addr, "early")
+	early.send("CAP REQ :draft/metadata-2")
+	early.waitFor(func(m *ircv4.Message) bool { return m.Command == "CAP" && m.Param(1) == "ACK" })
+	early.send("METADATA * SET display-name :Early Bird")
+	early.waitFor(func(m *ircv4.Message) bool { return m.Command == "761" && m.Param(2) == "display-name" })
+	early.send("JOIN #meta")
+	early.waitFor(func(m *ircv4.Message) bool { return m.Command == "JOIN" })
+	// Keep the idle client alive (and its socket drained) while the test runs.
+	go func() {
+		for {
+			early.c.SetReadDeadline(time.Now().Add(testTimeout))
+			m, err := early.r.ReadMessage()
+			if err != nil {
+				return
+			}
+			if m.Command == "PING" {
+				early.send("PONG :" + m.Trailing())
+			}
+		}
+	}()
+
 	st, h := newStoreAndHub(t)
 	s := startStack(t, st, h, irc.Config{
 		Name: "ergo", Addr: addr, Nick: "webuser", Channels: []string{"#meta"},
@@ -600,28 +623,35 @@ func TestMetadataDisplayNameAndAvatar(t *testing.T) {
 	pal.send("JOIN #meta")
 	pal.waitFor(func(m *ircv4.Message) bool { return m.Command == "JOIN" })
 
-	member := func() hub.MemberData {
+	memberNamed := func(nick string) hub.MemberData {
 		for _, m := range s.channelRoster("ergo", "#meta") {
-			if m.Nick == "pal" {
+			if m.Nick == nick {
 				return m
 			}
 		}
 		return hub.MemberData{}
 	}
-	expect := func(what string, ok func(hub.MemberData) bool) {
+	expectOf := func(nick, what string, ok func(hub.MemberData) bool) {
 		t.Helper()
 		deadline := time.Now().Add(testTimeout)
 		for {
-			m := member()
+			m := memberNamed(nick)
 			if ok(m) {
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: pal in the roster is %+v", what, m)
+				t.Fatalf("%s: %s in the roster is %+v", what, nick, m)
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	expect := func(what string, ok func(hub.MemberData) bool) {
+		t.Helper()
+		expectOf("pal", what, ok)
+	}
+	// The one who was there before us: known once the member list is (the
+	// roster is fetched lazily under no-implicit-names, on the first look).
+	expectOf("early", "display name of someone already in the channel", func(m hub.MemberData) bool { return m.DisplayName == "Early Bird" })
 	expect("display name set before joining", func(m hub.MemberData) bool { return m.DisplayName == "Pal the Friendly" })
 
 	pal.send("METADATA * SET avatar :https://example.org/avatars/pal-{size}.png")

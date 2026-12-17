@@ -294,6 +294,32 @@ func (m *Manager) joinSync(nick, channel string, now time.Time) *ircv4.Message {
 	return nil
 }
 
+// noteNamesComplete schedules a sync of a channel whose member list has just
+// been completed (366). That is when we first know who is in it — and so
+// the first moment the metadata of the people ALREADY there can be kept:
+// values are only stored for members we can see (setMeta), and under
+// no-implicit-names the list is not fetched until the channel is looked at.
+// It also covers a join the server processed before our subscription
+// reached it. Bounded like the other syncs. Connection goroutine only.
+func (m *Manager) noteNamesComplete(channel string, now time.Time) {
+	channel = clampRoster(channel)
+	if channel == "" {
+		return
+	}
+	key := m.isup.Fold(channel)
+	s, known := m.metaSyncs[key]
+	if !known {
+		if len(m.metaSyncs) >= maxMetaSyncs {
+			return
+		}
+		s = &metaSync{}
+		m.metaSyncs[key] = s
+	}
+	if !s.waiting && s.attempts < metaSyncAttempts {
+		s.due, s.waiting = now, true
+	}
+}
+
 // dueMetadataSyncs returns the METADATA SYNC requests whose time has come.
 func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 	var out []*ircv4.Message
