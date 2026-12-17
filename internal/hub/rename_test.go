@@ -562,4 +562,60 @@ func TestRenameDuringAnOpenHistoryBatch(t *testing.T) {
 	if !strings.Contains(ids, "a,") || !strings.Contains(ids, "b,") {
 		t.Fatalf("#new holds %q, want both replayed messages", ids)
 	}
+
+	// A REDACT replayed in a batch requested before the rename is retargeted
+	// too — before it is applied, or it would miss the message it deletes.
+	// (The request is the follow-up page for #new asked for just above.)
+	time.Sleep(5 * time.Millisecond)
+	feed(":op!u@h RENAME #new #newer :again") // that request predates this rename
+	feed(
+		":srv BATCH +h2 chathistory #new",
+		"@batch=h2;time=2026-07-15T00:00:03.000Z :bob!u@h REDACT #new a :oops",
+		":srv BATCH -h2",
+	)
+	deadline = time.Now().Add(5 * time.Second)
+	redacted := func() bool {
+		msgs, _ := h.store.Latest(ctx, "libera", "#newer", 10)
+		for _, m := range msgs {
+			if m.MsgID == "a" && m.Redacted {
+				return true
+			}
+		}
+		return false
+	}
+	for !redacted() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !redacted() {
+		t.Fatal("a replayed REDACT in a batch opened under the old name missed the moved message")
+	}
+
+	// The old name is free now and taken by a DIFFERENT channel. History
+	// requested for it after the rename is that channel's own.
+	time.Sleep(5 * time.Millisecond)
+	h.expectHistory("libera", "#old", histLatest) // asked after #old was renamed away
+	feed(
+		":srv BATCH +h3 chathistory #old",
+		"@batch=h3;msgid=other;time=2026-07-15T00:00:09.000Z :carol!u@h PRIVMSG #old :a different channel",
+		":srv BATCH -h3",
+	)
+	deadline = time.Now().Add(5 * time.Second)
+	inOld := func() bool {
+		msgs, _ := h.store.Latest(ctx, "libera", "#old", 10)
+		return len(msgs) == 1 && msgs[0].MsgID == "other"
+	}
+	for !inOld() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !inOld() {
+		t.Fatal("history requested for the reused old name was not filed under it")
+	}
+	for _, name := range []string{"#new", "#newer"} {
+		msgs, _ := h.store.Latest(ctx, "libera", name, 20)
+		for _, m := range msgs {
+			if m.MsgID == "other" {
+				t.Fatalf("the reused name's history was mixed into %s", name)
+			}
+		}
+	}
 }

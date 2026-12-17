@@ -390,6 +390,12 @@ func (h *Hub) clearRedirects(network string) {
 // maxRenamedTo bounds the renames remembered per connection.
 const maxRenamedTo = 64
 
+// renamedName is where a channel name went, and when.
+type renamedName struct {
+	to string
+	at time.Time
+}
+
 // noteRenamed remembers that a channel changed its name on this connection,
 // for the history requests still in flight under the old one.
 func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
@@ -397,31 +403,36 @@ func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
 	defer h.mu.Unlock()
 	m := h.renamedTo[network]
 	if m == nil {
-		m = make(map[string]string)
+		m = make(map[string]renamedName)
 		h.renamedTo[network] = m
 	}
 	if _, known := m[c.Fold(from)]; known || len(m) < maxRenamedTo {
-		m[c.Fold(from)] = strings.Clone(to)
+		m[c.Fold(from)] = renamedName{to: strings.Clone(to), at: time.Now()}
 	}
-	delete(m, c.Fold(to)) // the name is in use again: nothing forwards from it
 }
 
-// renamedTarget returns the name a history batch's target goes by now. A
-// CHATHISTORY reply that was already open (or requested) when the channel
-// was renamed still names the OLD channel; filing its lines there would
-// recreate the buffer the rename just moved and split the conversation
-// again, and the follow-up request would ask for the old name. Followed
-// through a few renames in a row; a name never renamed is returned as is.
-func (h *Hub) renamedTarget(network string, c Conn, target string) string {
+// renamedTarget returns the name a history batch's target goes by now.
+// asOf is when the batch was asked for. A CHATHISTORY reply that was
+// already open, or requested, when the channel was renamed still names the
+// OLD channel; filing its lines there would recreate the buffer the rename
+// just moved and split the conversation again, and the follow-up request
+// would ask for the old name.
+//
+// Only a rename LATER than asOf applies. The old name is free once the
+// channel has left it, and may be taken by a different channel: history
+// requested for THAT one — after the rename — is about the new holder of
+// the name and stays where it is. Followed through a few renames in a row;
+// a name never renamed is returned as is.
+func (h *Hub) renamedTarget(network string, c Conn, target string, asOf time.Time) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	m := h.renamedTo[network]
 	for hops := 0; hops < 4 && len(m) > 0; hops++ {
 		next, ok := m[c.Fold(target)]
-		if !ok {
+		if !ok || !asOf.Before(next.at) {
 			break
 		}
-		target = next
+		target = next.to
 	}
 	return target
 }
