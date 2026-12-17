@@ -428,6 +428,23 @@ func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
 				}
 			}
 		}
+		// What this connection knows about OLDER history — a request for it
+		// in flight, the server having none left — is about the channel and
+		// goes with it. What was known about a previous holder of the new
+		// name is void: left behind, its "nothing older" would switch off
+		// loading older history in this channel until the next reconnect.
+		foldedTo := c.Fold(to)
+		done, since := hs.beforeDone[folded], hs.beforeBusy[folded]
+		for _, name := range []string{folded, foldedTo} {
+			delete(hs.beforeDone, name)
+			delete(hs.beforeBusy, name)
+		}
+		if done {
+			hs.beforeDone[foldedTo] = true
+		}
+		if !since.IsZero() {
+			hs.beforeBusy[foldedTo] = since
+		}
 	}
 	if len(h.renamed[network]) < maxRenamesPerMessage {
 		h.renamed[network] = append(h.renamed[network], renameMove{from: folded, to: strings.Clone(to)})
