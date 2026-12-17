@@ -57,6 +57,9 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 		if err == nil {
 			delete(s.buffers, bufKey{network: network, target: fromName})
 			s.buffers[bufKey{network: network, target: to}] = fromID
+			// The hot ring's rows carry the buffer name they were cached
+			// under; drop it so nothing is served labelled with the old one.
+			s.dropRingLocked(fromID)
 		}
 		s.mu.Unlock()
 		return err == nil, err

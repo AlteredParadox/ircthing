@@ -76,6 +76,17 @@ func TestRenameBufferInPlace(t *testing.T) {
 	if got := msgIDs(t, s, "#boring"); got != "a,b" {
 		t.Fatalf("#boring holds %q, want a,b", got)
 	}
+	// Rows read back — including from the hot ring, which cached them under
+	// the old name — are labelled with the new one.
+	rows, err := s.Latest(ctx, "libera", "#boring", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rows {
+		if m.Target != "#boring" {
+			t.Fatalf("message %s reads back with Target %q, want #boring", m.MsgID, m.Target)
+		}
+	}
 	if got := msgIDs(t, s, "#boaring"); got != "" {
 		t.Fatalf("old name still holds %q", got)
 	}
