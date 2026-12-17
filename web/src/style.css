@@ -1472,6 +1472,13 @@ input::placeholder {
 	font-size: 0.9286rem;
 }
 
+.whois-info {
+	color: var(--text-dim);
+	font-size: 0.9286rem;
+	margin-top: 6px;
+	overflow-wrap: anywhere;
+}
+
 .whois-fields {
 	display: grid;
 	grid-template-columns: auto 1fr;
