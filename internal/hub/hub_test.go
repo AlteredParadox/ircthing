@@ -644,20 +644,21 @@ type fakeConn struct {
 
 	keys map[string]string // ChannelKey answers, by exact channel spelling
 
-	mu           sync.Mutex
-	sent         []*ircv4.Message
-	sendErr      error
-	partialNames map[string]bool // channels whose NAMES has not come in (see InChannel)
-	hist         []string        // RequestChatHistory calls as "target@sinceMs"
-	histOther    []string        // BEFORE / LATEST / TARGETS requests
-	histWire     []string        // every queued request as "<SUB> <target>", in send order
-	afterDelay   time.Duration   // RequestChatHistory dawdles this long before sending
-	histRefuse   bool            // CHATHISTORY requests report "not queued"
-	names        []string        // EnsureNames calls
-	multiline    []string        // SendMultiline calls
-	mlTags       []ircv4.Tags    // their tags, in step with multiline
-	monitored    []string        // last ReconcileMonitored desired list
-	monRejected  []string        // MonitorRejected
+	mu            sync.Mutex
+	sent          []*ircv4.Message
+	sendErr       error
+	partialNames  map[string]bool // channels whose NAMES has not come in (see InChannel)
+	presenceSyncs int             // SyncPresence calls
+	hist          []string        // RequestChatHistory calls as "target@sinceMs"
+	histOther     []string        // BEFORE / LATEST / TARGETS requests
+	histWire      []string        // every queued request as "<SUB> <target>", in send order
+	afterDelay    time.Duration   // RequestChatHistory dawdles this long before sending
+	histRefuse    bool            // CHATHISTORY requests report "not queued"
+	names         []string        // EnsureNames calls
+	multiline     []string        // SendMultiline calls
+	mlTags        []ircv4.Tags    // their tags, in step with multiline
+	monitored     []string        // last ReconcileMonitored desired list
+	monRejected   []string        // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
@@ -721,6 +722,12 @@ func (f *fakeConn) ChannelPage(name string, limit int, after string) (string, []
 		ms = ms[:limit]
 	}
 	return f.topic, ms, truncated, ok
+}
+
+func (f *fakeConn) SyncPresence() {
+	f.mu.Lock()
+	f.presenceSyncs++
+	f.mu.Unlock()
 }
 
 func (f *fakeConn) Send(m *ircv4.Message) error {

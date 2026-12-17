@@ -161,7 +161,9 @@ type Manager struct {
 	// EnsureNames (hub goroutine) and reset on reconnect (run goroutine).
 	// namesGen bumps on every resetNames so a NAMES send that straddles a
 	// reconnect cannot stamp its request into the fresh connection's map.
-	namesMu  sync.Mutex
+	namesMu sync.Mutex
+	// away is our own away status on the current connection (preaway.go).
+	away     awayTracker
 	namesReq map[string]bool
 	namesGen uint64
 
@@ -1249,6 +1251,12 @@ func (m *Manager) SendAll(msgs []*ircv4.Message) error {
 // connection and consumed by the next — the registered check and the
 // enqueue happen atomically with respect to disconnect and drain.
 func (m *Manager) sendAll(msgs []*ircv4.Message) error {
+	return m.sendAllAs(msgs, false)
+}
+
+// sendAllAs is sendAll; auto marks commands the manager sends on its own
+// behalf rather than the user's (see noteAway).
+func (m *Manager) sendAllAs(msgs []*ircv4.Message, auto bool) error {
 	limit := m.lineLen()
 	prefix := m.ownPrefixLen()
 	for _, msg := range msgs {
@@ -1282,8 +1290,11 @@ func (m *Manager) sendAll(msgs []*ircv4.Message) error {
 	}
 	for _, msg := range msgs {
 		m.out <- msg
-		if msg.Command == "JOIN" {
+		switch msg.Command {
+		case "JOIN":
 			m.noteJoinKeys(msg)
+		case "AWAY":
+			m.noteAway(msg, auto)
 		}
 	}
 	return nil
@@ -1800,6 +1811,9 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	registeredAt := time.Now()
 	defer func() { bo.settle(time.Since(registeredAt)) }()
 	m.emit(ctx, Event{Kind: EventState, State: StateRegistered})
+	// Attendance may have changed while we were registering, or the pre-
+	// registration AWAY was not possible (draft/pre-away).
+	m.SyncPresence()
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -1849,6 +1863,7 @@ func (lc *liveConn) flushParting() {
 func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error) {
 	hs := newHandshake(&m.cfg)
 	hs.secure = lc.secure
+	m.resetAway()
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err
 	}
@@ -1860,6 +1875,10 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 			return nil, fmt.Errorf("registration: %w", connError(lc.cctx, err))
 		}
 		out, done, err := hs.handle(in)
+		if hs.sentAway { // "AWAY *" ahead of CAP END (draft/pre-away)
+			hs.sentAway = false
+			m.noteAway(newMsg("AWAY", "*"), true)
+		}
 		// A secure CAP LS carried an STS duration policy: persist it.
 		if hs.stsDuration != nil {
 			m.applySTS(ctx, lc.addr, *hs.stsDuration)
@@ -1884,7 +1903,9 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 			m.isup.handle(in)
 			lc.blr.setLimit(m.lineLen() + maxTagBytes)
 		}
-		m.emit(ctx, Event{Kind: EventMessage, Msg: in})
+		if !m.autoAwayReply(in) {
+			m.emit(ctx, Event{Kind: EventMessage, Msg: in})
+		}
 		if done {
 			return hs, nil
 		}
@@ -1921,6 +1942,9 @@ func (m *Manager) serveLoop(ctx context.Context, lc *liveConn) error {
 func (m *Manager) processLine(ctx context.Context, lc *liveConn, in *ircv4.Message, histBatch map[string]bool, ml *multiline) error {
 	if err := m.serviceLine(ctx, lc, in); err != nil {
 		return err
+	}
+	if m.autoAwayReply(in) {
+		return nil // the answer to an AWAY of our own: not shown
 	}
 	if consumed, err := m.feedMultiline(ctx, ml, in); err != nil {
 		return err

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,4 +456,81 @@ func TestQuitNickInScrollback(t *testing.T) {
 			t.Fatalf("QUIT from unexpected prefix: %q", m.Raw)
 		}
 	}
+}
+
+// TestPreAway: what "AWAY *" (draft/pre-away) does is the server's call. On
+// Ergo it only shows for an always-on account with auto-away: such an
+// account is away while it has no present session, and a session that says
+// "AWAY *" does not count as present. So our connection, made while nobody
+// is attached, must leave the account away — the AWAY has to arrive before
+// registration completes, or attaching would flip it to present — and the
+// status must then follow attendance.
+func TestPreAway(t *testing.T) {
+	addr := startErgo(t)
+
+	reg := dialRaw(t, addr, "awayuser")
+	ns := func(cmd, wantInReply string) {
+		t.Helper()
+		reg.send("PRIVMSG NickServ :" + cmd)
+		reg.waitFor(func(m *ircv4.Message) bool {
+			return m.Command == "NOTICE" && strings.Contains(strings.ToLower(m.Trailing()), wantInReply)
+		})
+	}
+	ns("REGISTER sekrit-pw", "created")
+	ns("SET always-on true", "always-on")
+	ns("SET auto-away true", "auto-away")
+	reg.send("QUIT :done")
+
+	st, h := newStoreAndHub(t)
+	var unattended atomic.Bool
+	unattended.Store(true)
+	s := startStack(t, st, h, irc.Config{
+		Name: "ergo", Addr: addr, Nick: "awayuser",
+		SASL:       &irc.SASLConfig{Login: "awayuser", Password: "sekrit-pw"},
+		Unattended: unattended.Load,
+	})
+	s.waitRegistered()
+
+	pal := dialRaw(t, addr, "pal")
+	// away asks the server what it tells others about us.
+	away := func() bool {
+		pal.send("WHOIS awayuser")
+		isAway := false
+		pal.waitFor(func(m *ircv4.Message) bool {
+			if m.Command == "301" {
+				isAway = true
+			}
+			return m.Command == "318"
+		})
+		return isAway
+	}
+	expect := func(want bool, what string) {
+		t.Helper()
+		deadline := time.Now().Add(testTimeout)
+		for away() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: away = %v, want %v", what, !want, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	// Still away although our session is attached to the account. Give a
+	// wrongly "present" status time to show before trusting the answer.
+	time.Sleep(300 * time.Millisecond)
+	if !away() {
+		t.Fatal("connected unattended, yet the account shows as present")
+	}
+
+	// Somebody attaches; then the last browser goes again. (SetAutoAway is
+	// what makes the hub pass the change on to its connections here.)
+	unattended.Store(false)
+	if err := h.SetAutoAway(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	expect(false, "a browser attached")
+	unattended.Store(true)
+	if err := h.SetAutoAway(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	expect(true, "the last browser left")
 }

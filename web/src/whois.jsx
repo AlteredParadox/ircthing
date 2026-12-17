@@ -68,7 +68,9 @@ export function WhoisCard({ whois: w, focused }) {
 					{w.secure && <span class="whois-badge secure">secure</span>}
 					{w.away && <span class="whois-badge away">away</span>}
 				</div>
-				{w.away && <div class="whois-away">{s(w.away)}</div>}
+				{/* "*" is draft/pre-away's "not present, no reason given": the
+				    badge says it all, there is no message to show. */}
+				{w.away && w.away !== "*" && <div class="whois-away">{s(w.away)}</div>}
 				<dl class="whois-fields">
 					{fields.map(([k, v]) => (
 						<div class="whois-field" key={k}>

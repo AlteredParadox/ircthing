@@ -69,6 +69,9 @@ type Conn interface {
 	// InChannel reports whether we are in channel (joined), whether its
 	// member list is complete (known) and whether nick is on it.
 	InChannel(channel, nick string) (member, known, joined bool)
+	// SyncPresence has the connection bring its away status in line with
+	// whether anybody is attached (draft/pre-away; see presence.go).
+	SyncPresence()
 	CapEnabled(name string) bool
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
@@ -171,16 +174,23 @@ type Hub struct {
 	// before mu, never the other way round. See histsync.go.
 	histSendMu sync.Mutex
 
-	mu                sync.Mutex
-	networks          map[string]Conn
-	states            map[string]string                    // last known connection state per network
-	presence          map[string]map[string]bool           // network -> monitored nick -> online (MONITOR)
-	motdWanted        map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
-	histSync          map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
-	renameRedirects   map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
-	procs             map[string]*netProc                  // running network lifecycles
-	recoveryRows      map[string]int64                     // synthetic stopped label -> invalid DB rowid
-	sessions          map[*Session]struct{}
+	mu              sync.Mutex
+	networks        map[string]Conn
+	states          map[string]string                    // last known connection state per network
+	presence        map[string]map[string]bool           // network -> monitored nick -> online (MONITOR)
+	motdWanted      map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
+	histSync        map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
+	renameRedirects map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
+	procs           map[string]*netProc                  // running network lifecycles
+	recoveryRows    map[string]int64                     // synthetic stopped label -> invalid DB rowid
+	sessions        map[*Session]struct{}
+	// Presence (presence.go): absent is "no browser attached, grace over";
+	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
+	// loaded once.
+	absent            atomic.Bool
+	awayTimer         *time.Timer
+	awayOnce          sync.Once
+	awayOn            atomic.Bool
 	queuedBytes       atomic.Int64
 	sessionQueueBytes int64
 	hubQueueBytes     int64
@@ -243,6 +253,12 @@ type Hub struct {
 func (h *Hub) Store() *store.Store { return h.store }
 
 func New(st *store.Store) *Hub {
+	h := newHub(st)
+	h.absent.Store(true) // nobody is attached until a browser is
+	return h
+}
+
+func newHub(st *store.Store) *Hub {
 	return &Hub{
 		store:             st,
 		recentClose:       make(map[string]int64),

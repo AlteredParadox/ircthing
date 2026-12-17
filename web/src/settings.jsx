@@ -287,9 +287,11 @@ const saveQueue = { current: Promise.resolve() };
 const retentionGens = { days: { current: 0 }, max: { current: 0 } };
 const sessionGen = { current: 0 };
 const previewsGen = { current: 0 };
+const awayGen = { current: 0 };
 const retentionSaved = { current: null };
 const sessionSaved = { current: null };
 const previewsSaved = { current: null };
+const awaySaved = { current: null };
 
 // authEpoch scopes all queued settings work to one login session. Being
 // module-global, the queue survives logout — without the epoch, a mutation
@@ -325,6 +327,7 @@ export function resetSettingsSession() {
 	retentionSaved.current = null;
 	sessionSaved.current = null;
 	previewsSaved.current = null;
+	awaySaved.current = null;
 }
 
 // NickColorsRow surfaces the per-nick color overrides, which are otherwise
@@ -374,6 +377,7 @@ export function Settings({ networks, rules, onRules, prefs, prefsError, onPrefs,
 	// queue, generation guards, and confirmed-value baselines live at module
 	// level (see above) so they survive the modal closing and reopening.
 	const [previewsOn, setPreviewsOn] = useState(null); // null while loading
+	const [autoAway, setAutoAway] = useState(null); // server-side switch, null while loading
 	const [retention, setRetention] = useState(null); // { days, max } | null
 	const [sessionDays, setSessionDays] = useState(null); // login cookie lifetime
 	const [pushKey, setPushKey] = useState(null); // VAPID key; null loading, "" none
@@ -402,6 +406,7 @@ export function Settings({ networks, rules, onRules, prefs, prefsError, onPrefs,
 				max: retentionGens.max.current,
 				session: sessionGen.current,
 				previews: previewsGen.current,
+				away: awayGen.current,
 			};
 			const d = await fetchConfig();
 			if (!d || stale()) return; // logged out while the GET ran: drop it
@@ -421,6 +426,10 @@ export function Settings({ networks, rules, onRules, prefs, prefsError, onPrefs,
 		if (previewsGen.current === gens.previews) {
 			previewsSaved.current = !!d.previews; // seed the confirmed baseline
 			if (alive()) setPreviewsOn(!!d.previews);
+		}
+		if (awayGen.current === gens.away) {
+			awaySaved.current = !!d.auto_away;
+			if (alive()) setAutoAway(!!d.auto_away);
 		}
 		if (retentionGens.days.current === gens.days && retentionGens.max.current === gens.max) {
 			const ret = { days: num(d.retention_days), max: num(d.retention_max_messages) };
@@ -513,6 +522,22 @@ export function Settings({ networks, rules, onRules, prefs, prefsError, onPrefs,
 				// succeeded), not to the failed toggle's target.
 				setPreviewsOn(previewsSaved.current);
 				onPreviews?.(previewsSaved.current);
+			}
+		});
+	}
+
+	// toggleAutoAway saves the server-side "away while no browser is
+	// attached" switch; same confirm-then-show discipline as togglePreviews.
+	function toggleAutoAway(on) {
+		const gen = ++awayGen.current;
+		enqueue(async (stale) => {
+			const ok = await saveConfig({ auto_away: on });
+			if (stale()) return;
+			if (ok) {
+				awaySaved.current = on;
+				if (gen === awayGen.current) setAutoAway(on);
+			} else if (gen === awayGen.current && awaySaved.current != null) {
+				setAutoAway(awaySaved.current);
 			}
 		});
 	}
@@ -796,6 +821,31 @@ export function Settings({ networks, rules, onRules, prefs, prefsError, onPrefs,
 							onInput={(e) => onPrefs({ ...prefs, css: e.currentTarget.value })}
 						/>
 					</section>
+
+					{autoAway !== null && (
+						<section class="settings-section">
+							<div class="settings-label">Presence</div>
+							<div class="settings-note">
+								ircthing stays connected when you close the page. With this on,
+								networks that support it (the draft/pre-away capability) are told
+								that nobody is here while no browser is connected — about a
+								minute after the last one closes — and that you are back when
+								you return. What others then see is the network's decision: a
+								bouncer or an always-on account typically shows you as away.
+								An away message you set yourself with /away is never touched,
+								and networks without the capability are left alone.
+							</div>
+							<div class="pref-row">
+								<span class="pref-name">Report "not here" while no browser is connected</span>
+								<Seg
+									value={autoAway ? "on" : "off"}
+									options={["off", "on"]}
+									labels={["Off", "On"]}
+									onPick={(v) => toggleAutoAway(v === "on")}
+								/>
+							</div>
+						</section>
+					)}
 
 					<section class="settings-section">
 						<div class="settings-label">Link previews</div>

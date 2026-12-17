@@ -55,6 +55,9 @@ var wantedCaps = []string{
 	// sends with draft/oper[=<name>]. Nothing to do here but ask; the
 	// browser reads the tag off the stored line and marks the message.
 	"draft/oper-tag",
+	// draft/pre-away: AWAY before registration, and "AWAY *" for "not
+	// present, no reason given" — see preaway.go.
+	"draft/pre-away",
 	"draft/read-marker",
 	"echo-message",
 	"extended-join",
@@ -127,7 +130,10 @@ type handshake struct {
 	// secure is whether this connection runs over TLS; it gates STS
 	// handling (see sts.go). stsDuration is set when a secure CAP LS
 	// carries a duration policy, for the manager to persist.
-	secure      bool
+	secure bool
+	// sentAway is set when capEnd put an "AWAY *" on the wire ahead of CAP
+	// END (draft/pre-away); the manager takes note and clears it.
+	sentAway    bool
 	stsDuration *time.Duration
 	passSent    bool // PASS emitted (avoid double-send across start/CAP LS)
 	// challengeBuf accumulates a server SASL challenge split across
@@ -266,7 +272,7 @@ func (h *handshake) handle(m *ircv4.Message) (out []*ircv4.Message, done bool, e
 		}
 		h.saslDone = true
 		h.phase = hsAwaitWelcome
-		return []*ircv4.Message{newMsg("CAP", "END")}, false, nil
+		return h.capEnd(nil), false, nil
 
 	case "904": // ERR_SASLFAIL
 		return nil, false, errors.New("SASL authentication failed (904): bad credentials?")
@@ -438,7 +444,7 @@ func (h *handshake) handleCapLS(m *ircv4.Message) ([]*ircv4.Message, bool, error
 	reqs := h.capsToRequest()
 	if len(reqs) == 0 {
 		h.phase = hsAwaitWelcome
-		return append(out, newMsg("CAP", "END")), false, nil
+		return h.capEnd(out), false, nil
 	}
 	h.phase = hsCapAck
 	h.lastReq = reqs
@@ -501,7 +507,7 @@ func (h *handshake) handleCapACK(m *ircv4.Message) ([]*ircv4.Message, bool, erro
 		return append(out, newMsg("AUTHENTICATE", h.mech.Name())), false, nil
 	}
 	h.phase = hsAwaitWelcome
-	return append(out, newMsg("CAP", "END")), false, nil
+	return h.capEnd(out), false, nil
 }
 
 func (h *handshake) handleCapNAK() ([]*ircv4.Message, bool, error) {
@@ -520,7 +526,7 @@ func (h *handshake) handleCapNAK() ([]*ircv4.Message, bool, error) {
 		return nil, false, errors.New("server refused the capability request including sasl")
 	}
 	h.phase = hsAwaitWelcome
-	return []*ircv4.Message{newMsg("CAP", "END")}, false, nil
+	return h.capEnd(nil), false, nil
 }
 
 func (h *handshake) handleAuthenticate(m *ircv4.Message) ([]*ircv4.Message, bool, error) {
