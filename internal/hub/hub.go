@@ -2744,13 +2744,16 @@ func storeMessage(ev irc.Event) store.Message {
 	if ev.Msg.Prefix != nil {
 		sender = ev.Msg.Prefix.Name
 	}
+	// What we said to services is not kept (services.go): this covers the
+	// server's echo of it and its replay from history.
+	msg := scrubServices(ev.Msg)
 	return store.Message{
 		Time:    messageTime(ev),
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     ev.Msg.String(),
-		Text:    searchText(ev.Msg),
+		Raw:     msg.String(),
+		Text:    searchText(msg),
 	}
 }
 

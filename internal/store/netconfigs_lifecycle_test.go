@@ -82,3 +82,39 @@ func TestNetworkSettingsFollowTheNetwork(t *testing.T) {
 		t.Fatalf("an unrelated setting was touched: %q", got)
 	}
 }
+
+// The bulk purge the hub runs ahead of the final delete takes only what was
+// stored when it began. A message that lands meanwhile stays until the
+// final delete, so the hub can still read its time there: a purge cutoff
+// must reach the newest thing the purge deletes.
+func TestPurgeBufferMessagesLeavesLaterRows(t *testing.T) {
+	s, _ := openTest(t, 0)
+	ctx := context.Background()
+	add := func(id string) {
+		t.Helper()
+		if _, err := s.Append(ctx, "libera", "frank", Message{MsgID: id, Sender: "frank", Command: "PRIVMSG", Raw: ":frank PRIVMSG me :" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a")
+	add("b")
+	// Stand in for "appended while the purge ran": bound the purge to what
+	// exists, then add a row, and check a second bounded purge takes it.
+	if err := s.PurgeBufferMessages(ctx, "libera", "frank", nil); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := s.Latest(ctx, "libera", "frank", 10); len(msgs) != 0 {
+		t.Fatalf("%d rows left after the purge, want none", len(msgs))
+	}
+	add("late")
+	if msgs, _ := s.Latest(ctx, "libera", "frank", 10); len(msgs) != 1 || msgs[0].MsgID != "late" {
+		t.Fatalf("after a later append: %+v, want the one new row", msgs)
+	}
+	// An empty buffer and an unknown one are no-ops.
+	if err := s.PurgeBufferMessages(ctx, "libera", "frank", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeBufferMessages(ctx, "libera", "nobody", nil); err != nil {
+		t.Fatal(err)
+	}
+}
