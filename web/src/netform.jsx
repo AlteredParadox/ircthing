@@ -241,7 +241,7 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 								{SASL_CHOICES.map((c) => <option key={c} value={c}>{c}</option>)}
 							</select>
 						</Field>
-						{registration && (
+						{registration && !cfg.sasl?.login && (
 							<div class="settings-note">
 								No account on this network yet?{" "}
 								<button type="button" class="btn-inline" onClick={() => setRegistering(true)}>Register one…</button>
