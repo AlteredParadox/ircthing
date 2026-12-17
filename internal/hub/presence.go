@@ -94,10 +94,13 @@ func (h *Hub) sessionDetachedLocked() {
 
 // awayGraceOver runs when the grace has passed since the last session left.
 func (h *Hub) awayGraceOver() {
+	// Decided and recorded under the lock that sessions attach under: a
+	// session arriving right now either sees absent already set (and clears
+	// it, and syncs), or was counted here.
 	h.mu.Lock()
-	none := len(h.sessions) == 0
+	became := len(h.sessions) == 0 && !h.absent.Swap(true)
 	h.mu.Unlock()
-	if none && !h.absent.Swap(true) {
+	if became {
 		h.syncPresence()
 	}
 }
