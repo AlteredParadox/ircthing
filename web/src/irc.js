@@ -213,16 +213,30 @@ function markPrivate(r, ev) {
 	return r;
 }
 
-// movedKey returns a Map with the entry under `from` moved to `to` — what a
-// buffer rename does to per-buffer state such as composer drafts. An entry
-// already under `to` is kept (the destination was in use), and the map is
-// returned as it is when there is nothing to move.
-export function movedKey(map, from, to) {
-	if (from === to || !map.has(from)) return map;
-	const next = new Map(map);
-	if (!next.has(to)) next.set(to, next.get(from));
-	next.delete(from);
-	return next;
+// movedComposer moves a buffer's composer state — its unfinished draft and
+// the reply selected for it — from one buffer key to another, as a buffer
+// rename requires. The two belong together and move (or stay) as ONE unit:
+// if the destination already has a draft or a selected reply of its own,
+// that pair is kept as it is and the source's is dropped; otherwise both of
+// the source's move. Decided per map, a surviving draft could end up with
+// the other buffer's reply target — a reply the user never chose for it.
+// Returns [drafts, replies]; a map nothing changes in is returned as it is.
+export function movedComposer(drafts, replies, from, to) {
+	if (from === to || (!drafts.has(from) && !replies.has(from))) return [drafts, replies];
+	const destinationInUse = !!drafts.get(to) || !!replies.get(to);
+	const move = (map) => {
+		if (!map.has(from)) return map;
+		const next = new Map(map);
+		if (!destinationInUse) next.set(to, next.get(from));
+		next.delete(from);
+		return next;
+	};
+	const clear = (map) => {
+		// The destination keeps its pair exactly: an empty leftover on the
+		// side it does not use must not be filled from the source either.
+		return move(map);
+	};
+	return [clear(drafts), clear(replies)];
 }
 
 // renderRename is the scrollback line of a channel rename
