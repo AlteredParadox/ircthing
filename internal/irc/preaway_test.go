@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	ircv4 "gopkg.in/irc.v4"
 )
@@ -249,5 +250,72 @@ func TestSendSecretNeedsAnEncryptedConnection(t *testing.T) {
 	// It reports the generation of the connection it queued on.
 	if gen, err := m.SendSecret(reg); err != nil || len(m.out) != 1 || gen != 7 || m.ConnGeneration() != 7 {
 		t.Fatalf("over TLS: gen=%d err=%v queued=%d", gen, err, len(m.out))
+	}
+}
+
+// A reconciliation that finds the send queue full is not dropped: nothing
+// else would call again once the queue drains. It is tried again shortly,
+// and reads the situation afresh when it is.
+func TestSyncPresenceRetriesWhenTheQueueIsFull(t *testing.T) {
+	old := presenceRetry
+	presenceRetry = 10 * time.Millisecond
+	defer func() { presenceRetry = old }()
+	var unattended atomic.Bool
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox", Unattended: unattended.Load})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setRegistered(true)
+	m.caps.Store(map[string]bool{"draft/pre-away": true})
+	fill := func() {
+		for len(m.out) < cap(m.out) {
+			m.out <- newMsg("PRIVMSG", "#busy", "backlog")
+		}
+	}
+	drain := func() (away []string) {
+		for len(m.out) > 0 {
+			if msg := <-m.out; msg.Command == "AWAY" {
+				away = append(away, wireOf([]*ircv4.Message{msg}))
+			}
+		}
+		return away
+	}
+	waitAway := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if got := drain(); len(got) > 0 {
+				if len(got) != 1 || got[0] != want {
+					t.Fatalf("queued %q, want one %q", got, want)
+				}
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("no %q was queued once the queue had room", want)
+	}
+
+	// The last browser leaves while the queue is full.
+	fill()
+	unattended.Store(true)
+	m.SyncPresence()
+	m.SyncPresence() // a second call does not stack a second retry
+	if got := drain(); len(got) != 0 {
+		t.Fatalf("queued %q into a full queue", got)
+	}
+	waitAway("AWAY *") // the queue has room now: the retry gets through
+
+	// A retry reads attendance afresh: the browser is back before it runs,
+	// and what is still wrong by then (we are marked away) is what is fixed.
+	fill()
+	unattended.Store(false)
+	m.SyncPresence()
+	drain()
+	waitAway("AWAY")
+
+	// Nothing left to do: no further retries keep running.
+	time.Sleep(5 * presenceRetry)
+	if got := drain(); len(got) != 0 {
+		t.Fatalf("a retry queued %q with nothing to reconcile", got)
 	}
 }
