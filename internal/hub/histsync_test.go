@@ -27,7 +27,9 @@ import (
 	"ircthing/internal/irc"
 	"ircthing/internal/store"
 
+	"fmt"
 	ircv4 "gopkg.in/irc.v4"
+	"slices"
 )
 
 // syncHarness is a running hub on a chathistory-capable fake connection.
@@ -345,6 +347,11 @@ func TestPurgedQueryIsNotRediscovered(t *testing.T) {
 	}
 
 	// Next round: frank has said something since the purge — he is back.
+	// (The close grace that keeps stragglers from re-creating a buffer just
+	// closed has long passed by then; here the test has to say so.)
+	sh.h.mu.Lock()
+	clear(sh.h.recentClose)
+	sh.h.mu.Unlock()
 	sh.conn.mu.Lock()
 	sh.conn.histRefuse = false
 	sh.conn.mu.Unlock()
@@ -356,8 +363,33 @@ func TestPurgedQueryIsNotRediscovered(t *testing.T) {
 		"@batch=t2 :srv CHATHISTORY TARGETS frank "+stamp(time.Minute),
 		":srv BATCH -t2",
 	)
-	if got := sh.other(4, "second targets reply"); got[3] != "LATEST frank" {
-		t.Fatalf("request = %q, want LATEST frank: there is activity after the purge", got[3])
+	// Only what was said AFTER the purge is asked for: an unqualified LATEST
+	// would bring the purged messages back with the new one.
+	sh.other(3, "second targets reply: no LATEST for a purged conversation")
+	wantReq := fmt.Sprintf("frank@%d@", lastAt.UnixMilli())
+	deadline = time.Now().Add(5 * time.Second)
+	for !slices.Contains(sh.conn.histReqs(), wantReq) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := sh.conn.histReqs(); !slices.Contains(got, wantReq) {
+		t.Fatalf("AFTER requests = %v, want %q: the reopened conversation from its purge cutoff", got, wantReq)
+	}
+	// Its reply resolves the discovery and is paged forward like a resume.
+	sh.feed(
+		":srv BATCH +r1 chathistory frank",
+		"@batch=r1;msgid=f2;time="+stamp(time.Minute)+" :frank!u@h PRIVMSG AlteredParadox :are you there?",
+		":srv BATCH -r1",
+	)
+	wantNext := fmt.Sprintf("frank@%d@f2", lastAt.Add(time.Minute).UnixMilli())
+	deadline = time.Now().Add(5 * time.Second)
+	for !slices.Contains(sh.conn.histReqs(), wantNext) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := sh.conn.histReqs(); !slices.Contains(got, wantNext) {
+		t.Fatalf("AFTER requests = %v, want the follow-up %q", got, wantNext)
+	}
+	if msgs, err := sh.h.store.Latest(sh.ctx, "libera", "frank", 10); err != nil || len(msgs) != 1 || msgs[0].MsgID != "f2" {
+		t.Fatalf("frank after the reopen: %+v (err %v), want only the message from after the purge", msgs, err)
 	}
 
 	// A channel close, or an archive, records nothing.
@@ -410,14 +442,21 @@ func TestDiscoveryErrorsAndMarkers(t *testing.T) {
 	if got := watermark(); got != want {
 		t.Fatalf("watermark = %q, want %s: below erin, whose page failed to be retrieved", got, want)
 	}
-	var marks []string
-	for _, m := range sh.conn.sentMsgs() {
-		if m.Command == "MARKREAD" {
-			marks = append(marks, m.Param(0))
+	marked := func() (marks []string) {
+		for _, m := range sh.conn.sentMsgs() {
+			if m.Command == "MARKREAD" {
+				marks = append(marks, m.Param(0))
+			}
 		}
+		return marks
 	}
+	for len(marked()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // a surplus request would land here
+	marks := marked()
 	if len(marks) != 1 || marks[0] != "hank" {
-		t.Fatalf("MARKREAD requests = %v, want one for the discovered hank", marks)
+		t.Fatalf("MARKREAD requests = %v, want one for the discovered hank only (erin's page failed: no buffer)", marks)
 	}
 }
 
@@ -620,28 +659,76 @@ func TestFetchOlderRetriesAfterAnUnansweredRequest(t *testing.T) {
 	recv(t, sh.s, "ok")
 	sh.other(2, "retry after the TTL")
 
-	// The reply that comes next is finished as a BEFORE whichever of the two
-	// requests it answers, and nothing is left waiting afterwards: the stale
-	// entry must not claim an unrelated later reply.
+	// Both requests keep their place. With a resume queued behind them, the
+	// two BEFORE replies are each read as a BEFORE and the third reply as
+	// the resume — the second BEFORE reply must not be taken for it.
+	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+	older := func(ref, id string, ms int) {
+		t.Helper()
+		sh.feed(
+			":srv BATCH +"+ref+" chathistory #go",
+			fmt.Sprintf("@batch=%s;msgid=%s;time=1970-01-01T00:00:0%d.000Z :bob!u@h PRIVMSG #go :older", ref, id, ms),
+			":srv BATCH -"+ref,
+		)
+		if got := decode[HistoryOlderData](t, recv(t, sh.s, "history_older")); got.Count != 1 {
+			t.Fatalf("reply %s: history_older = %+v", ref, got)
+		}
+	}
+	older("b0", "o0", 1)
+	older("b1", "o1", 2)
 	sh.feed(
-		":srv BATCH +b1 chathistory #go",
-		"@batch=b1;msgid=o1;time=1970-01-01T00:00:01.000Z :bob!u@h PRIVMSG #go :older",
-		":srv BATCH -b1",
+		":srv BATCH +a1 chathistory #go",
+		"@batch=a1;msgid=n1;time=1970-01-01T00:00:09.000Z :bob!u@h PRIVMSG #go :newer",
+		":srv BATCH -a1",
 	)
-	if older := decode[HistoryOlderData](t, recv(t, sh.s, "history_older")); older.Count != 1 {
-		t.Fatalf("history_older = %+v", older)
+	recv(t, sh.s, "history_changed") // the resume page: announced as a change, not as older history
+}
+
+// A request whose reply never comes gives up its place after histReplyTTL,
+// so one lost reply does not shift every later reply for the target onto
+// the wrong request. And a batch nothing is waiting for is stored and
+// announced but never paged on from: it may be an OLD page (that lost
+// reply, late), and an AFTER from its last message would re-walk history
+// we hold and spend the target's page budget.
+func TestLostHistoryReplyGivesUpItsPlace(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.seed("#go", "old", 5000)
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 1, FetchOlderReq{Network: "libera", Buffer: "#go"}))
+	recv(t, sh.s, "ok")
+	sh.other(1, "fetch_older")
+	// No reply; long enough to be presumed lost.
+	sh.h.mu.Lock()
+	sh.h.histStateLocked("libera").pending["#go"][0].at = time.Now().Add(-histReplyTTL - time.Second)
+	sh.h.mu.Unlock()
+
+	// A resume sent now is answered as a resume.
+	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+	sh.feed(
+		":srv BATCH +a1 chathistory #go",
+		":srv BATCH -a1", // empty: nothing newer, no follow-up
+	)
+	recv(t, sh.s, "history_changed")
+	if got := sh.h.claimHistory("libera", "#go"); got != histUnasked {
+		t.Fatalf("request kind %d is still queued", got)
 	}
-	if got := sh.h.claimHistory("libera", "#go"); got != histAfter {
-		t.Fatalf("a request kind (%d) is still queued after the BEFORE was answered", got)
-	}
-	// Should the timed-out request's own reply turn up after all, it is an
-	// unasked-for page: stored and announced, not taken for a BEFORE.
+
+	// The lost reply turns up after all.
+	sh.conn.mu.Lock()
+	asked := len(sh.conn.hist) + len(sh.conn.histOther)
+	sh.conn.mu.Unlock()
 	sh.feed(
 		":srv BATCH +b0 chathistory #go",
 		"@batch=b0;msgid=o0;time=1970-01-01T00:00:00.500Z :bob!u@h PRIVMSG #go :older still",
 		":srv BATCH -b0",
 	)
 	recv(t, sh.s, "history_changed")
+	time.Sleep(20 * time.Millisecond) // a follow-up request would land here
+	sh.conn.mu.Lock()
+	now := len(sh.conn.hist) + len(sh.conn.histOther)
+	sh.conn.mu.Unlock()
+	if now != asked {
+		t.Fatalf("an unasked-for page triggered %d more history request(s): %v %v", now-asked, sh.conn.hist, sh.conn.histOther)
+	}
 }
 
 // A retrieval error on a BEFORE is not "nothing older": the offer stays.

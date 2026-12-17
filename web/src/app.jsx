@@ -1559,6 +1559,7 @@ export function App() {
 				if ((historyGen.current[key] || 0) !== gen) return;
 				failedHistory.current.delete(key);
 				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key)));
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {
 				// Record the failure so the effect doesn't immediately refire;
@@ -2209,8 +2210,21 @@ export function App() {
 						},
 					};
 				});
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {});
+	}
+
+	// armOlderExpiry bounds how long a buffer shows "fetching older history":
+	// a server that never answers must not leave it up forever. It is armed
+	// by the browser that asks AND by one that merely adopts the state from
+	// a history page (another device asked) — the hub lets go of an
+	// unanswered request after the same 30 seconds, without announcing it.
+	function armOlderExpiry(key) {
+		clearTimeout(olderTimers.current[key]);
+		olderTimers.current[key] = setTimeout(() => {
+			setMsgs((m) => (m[key]?.olderPending ? { ...m, [key]: { ...m[key], olderPending: false } } : m));
+		}, 30000);
 	}
 
 	// fetchOlder asks the server (CHATHISTORY BEFORE, via the hub) for
@@ -2224,9 +2238,7 @@ export function App() {
 		const key = activeKey;
 		const patch = (p) => setMsgs((m) => (m[key] ? { ...m, [key]: { ...m[key], ...p } } : m));
 		patch({ olderPending: true });
-		// A server that never answers must not leave "fetching…" up forever.
-		clearTimeout(olderTimers.current[key]);
-		olderTimers.current[key] = setTimeout(() => patch({ olderPending: false }), 30000);
+		armOlderExpiry(key);
 		s.request("fetch_older", { network: buf.network, buffer: buf.buffer }).catch((e) => {
 			clearTimeout(olderTimers.current[key]);
 			// Nothing older, or no server-side history here: withdraw the offer.

@@ -53,8 +53,7 @@ type histKind uint8
 
 const (
 	// histAfter is a resume after reconnect (AFTER <newest stored>): paged
-	// forward until the gap is closed. Also the kind of a batch nobody
-	// asked for.
+	// forward until the gap is closed.
 	histAfter histKind = iota
 	// histLatest is the newest page of a channel we held nothing of
 	// (LATEST *), fetched on a first join.
@@ -68,6 +67,17 @@ const (
 	histBefore
 	// histTargets marks the draft/chathistory-targets batch itself.
 	histTargets
+	// histReopen is the history of a conversation the user purged that has
+	// since had new activity (AFTER <its purge cutoff>): only what was said
+	// after the purge comes back. It resolves a discovery like histDiscover
+	// and is paged forward like a resume.
+	histReopen
+	// histUnasked is a chathistory batch no request of ours is waiting for
+	// — the late reply to a request that timed out, or something a server
+	// volunteers. Its lines are stored and announced like any replay, but
+	// nothing is concluded from it and it is never paged on from: its
+	// timestamps say nothing about where our own resume stands.
+	histUnasked
 )
 
 const (
@@ -82,6 +92,13 @@ const (
 	// targetsLookback is the TARGETS window on a network we have never
 	// asked before.
 	targetsLookback = 7 * 24 * time.Hour
+	// histReplyTTL is how long a request waits for its reply before it is
+	// presumed lost and gives up its place in the FIFO. Until then the place
+	// is kept whatever else happens — replies come in the order requests
+	// went out, so every sent request must stay attributable — and without
+	// the limit one lost reply would shift every later reply for the target
+	// onto the wrong request for the rest of the connection.
+	histReplyTTL = 2 * time.Minute
 	// beforeBusyTTL is how long a BEFORE may stay "in flight" without a
 	// reply before another may be sent. Without it a request the server
 	// never answers (or fails without naming the target) would leave "load
@@ -89,11 +106,17 @@ const (
 	beforeBusyTTL = 30 * time.Second
 )
 
+// pendingHist is one request awaiting its reply.
+type pendingHist struct {
+	kind histKind
+	at   time.Time
+}
+
 // histSync is one network's connection-scoped chathistory bookkeeping,
 // reset on every new connection. Guarded by h.mu.
 type histSync struct {
-	// pending is the per-target FIFO of outstanding request kinds.
-	pending map[string][]histKind
+	// pending is the per-target FIFO of outstanding requests.
+	pending map[string][]pendingHist
 	// beforeBusy records when a BEFORE for a target was sent and is still
 	// unanswered; beforeDone the targets the server has nothing older for
 	// (an empty or end-tagged reply, or a FAIL naming it).
@@ -136,7 +159,7 @@ func (h *Hub) histStateLocked(network string) *histSync {
 	hs := h.histSync[network]
 	if hs == nil {
 		hs = &histSync{
-			pending:    make(map[string][]histKind),
+			pending:    make(map[string][]pendingHist),
 			beforeBusy: make(map[string]time.Time),
 			beforeDone: make(map[string]bool),
 		}
@@ -160,11 +183,21 @@ func (h *Hub) expectHistory(network, folded string, kind histKind) bool {
 	defer h.mu.Unlock()
 	hs := h.histStateLocked(network)
 	q, known := hs.pending[folded]
+	q = dropLostRequests(q, time.Now())
 	if (!known && len(hs.pending) >= maxBackfillTargets) || len(q) >= maxPendingPerTarget {
 		return false
 	}
-	hs.pending[folded] = append(q, kind)
+	hs.pending[folded] = append(q, pendingHist{kind: kind, at: time.Now()})
 	return true
+}
+
+// dropLostRequests removes the leading requests that have waited longer
+// than histReplyTTL: their replies are not coming.
+func dropLostRequests(q []pendingHist, now time.Time) []pendingHist {
+	for len(q) > 0 && now.Sub(q[0].at) > histReplyTTL {
+		q = q[1:]
+	}
+	return q
 }
 
 func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
@@ -176,7 +209,7 @@ func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
 	}
 	q := hs.pending[folded]
 	for i := len(q) - 1; i >= 0; i-- { // the newest entry of that kind is ours
-		if q[i] == kind {
+		if q[i].kind == kind {
 			q = append(q[:i], q[i+1:]...)
 			break
 		}
@@ -188,18 +221,23 @@ func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
 	}
 }
 
-// claimHistory pops the oldest outstanding request kind for a target: the
-// one the reply now starting belongs to. Nothing outstanding means a batch
-// we did not ask for, treated as a resume page.
+// claimHistory pops the oldest outstanding request for a target: the one
+// the reply now starting belongs to. Nothing outstanding (or nothing that
+// has not been waiting too long to be believed) means a batch we did not
+// ask for (histUnasked).
 func (h *Hub) claimHistory(network, folded string) histKind {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	hs := h.histSync[network]
-	if hs == nil || len(hs.pending[folded]) == 0 {
-		return histAfter
+	if hs == nil {
+		return histUnasked
 	}
-	q := hs.pending[folded]
-	kind := q[0]
+	q := dropLostRequests(hs.pending[folded], time.Now())
+	if len(q) == 0 {
+		delete(hs.pending, folded)
+		return histUnasked
+	}
+	kind := q[0].kind
 	if len(q) == 1 {
 		delete(hs.pending, folded)
 	} else {
@@ -262,7 +300,9 @@ func (h *Hub) markJoinHistoryRead(ctx context.Context, c Conn, b *histBatch) {
 // targetsSettingKey is where a network's TARGETS watermark is kept: a
 // server-clock time (unix ms) up to which every conversation the server
 // listed has been dealt with.
-func targetsSettingKey(network string) string { return "chathistory_targets_until:" + network }
+func targetsSettingKey(network string) string {
+	return store.ChatHistoryTargetsPrefix + network
+}
 
 func (h *Hub) targetsWatermark(ctx context.Context, network string) int64 {
 	v, err := h.store.Setting(ctx, targetsSettingKey(network))
@@ -289,7 +329,7 @@ func (h *Hub) raiseTargetsWatermark(ctx context.Context, network string, ms int6
 
 // purgedSettingKey is where a network's purge cutoffs are kept: a JSON
 // object of folded query name -> unix ms.
-func purgedSettingKey(network string) string { return "chathistory_purged:" + network }
+func purgedSettingKey(network string) string { return store.ChatHistoryPurgedPrefix + network }
 
 // maxPurgeCutoffs bounds the cutoffs kept per network; the oldest go first.
 const maxPurgeCutoffs = 256
@@ -447,7 +487,11 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 	folded := c.Fold(name)
 	h.mu.Lock()
 	round := h.histStateLocked(ev.Network).targets
-	dismissed := round != nil && ms <= round.purged[folded]
+	var cutoff int64
+	if round != nil {
+		cutoff = round.purged[folded]
+	}
+	dismissed := round != nil && ms <= cutoff
 	room := round != nil && !dismissed && round.started < maxTargetDiscoveries
 	if room {
 		round.started++
@@ -462,7 +506,7 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 		h.noteTarget(ev.Network, ms, true)
 		return
 	}
-	if room && h.sendHistory(c, name, histDiscover, func() bool { return c.RequestHistoryLatest(name) }) {
+	if room && h.discover(c, name, cutoff) {
 		return
 	}
 	// Over the bound, or it could not be queued: not fetched, so the
@@ -471,6 +515,17 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 	delete(round.fetching, folded)
 	h.mu.Unlock()
 	h.noteTarget(ev.Network, ms, false)
+}
+
+// discover requests the history of a conversation TARGETS listed and we
+// hold no buffer for: its latest page — or, for one the user purged
+// (cutoff > 0), only what was said after the purge. An unqualified LATEST
+// there would bring the purged messages straight back.
+func (h *Hub) discover(c Conn, name string, cutoff int64) bool {
+	if cutoff > 0 {
+		return h.sendHistory(c, name, histReopen, func() bool { return c.RequestChatHistory(name, cutoff, "") })
+	}
+	return h.sendHistory(c, name, histDiscover, func() bool { return c.RequestHistoryLatest(name) })
 }
 
 // noteTarget records a target of the current round as dealt with (done) or
@@ -521,13 +576,23 @@ func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string, fetch
 		}
 	}
 	h.mu.Unlock()
-	if fetched && c.CapEnabled("draft/read-marker") {
-		// The buffer did not exist when backfill asked for the query
-		// markers; another client of the account may have read this
-		// conversation already. The reply flows through applyUpstreamMarker.
-		_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{target}})
-	}
 	h.finishTargetsRound(ctx, c)
+}
+
+// fetchDiscoveredMarker asks for the shared read position of a conversation
+// a discovery has just stored. The buffer did not exist when backfill asked
+// for the query markers, and another client of the account may have read
+// the conversation already; the reply flows through applyUpstreamMarker.
+// Nothing is asked when the discovery stored nothing (an empty page, lines
+// all dropped): there is no buffer to mark.
+func (h *Hub) fetchDiscoveredMarker(ctx context.Context, c Conn, target string) {
+	if !c.CapEnabled("draft/read-marker") {
+		return
+	}
+	if _, known, err := h.store.FindBuffer(ctx, c.Name(), target, c.Fold); err != nil || !known {
+		return
+	}
+	_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{target}})
 }
 
 // finishTargets notes that the draft/chathistory-targets batch has ended.
@@ -630,9 +695,9 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	h.mu.Unlock()
 	// If an earlier BEFORE outlived beforeBusyTTL unanswered, its place in
 	// the FIFO is KEPT: its reply may still come, and must then be taken for
-	// what it is rather than shift every later reply onto the wrong kind.
-	// Both entries are BEFOREs, so whichever reply arrives first is finished
-	// correctly either way; finishBefore clears whatever is left over.
+	// what it is rather than shift every later reply onto the wrong request.
+	// It gives the place up only when histReplyTTL presumes it lost; a reply
+	// that turns up after that is histUnasked — stored, never paged from.
 	if !h.sendHistory(c, buffer, histBefore, func() bool {
 		return c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID)
 	}) {
@@ -656,22 +721,6 @@ func (h *Hub) finishBefore(ctx context.Context, c Conn, target string, count int
 	delete(hs.beforeBusy, key)
 	if exhausted && len(hs.beforeDone) < maxBackfillTargets {
 		hs.beforeDone[key] = true
-	}
-	// No BEFORE is awaited for this target now. An entry still queued is one
-	// whose request timed out (see fetchOlder) and was answered by this
-	// reply's twin; left in place it would claim the next unrelated reply.
-	if q := hs.pending[key]; len(q) > 0 {
-		kept := q[:0]
-		for _, k := range q {
-			if k != histBefore {
-				kept = append(kept, k)
-			}
-		}
-		if len(kept) == 0 {
-			delete(hs.pending, key)
-		} else {
-			hs.pending[key] = kept
-		}
 	}
 	h.mu.Unlock()
 	h.broadcast(envelope("history_older", 0, HistoryOlderData{
@@ -716,7 +765,7 @@ func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	switch h.claimHistory(ev.Network, c.Fold(target)) {
 	case histBefore:
 		h.finishBefore(ctx, c, target, 0, final)
-	case histDiscover:
+	case histDiscover, histReopen:
 		h.resolveDiscovery(ctx, c, target, final)
 	}
 }
