@@ -199,7 +199,8 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 		sources = addSources(prev.froms, from)
 		delete(redirects, c.Fold(from))
 	}
-	if cur, pending := redirects[folded]; pending {
+	cur, pending := redirects[folded]
+	if pending {
 		sources = addSources(cur.froms, sources...)
 	}
 	_, _, joined := c.Channel(to)
@@ -211,6 +212,14 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 		delete(redirects, folded)
 	}
 	h.mu.Unlock()
+	if pending && !joined {
+		// A JOIN for this destination is already on its way (another old
+		// name redirected here a moment ago). The names are merged into its
+		// record; a second JOIN would add nothing — and if it could not be
+		// queued, its error path would throw away the record the first JOIN
+		// is about to confirm.
+		return
+	}
 	if joined {
 		// Already in the destination (both names were saved, and the new
 		// one was joined first): no JOIN is needed, and none will come back

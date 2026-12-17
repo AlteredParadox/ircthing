@@ -196,6 +196,7 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 	// "/join #foo <key>" was attempted with, moved there by the manager —
 	// takes precedence over the saved one.
 	c.keys["#bar"] = "explicit"
+	h.clearRedirects("libera") // a fresh redirect, not one converging on a pending JOIN
 	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed"))
 	if sent := c.sentMsgs(); sent[len(sent)-1].String() != "JOIN #bar explicit" {
 		t.Fatalf("sent = %v, want the last JOIN to carry the connection's key", sent)
@@ -372,7 +373,19 @@ func TestChannelRenameAliasesAndMute(t *testing.T) {
 	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}}
 
 	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #alias1 #real :renamed"))
+	// The second alias converges on a destination whose JOIN is already
+	// pending: no second JOIN — and none that could fail and take the first
+	// one's record with it (the send queue is full from here on).
+	c.mu.Lock()
+	c.sendErr = irc.ErrSendQueueFull
+	c.mu.Unlock()
 	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #alias2 #real :renamed"))
+	c.mu.Lock()
+	c.sendErr = nil
+	c.mu.Unlock()
+	if sent := c.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #real" {
+		t.Fatalf("sent = %v, want the one JOIN #real", sent)
+	}
 	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #real"))
 	if got := channels(); got != "#first,#middle,#other,#real" {
 		t.Fatalf("autojoin after two aliases converged = %q, want both gone and #real saved", got)
