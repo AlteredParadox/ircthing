@@ -481,6 +481,14 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ChanTypesKnown reports whether the server has advertised CHANTYPES on
+// this connection. Until it has, ChanTypes is only the default — after a
+// reconnect, for instance, before the new connection's ISUPPORT arrives.
+func (m *Manager) ChanTypesKnown() bool {
+	_, ok := m.isup.Raw("CHANTYPES")
+	return ok
+}
+
 // AccountExtban returns the ban-mask prefix matching a services account
 // ("$R:", "~account:"), or "" when the server advertises none.
 func (m *Manager) AccountExtban() string { return m.isup.AccountExtban() }
