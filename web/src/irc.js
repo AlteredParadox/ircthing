@@ -746,22 +746,30 @@ export function groupMembers(members) {
 //     notification goes out within 3 seconds of another;
 //   - "paused" once when input rests non-empty (owner calls pause()
 //     from an idle timer);
-//   - "done" once when the field is cleared or composing is abandoned.
+//   - "done" once when the field is cleared or composing is abandoned —
+//     unless that falls inside the 3 seconds, in which case it is not sent
+//     (it is optional; the remote indicator expires by itself).
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
-	constructor(send, now = () => Date.now(), later = (fn, ms) => setTimeout(fn, ms)) {
+	// `shared` is where the time of the last notification lives. Passing one
+	// object per target (see typingClock) to every sender created for that
+	// target keeps the 3s throttle per TARGET, as the spec words it, rather
+	// than per sender: the composer makes a fresh sender on every buffer
+	// switch, and switching away and back must not reset the interval.
+	constructor(send, now = () => Date.now(), shared = { lastSent: 0 }) {
 		this.send = send;
 		this.now = now;
-		this.later = later;
-		this.lastSent = 0;
+		this.shared = shared;
 		this.state = "none"; // none | active | paused
-		this.doneDue = false; // a "done" is waiting out the throttle window
+	}
+
+	throttled() {
+		return this.now() - this.shared.lastSent < 3000;
 	}
 
 	notify(state) {
-		this.lastSent = this.now();
-		this.doneDue = false;
+		this.shared.lastSent = this.now();
 		this.send(state);
 	}
 
@@ -773,9 +781,9 @@ export class TypingSender {
 			this.done();
 			return;
 		}
-		// Typing again supersedes a "done" still waiting out the window.
-		this.doneDue = false;
-		if (this.now() - this.lastSent >= 3000) {
+		// Composing, whether or not a notification can go out right now.
+		if (this.state === "none") this.state = "active";
+		if (!this.throttled()) {
 			this.state = "active";
 			this.notify("active");
 		}
@@ -783,37 +791,46 @@ export class TypingSender {
 
 	// pause is called by the owner's idle timer while text remains.
 	pause(text) {
-		if (this.state === "active" && text && !text.startsWith("/")) {
+		if (this.state === "active" && text && !text.startsWith("/") && !this.throttled()) {
 			this.state = "paused";
 			this.notify("paused");
 		}
 	}
 
-	// done is called when the input clears without sending. The throttle
-	// covers it too — "any typing notification is not sent within 3 seconds
-	// of another one for a given target" — so a "done" that would land
-	// inside the window (type one character, delete it) waits for the window
-	// to close instead. Typing again or sending in the meantime drops it.
+	// done is called when the input clears without sending. "Input event
+	// handlers MUST be throttled so that any typing notification is not sent
+	// within 3 seconds of another one for a given target", and done itself
+	// only "MAY be sent" — so inside the window it is simply not sent. The
+	// remote indicator then expires by itself (6s after an active). No
+	// timer: a deferred done could fire after the user had resumed typing,
+	// or after another sender for the same target had taken over.
 	done() {
 		if (this.state === "none") return;
 		this.state = "none";
-		const wait = 3000 - (this.now() - this.lastSent);
-		if (wait <= 0) {
-			this.notify("done");
-			return;
-		}
-		this.doneDue = true;
-		this.later(() => {
-			if (this.doneDue && this.state === "none") this.notify("done");
-		}, wait);
+		if (!this.throttled()) this.notify("done");
 	}
 
 	// messageSent ends the session without a notification: the delivered
 	// message clears remote indicators by itself.
 	messageSent() {
 		this.state = "none";
-		this.doneDue = false;
 	}
+}
+
+// typingClock returns the shared throttle state for one target (a
+// "network\nbuffer" key): every TypingSender made for that target gets the
+// same object. Bounded, oldest first out — a dropped entry only means one
+// notification may go out early.
+const typingClocks = new Map();
+const MAX_TYPING_CLOCKS = 256;
+export function typingClock(key) {
+	let c = typingClocks.get(key);
+	if (!c) {
+		if (typingClocks.size >= MAX_TYPING_CLOCKS) typingClocks.delete(typingClocks.keys().next().value);
+		c = { lastSent: 0 };
+		typingClocks.set(key, c);
+	}
+	return c;
 }
 
 // typingText renders the indicator wording for a set of typing nicks.
