@@ -100,6 +100,7 @@ func (h *Hub) applyRename(ctx context.Context, c Conn, ev irc.Event) {
 	}
 	h.bufferMutationMu.Unlock()
 
+	h.noteRenamed(ev.Network, c, from, to)
 	if renamed && oldName != newName {
 		h.renameMute(ctx, ev.Network, oldName, newName)
 	}
@@ -142,6 +143,7 @@ func (h *Hub) moveBuffer(ctx context.Context, c Conn, network, from, to string) 
 		h.broadcast(envelope("buffer_renamed", 0, BufferRenamedData{Network: network, From: oldName, To: newName}))
 	}
 	h.bufferMutationMu.Unlock()
+	h.noteRenamed(network, c, from, to)
 	if moved {
 		h.renameMute(ctx, network, oldName, newName)
 	}
@@ -381,5 +383,45 @@ func (h *Hub) renameMute(ctx context.Context, network, from, to string) {
 func (h *Hub) clearRedirects(network string) {
 	h.mu.Lock()
 	delete(h.renameRedirects, network)
+	delete(h.renamedTo, network)
 	h.mu.Unlock()
+}
+
+// maxRenamedTo bounds the renames remembered per connection.
+const maxRenamedTo = 64
+
+// noteRenamed remembers that a channel changed its name on this connection,
+// for the history requests still in flight under the old one.
+func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m := h.renamedTo[network]
+	if m == nil {
+		m = make(map[string]string)
+		h.renamedTo[network] = m
+	}
+	if _, known := m[c.Fold(from)]; known || len(m) < maxRenamedTo {
+		m[c.Fold(from)] = strings.Clone(to)
+	}
+	delete(m, c.Fold(to)) // the name is in use again: nothing forwards from it
+}
+
+// renamedTarget returns the name a history batch's target goes by now. A
+// CHATHISTORY reply that was already open (or requested) when the channel
+// was renamed still names the OLD channel; filing its lines there would
+// recreate the buffer the rename just moved and split the conversation
+// again, and the follow-up request would ask for the old name. Followed
+// through a few renames in a row; a name never renamed is returned as is.
+func (h *Hub) renamedTarget(network string, c Conn, target string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m := h.renamedTo[network]
+	for hops := 0; hops < 4 && len(m) > 0; hops++ {
+		next, ok := m[c.Fold(target)]
+		if !ok {
+			break
+		}
+		target = next
+	}
+	return target
 }

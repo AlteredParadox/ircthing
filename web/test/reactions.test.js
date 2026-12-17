@@ -160,6 +160,9 @@ test("reaction senders are compared with the network's casemapping", () => {
 	is(strict("A[~"), "a{~");
 	is(foldFor("")("A[~"), "a{^");
 	is(foldFor("unknown")("A[~"), "a{^");
+	// Letters fold as IRC folds them: A–Z only.
+	is(foldFor("ascii")("ÉCOLE"), "École", "É is not folded: only A–Z are");
+	is(foldFor("rfc1459")("K\u212A"), "k\u212A", "the Kelvin sign is not a k");
 	// A capture replays with the fold its pushes arrived under.
 	const store = new Map();
 	const cap = captureReactions(store, "k");

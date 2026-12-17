@@ -174,15 +174,19 @@ type Hub struct {
 	// before mu, never the other way round. See histsync.go.
 	histSendMu sync.Mutex
 
-	mu                sync.Mutex
-	networks          map[string]Conn
-	states            map[string]string                    // last known connection state per network
-	presence          map[string]map[string]bool           // network -> monitored nick -> online (MONITOR)
-	motdWanted        map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
-	histSync          map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
-	renameRedirects   map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
-	procs             map[string]*netProc                  // running network lifecycles
-	recoveryRows      map[string]int64                     // synthetic stopped label -> invalid DB rowid
+	mu              sync.Mutex
+	networks        map[string]Conn
+	states          map[string]string                    // last known connection state per network
+	presence        map[string]map[string]bool           // network -> monitored nick -> online (MONITOR)
+	motdWanted      map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
+	histSync        map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
+	renameRedirects map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
+	// renamedTo is, per network, folded old channel name -> current name,
+	// for history batches that were open when the rename arrived (see
+	// renamedTarget). Guarded by mu; cleared with renameRedirects.
+	renamedTo         map[string]map[string]string
+	procs             map[string]*netProc // running network lifecycles
+	recoveryRows      map[string]int64    // synthetic stopped label -> invalid DB rowid
 	sessions          map[*Session]struct{}
 	queuedBytes       atomic.Int64
 	sessionQueueBytes int64
@@ -255,6 +259,7 @@ func New(st *store.Store) *Hub {
 		motdWanted:        make(map[string][]string),
 		histSync:          make(map[string]*histSync),
 		renameRedirects:   make(map[string]map[string]renameRedirect),
+		renamedTo:         make(map[string]map[string]string),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -1024,6 +1029,11 @@ func (h *Hub) persistEvent(ctx context.Context, c Conn, ev irc.Event, replay boo
 	if !replay {
 		h.bufferMutationMu.Lock()
 		defer h.bufferMutationMu.Unlock()
+	}
+	if replay && batch != nil {
+		// The channel this history batch is for may have been renamed since
+		// the batch opened: its remaining lines belong under the new name.
+		batch.target = h.renamedTarget(ev.Network, c, batch.target)
 	}
 	target, ok := persistBuffer(ev, c, replay, batch, h.queryOpenFn(ctx, ev.Network, c))
 	if !ok {
@@ -1941,6 +1951,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
+	b.target = h.renamedTarget(ev.Network, c, b.target) // renamed while the batch was open
 	h.announceTouched(ctx, ev.Network, c, b)
 	switch b.kind {
 	case histTargets:
