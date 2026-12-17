@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { applyReactionLog, applyReactionPush, captureReactions, foldFor, reactedBy, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
+import { applyReactionLog, applyReactionPush, captureReactions, foldFor, reactedBy, reactionBytes, releaseReactions, rememberReaction, trimNewest } from "../src/irc.js";
 
 const list = () => [
 	{ id: 1, msgid: "m1", raw: "a" },
@@ -169,4 +169,22 @@ test("reaction senders are compared with the network's casemapping", () => {
 	rememberReaction(store, "k", { msgid: "m1", nick: "Nick[", reaction: "x", fold: ascii });
 	rememberReaction(store, "k", { msgid: "m1", nick: "Nick{", reaction: "x", fold: ascii });
 	eq(applyReactionLog(l, cap)[0].reactions, [{ reaction: "x", nicks: ["Nick[", "Nick{"] }]);
+});
+
+// A window paged back into history keeps its byte budget when reactions
+// grow it — by giving up rows at the NEW end, never the ones being read.
+test("trimNewest keeps the historical end within the budget", () => {
+	const size = (e) => e.raw.length + reactionBytes(e);
+	const rows = ["old-1", "old-2", "mid", "new-1", "new-2"].map((id) => ({ id, raw: "x".repeat(100) }));
+	const total = rows.reduce((t, e) => t + size(e), 0);
+	is(trimNewest(rows, total, 1000, size).list, rows, "within budget: untouched");
+	// A reaction push enlarges an old row past the budget.
+	const grown = applyReactionPush(rows.map((e) => ({ ...e, msgid: e.id })), { msgid: "old-1", nick: "a".repeat(120), reaction: "👍" });
+	const bytes = grown.reduce((t, e) => t + size(e), 0);
+	const w = trimNewest(grown, bytes, 450, size);
+	eq(w.list.map((e) => e.id), ["old-1", "old-2", "mid"], "the newest rows went, the ones being read stayed");
+	is(w.bytes <= 450, true);
+	is(w.bytes, w.list.reduce((t, e) => t + size(e), 0));
+	// The first row is kept even if it alone is over the budget.
+	is(trimNewest(grown, bytes, 10, size).list.length, 1);
 });

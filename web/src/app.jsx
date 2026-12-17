@@ -18,7 +18,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
 import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
 import { applyReactionLog, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "./irc.js";
-import { foldFor } from "./irc.js";
+import { foldFor, trimNewest } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -1423,11 +1423,14 @@ export function App() {
 				// Reactions count towards the buffer's byte budget. At the
 				// tail a change to them is enforced against it like an
 				// append (oldest rows go). In a window paged back into
-				// history nothing is trimmed here — as for live appends:
-				// dropping from the front would take away the very rows
-				// being read; that window is bounded when it next pages.
+				// history the budget is enforced from the OTHER end, as
+				// paging back does: the rows being read are the old ones, so
+				// the newest go — they reload on the way forward.
 				const bytes = listBytes(list);
-				if (cur.atTail === false) return { ...m, [key]: { ...cur, list, bytes } };
+				if (cur.atTail === false) {
+					const w = trimNewest(list, bytes, MAX_BUFFER_BYTES, evBytes);
+					return { ...m, [key]: { ...cur, list: w.list, bytes: w.bytes } };
+				}
 				const t = trimBuffer(list, bytes, cur.reachedTop);
 				return { ...m, [key]: { ...cur, list: t.list, bytes: t.bytes, reachedTop: t.reachedTop } };
 			});
