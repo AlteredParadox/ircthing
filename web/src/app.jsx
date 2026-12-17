@@ -17,7 +17,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
 import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
-import { applyReactionLog, rememberReaction } from "./irc.js";
+import { applyReactionLog, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -57,7 +57,7 @@ const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 // hostile card ~4x and lets the byte budget be bypassed.
 function evBytes(ev) {
 	if (ev.whois) return 18 * 1024;
-	return (ev.raw ? ev.raw.length : 0) + (ev.text ? ev.text.length : 0) + 48;
+	return (ev.raw ? ev.raw.length : 0) + (ev.text ? ev.text.length : 0) + 48 + reactionBytes(ev);
 }
 function listBytes(list) {
 	let t = 0;
@@ -294,7 +294,7 @@ function applyRedaction(m, key, d) {
 // mergeHistoryPage installs a fetched page, keeping events that streamed
 // in while the fetch was in flight (the page is authoritative for what
 // it covers).
-function mergeHistoryPage(m, key, page, tombstones, reactionLog) {
+function mergeHistoryPage(m, key, page, tombstones) {
 	const cur = m[key];
 	// An installed jump/search window is a non-tail slice (atTail === false).
 	// An initial tail load must not merge into it: that would splice the
@@ -304,7 +304,7 @@ function mergeHistoryPage(m, key, page, tombstones, reactionLog) {
 	// in-flight load early; this guards the re-dispatch race belt-and-braces.)
 	if (cur?.loaded && cur.atTail === false) return m;
 	const pageMsgs = page.messages || [];
-	const merged = applyReactionLog(applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones), reactionLog);
+	const merged = applyReactionLog(applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones), page.reactionDeltas);
 	// Enforce the byte/count budget here too: prev.list (≤ budget) plus a fresh
 	// page can exceed MAX_BUFFER_BYTES, and although a live append re-trims, a
 	// quiet buffer would sit oversized until then. This is a tail load, so
@@ -501,9 +501,8 @@ export function App() {
 	// buffer recreated under the same name must still tombstone), and the
 	// rememberRedaction bounds (128 buffers x 400 ids) already cap growth.
 	const redactedIds = useRef(new Map());
-	// Recent reaction pushes per buffer, replayed over every history page
-	// that arrives (see rememberReaction): a page snapshotted before a
-	// reaction but delivered after its push must not undo it.
+	// Reaction pushes captured while a history request for their buffer is
+	// in flight, to be replayed over its page (see captureReactions).
 	const reactionLog = useRef(new Map());
 	// Nicks we ran /whois on, keyed network+"\n"+lowercased-nick, so ONLY a
 	// client-initiated whois opens and selects a query buffer. An unsolicited
@@ -1037,7 +1036,6 @@ export function App() {
 		});
 		on("_open", async () => {
 			failedHistory.current.clear(); // fresh connection: let loads retry
-			reactionLog.current.clear(); // pushes were missed while down: the log has a hole
 			setConnected(true);
 			s.request("get_prefs", null)
 				.then((d) => { if (live()) adoptPrefs(d); })
@@ -1413,7 +1411,11 @@ export function App() {
 				const cur = m[key];
 				if (!cur) return m;
 				const list = applyReactionPush(cur.list, d);
-				return list === cur.list ? m : { ...m, [key]: { ...cur, list } };
+				if (list === cur.list) return m;
+				// Reactions count towards the buffer's byte budget, and a
+				// change to them is enforced against it like an append.
+				const t = trimBuffer(list, listBytes(list), cur.reachedTop);
+				return { ...m, [key]: { ...cur, list: t.list, bytes: t.bytes, reachedTop: t.reachedTop } };
 			});
 		});
 
@@ -1604,15 +1606,15 @@ export function App() {
 		const key = activeKey;
 		const gen = historyGen.current[key] || 0;
 		loadingHistory.current.add(key);
-		sock.current
-			.request("get_history", { network: buf.network, buffer: buf.buffer, limit: PAGE })
+		historyRequest(sock.current, key, { network: buf.network, buffer: buf.buffer, limit: PAGE })
 			.then((page) => {
 				// A history_changed invalidated this buffer while the
 				// request was in flight — discard the pre-backfill page;
 				// the effect refetches once loadingHistory clears.
 				if ((historyGen.current[key] || 0) !== gen) return;
 				failedHistory.current.delete(key);
-				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key), reactionLog.current.get(key)));
+				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key)));
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {
 				// Record the failure so the effect doesn't immediately refire;
@@ -2187,7 +2189,7 @@ export function App() {
 		// A search hit is addressed by its (time, id); the parent of a reply
 		// only by its msgid (around_msgid) — its row id is learned from the page.
 		const byMsgid = ev.id === undefined;
-		s.request("get_history", {
+		historyRequest(s, key, {
 				network: ev.network, buffer: ev.buffer, limit: PAGE,
 				...(byMsgid ? { around_msgid: ev.msgid } : { around: { ts: ev.time, id: ev.id } }),
 			})
@@ -2199,7 +2201,7 @@ export function App() {
 					(historyGen.current[key] || 0) !== gen) return;
 				setBuffers((b) => (b[key] ? b : { ...b, [key]: makeBuffer(ev.network, ev.buffer) }));
 				setMsgs((m) => {
-					const list = applyReactionLog(applyTombstones(page.messages || [], redactedIds.current.get(key)), reactionLog.current.get(key));
+					const list = applyReactionLog(applyTombstones(page.messages || [], redactedIds.current.get(key)), page.reactionDeltas);
 					return {
 						...m,
 						[key]: { list, bytes: listBytes(list), loaded: true, reachedTop: false, atTail: false },
@@ -2251,8 +2253,7 @@ export function App() {
 		const key = activeKey;
 		const gen = historyGen.current[key] || 0;
 		const oldest = cur.list[0];
-		return sock.current
-			.request("get_history", {
+		return historyRequest(sock.current, key, {
 				network: buf.network, buffer: buf.buffer,
 				before: { ts: oldest.time, id: oldest.id }, limit: PAGE,
 			})
@@ -2266,7 +2267,7 @@ export function App() {
 					if ((historyGen.current[key] || 0) !== gen) return m;
 					const prev = m[key];
 					if (!prev) return m;
-					let list = applyReactionLog(applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key)), reactionLog.current.get(key));
+					let list = applyReactionLog(applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key)), page.reactionDeltas);
 					// Bound memory on the paging-back path too: keep the
 					// oldest (we are scrolled up), dropping the newest tail —
 					// it reloads on scroll-down / new events. Enforce BOTH the
@@ -2300,8 +2301,40 @@ export function App() {
 						},
 					};
 				});
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {});
+	}
+
+	// historyRequest sends a get_history for a buffer and captures the
+	// reaction pushes that arrive for it meanwhile; they ride on the page as
+	// page.reactionDeltas, to be replayed over its rows (see captureReactions).
+	function historyRequest(s, key, params) {
+		const cap = captureReactions(reactionLog.current, key);
+		const done = () => releaseReactions(reactionLog.current, key, cap);
+		return s.request("get_history", params).then(
+			(page) => {
+				done();
+				page.reactionDeltas = cap;
+				return page;
+			},
+			(e) => {
+				done();
+				throw e;
+			},
+		);
+	}
+
+	// armOlderExpiry bounds how long a buffer shows "fetching older history":
+	// a server that never answers must not leave it up forever. It is armed
+	// by the browser that asks AND by one that merely adopts the state from
+	// a history page (another device asked) — the hub lets go of an
+	// unanswered request after the same 30 seconds, without announcing it.
+	function armOlderExpiry(key) {
+		clearTimeout(olderTimers.current[key]);
+		olderTimers.current[key] = setTimeout(() => {
+			setMsgs((m) => (m[key]?.olderPending ? { ...m, [key]: { ...m[key], olderPending: false } } : m));
+		}, 30000);
 	}
 
 	// fetchOlder asks the server (CHATHISTORY BEFORE, via the hub) for
@@ -2315,9 +2348,7 @@ export function App() {
 		const key = activeKey;
 		const patch = (p) => setMsgs((m) => (m[key] ? { ...m, [key]: { ...m[key], ...p } } : m));
 		patch({ olderPending: true });
-		// A server that never answers must not leave "fetching…" up forever.
-		clearTimeout(olderTimers.current[key]);
-		olderTimers.current[key] = setTimeout(() => patch({ olderPending: false }), 30000);
+		armOlderExpiry(key);
 		s.request("fetch_older", { network: buf.network, buffer: buf.buffer }).catch((e) => {
 			clearTimeout(olderTimers.current[key]);
 			// Nothing older, or no server-side history here: withdraw the offer.

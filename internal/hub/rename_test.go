@@ -182,10 +182,12 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 		t.Fatalf("channel keys after RENAME = %v, want the key carried to #boring", nc.ChannelKeys)
 	}
 
-	// A redirect: we JOIN the new name, and the old entry is still saved.
+	// A redirect: we JOIN the new name — with the key SAVED for the old one,
+	// since after a reconnect the connection has no record of the key the
+	// automatic rejoin used — and the old entry is still saved.
 	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed"))
-	if sent := c.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #bar" {
-		t.Fatalf("sent = %v, want JOIN #bar", sent)
+	if sent := c.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #bar fookey" {
+		t.Fatalf("sent = %v, want JOIN #bar fookey", sent)
 	}
 	if got := strings.Join(stored().Channels, ","); got != "#other,#foo,#boring" {
 		t.Fatalf("autojoin right after the redirect = %q, want #foo still saved", got)
