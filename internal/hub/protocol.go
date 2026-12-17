@@ -61,6 +61,9 @@ type EventData struct {
 	Raw          string `json:"raw"`
 	Redacted     bool   `json:"redacted,omitempty"`
 	RedactReason string `json:"redact_reason,omitempty"`
+	// Private marks a message that was sent to us privately but is filed in
+	// a channel buffer (+channel-context).
+	Private bool `json:"private,omitempty"`
 }
 
 // MonitorEntry is one monitored nick and its last-known presence.

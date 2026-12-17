@@ -74,7 +74,6 @@ function renderMessage(command, line, last) {
 // Client-only tags, ratified name first. Software that predates a tag's
 // ratification still sends the draft name, so both are read.
 const REPLY_TAGS = ["+reply", "+draft/reply"];
-const CONTEXT_TAGS = ["+channel-context", "+draft/channel-context"];
 
 // tagValue returns the first non-empty value among the named tags,
 // unescaped per message-tags (\: is ";", \s a space, \\ a backslash, \r
@@ -98,21 +97,6 @@ export function hasReply(raw) {
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
 
-// privateInChannel reports whether a message with this wire target, shown
-// in this buffer, is a private one filed in a channel: the buffer is a
-// channel and the message was not addressed to a channel. That is the only
-// way a private message gets into a channel buffer (+channel-context), and
-// it deliberately does not compare the tag's value with the buffer's name —
-// the channel may have been renamed since the message was stored. Channel
-// names are recognised by the common CHANTYPES; a STATUSMSG target
-// ("@#chan") is a channel message.
-function privateInChannel(wireTarget, buffer) {
-	if (!isChannelName(buffer)) return false;
-	let t = wireTarget;
-	while (t.length > 1 && "~&@%+".includes(t[0]) && isChannelName(t.slice(1))) t = t.slice(1);
-	return !isChannelName(t);
-}
-
 // renderable turns a protocol EventData into what a row displays:
 //   { kind: "msg" | "action" | "notice", text }
 //   { kind: "system", mark, markClass, text }
@@ -131,12 +115,11 @@ export function renderable(ev, statusHost) {
 		case "PRIVMSG":
 		case "NOTICE": {
 			const r = renderMessage(ev.command, line, last);
-			// +channel-context: the hub filed a PRIVATE message in the
-			// channel it names. Say so on the row — it must not pass for
-			// something the whole channel saw.
-			if (tagValue(line.tags, CONTEXT_TAGS) && privateInChannel(line.params[0] || "", ev.buffer || "")) {
-				r.private = true;
-			}
+			// +channel-context: the hub filed a PRIVATE message in a channel
+			// and says so (ev.private) — deciding it takes the network's
+			// channel types, which the hub has. The row must show it: this
+			// must not pass for something the whole channel saw.
+			if (ev.private) r.private = true;
 			return r;
 		}
 		case "JOIN":

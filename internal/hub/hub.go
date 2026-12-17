@@ -66,6 +66,9 @@ type Conn interface {
 	// action can't deliver a partial prefix when a later line fails.
 	SendAll([]*ircv4.Message) error
 	Channel(name string) (topic string, members []irc.Member, ok bool)
+	// InChannel reports whether we are in channel (joined), whether its
+	// member list is complete (known) and whether nick is on it.
+	InChannel(channel, nick string) (member, known, joined bool)
 	CapEnabled(name string) bool
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
@@ -1075,7 +1078,7 @@ func unarchivePolicy(command string, own, replay bool) bool {
 // history_changed or the client's cached "*" list never refreshes.
 func (h *Hub) publishPersisted(stored store.Message, target string, replay bool, batch *histBatch) {
 	if !replay {
-		h.broadcast(envelope("event", 0, eventData(stored)))
+		h.broadcast(envelope("event", 0, h.eventDataFor(stored)))
 		return
 	}
 	if batch == nil {
@@ -1323,9 +1326,10 @@ type histBatch struct {
 	// history_changed or the client's cached "*" list is never invalidated.
 	starTouched bool
 	// touched lists the OTHER buffers a replayed event of this batch landed
-	// in or scrubbed (canonical names): a +channel-context message filed in
-	// its channel, or the redaction of one. Each needs its own
-	// history_changed at the close. Bounded by maxBatchTouched.
+	// in (canonical names): a +channel-context message filed in its
+	// channel. Each needs its own history_changed at the close. Bounded by
+	// maxBatchTouched — past it a recovered row shows up when its buffer is
+	// next loaded. (Redactions do not depend on this: see applyRedaction.)
 	touched []string
 }
 
@@ -1353,7 +1357,7 @@ func moreHistory(b *histBatch) bool {
 
 // maxBatchTouched bounds the extra buffers one replay batch can have clients
 // refresh.
-const maxBatchTouched = 8
+const maxBatchTouched = 16
 
 // touch records that a replayed event changed a buffer other than the
 // batch's own target.
@@ -2116,9 +2120,9 @@ func clientTag(m *ircv4.Message, names []string) string {
 // that it is only honoured for a channel we are in, and — the spec's abuse
 // note: "hide these messages when the sender does not belong to the
 // specified channel" — not when the roster is known and lacks the sender:
-// otherwise anyone could drop lines into any channel we sit in. A roster of
-// just ourselves is one not fetched yet (no-implicit-names) and does not
-// count as "known". The browser marks such a row as private.
+// otherwise anyone could drop lines into any channel we sit in. "Known"
+// means a NAMES reply has completed (Conn.InChannel), not merely that the
+// roster is non-empty. The browser marks such a row as private.
 func channelContext(m *ircv4.Message, c Conn) (string, bool) {
 	if m.Command != "PRIVMSG" && m.Command != "NOTICE" {
 		return "", false
@@ -2133,18 +2137,17 @@ func channelContext(m *ircv4.Message, c Conn) (string, bool) {
 	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, "\x01ACTION") {
 		return "", false // CTCP chatter is never conversation (see directTarget)
 	}
-	_, members, joined := c.Channel(ch)
+	member, known, joined := c.InChannel(ch, m.Prefix.Name)
 	if !joined {
 		return "", false
 	}
-	sender := c.Fold(m.Prefix.Name)
-	if sender == c.Fold(c.Nick()) || len(members) <= 1 {
+	// Absence only counts against the sender when the member list is
+	// complete. Until NAMES has come in the roster holds whoever happened to
+	// join since we did — under no-implicit-names that can be a few people
+	// out of hundreds — and a bot that was there all along would be turned
+	// away on the strength of a list that never included it.
+	if member || !known || c.Fold(m.Prefix.Name) == c.Fold(c.Nick()) {
 		return ch, true
-	}
-	for _, mem := range members {
-		if c.Fold(mem.Nick) == sender {
-			return ch, true
-		}
 	}
 	return "", false
 }
@@ -2195,13 +2198,15 @@ func (h *Hub) applyRedaction(ctx context.Context, ev irc.Event, c Conn, replay b
 		starBatch = batch
 	}
 	ok, buffer := h.scrubRedaction(ctx, ev, buffer, msgid, reason, retryStar, starBatch)
+	relocated := false
 	if !ok && retryStar {
 		// Neither the correspondent's buffer nor "*": a private message
 		// carrying +channel-context was filed in the channel it named
 		// (channelContext), and its redaction — a private REDACT like the
 		// message — must find it there, or the deleted text stays readable
 		// and searchable in the channel.
-		ok, buffer = h.scrubRelocated(ctx, c, ev, buffer, msgid, reason, starBatch)
+		ok, buffer = h.scrubRelocated(ctx, c, ev, buffer, msgid, reason)
+		relocated = ok
 	}
 	if ok {
 		// Scrub any pending push REGARDLESS of replay: the pending map is
@@ -2210,7 +2215,13 @@ func (h *Hub) applyRedaction(ctx context.Context, ev irc.Event, c Conn, replay b
 		// live one — only the redact broadcast below is live-path-only.
 		h.notifyPushCancel(ev.Network, buffer, store.ClampMsgID(msgid))
 	}
-	if !ok || replay {
+	// A replayed redaction is normally not pushed: the batch's close has
+	// clients refetch its target. But a scrub that landed in ANOTHER buffer
+	// (the channel a +channel-context message was filed in) is pushed right
+	// away, replay or not — that refetch does not cover it, and waiting for
+	// the close would leave deleted text on screen if the connection drops
+	// first.
+	if !ok || (replay && !relocated) {
 		return
 	}
 	by := ""
@@ -2264,9 +2275,8 @@ func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, r
 // scrubRelocated redacts a private message that +channel-context filed in a
 // channel buffer. Only such a row qualifies (privateInChannel): a private
 // REDACT is never allowed to reach an ordinary message of some buffer just
-// because the msgid matches. A replayed scrub is noted on its batch, so the
-// close refreshes the channel for clients that have it loaded.
-func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, msgid, reason string, batch *histBatch) (bool, string) {
+// because the msgid matches.
+func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, msgid, reason string) (bool, string) {
 	stored, found, err := h.store.MessageByMsgID(ctx, ev.Network, msgid)
 	if err != nil || !found || stored.Redacted {
 		return false, buffer
@@ -2280,10 +2290,46 @@ func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, 
 		h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, stored.Target, err)
 		return false, stored.Target
 	}
-	if ok {
-		batch.touch(stored.Target)
-	}
 	return ok, stored.Target
+}
+
+// channelNamer is what classifying a target as a channel takes: a Conn, or
+// the defaults when the network has no connection object.
+type channelNamer interface {
+	IsChannel(target string) bool
+	StatusPrefixes() string
+}
+
+type defaultChannelNamer struct{}
+
+func (defaultChannelNamer) IsChannel(target string) bool { return defaultIsChannel(target) }
+func (defaultChannelNamer) StatusPrefixes() string       { return "~&@%+" }
+
+// eventDataFor is eventData plus what only the hub can tell: whether the
+// row is a private message filed in a channel (see privateInChannel). The
+// browser cannot decide that itself — it takes the network's CHANTYPES and
+// status prefixes — and it matters there: such a row must not offer a reply
+// or a reaction, which would go to the whole channel.
+func (h *Hub) eventDataFor(m store.Message) EventData {
+	ev := eventData(m)
+	h.markPrivate(&ev)
+	return ev
+}
+
+// markPrivate sets ev.Private (see eventDataFor).
+func (h *Hub) markPrivate(ev *EventData) {
+	if ev.Redacted || (ev.Command != "PRIVMSG" && ev.Command != "NOTICE") || !strings.Contains(ev.Raw, "channel-context=") {
+		return // the cheap way out for nearly every row
+	}
+	line, err := ircv4.ParseMessage(ev.Raw)
+	if err != nil {
+		return
+	}
+	var namer channelNamer = defaultChannelNamer{}
+	if c := h.network(ev.Network); c != nil {
+		namer = c
+	}
+	ev.Private = privateInChannel(line, ev.Buffer, namer)
 }
 
 // privateInChannel reports whether a stored line is a PRIVATE message filed
@@ -2292,7 +2338,7 @@ func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, 
 // counterpart of the inbound rule (channelContext) for a row already
 // stored, and deliberately does not compare the tag's value with the
 // buffer's name: a channel can be renamed after the message was filed.
-func privateInChannel(line *ircv4.Message, buffer string, c Conn) bool {
+func privateInChannel(line *ircv4.Message, buffer string, c channelNamer) bool {
 	if line.Command != "PRIVMSG" && line.Command != "NOTICE" {
 		return false
 	}
@@ -2372,7 +2418,7 @@ func (h *Hub) persistMembershipLine(ctx context.Context, c Conn, ev irc.Event, t
 		return // duplicate msgid: already stored and announced
 	}
 	if !replay && !stillArchived {
-		h.broadcast(envelope("event", 0, eventData(stored)))
+		h.broadcast(envelope("event", 0, h.eventDataFor(stored)))
 	}
 }
 

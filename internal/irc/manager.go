@@ -498,6 +498,14 @@ func (m *Manager) Channel(name string) (topic string, members []Member, ok bool)
 	return m.roster.channel(name)
 }
 
+// InChannel reports whether we are in channel (joined), whether its member
+// list is complete — NAMES has been received; under no-implicit-names that
+// only happens once the channel is looked at (known) — and whether nick is
+// on the list.
+func (m *Manager) InChannel(channel, nick string) (member, known, joined bool) {
+	return m.roster.inChannel(channel, nick)
+}
+
 // ChannelPage is the transport-facing bounded roster snapshot: up to limit
 // members whose folded key sorts strictly after the `after` cursor ("" =
 // first page; see roster.channelPage for the paging contract). Channel stays
