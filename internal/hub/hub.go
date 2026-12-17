@@ -2285,7 +2285,7 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	t, err := time.Parse(time.RFC3339Nano, v)
+	t, err := parseServerTime(v)
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -2302,6 +2302,25 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+// parseServerTime parses a server-time tag value. It also accepts a leap
+// second — the server-time spec's own example is
+// "@time=2012-06-30T23:59:60.419Z" — which Go's parser rejects as "second
+// out of range": such a stamp is read as the same instant one second past
+// :59, instead of being discarded for the receipt time.
+func parseServerTime(v string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err == nil {
+		return t, nil
+	}
+	// YYYY-MM-DDThh:mm:60…: the seconds field sits at bytes 17–18.
+	if len(v) >= 20 && v[10] == 'T' && v[16] == ':' && v[17:19] == "60" {
+		if t, lerr := time.Parse(time.RFC3339Nano, v[:17]+"59"+v[19:]); lerr == nil {
+			return t.Add(time.Second), nil
+		}
+	}
+	return time.Time{}, err
 }
 
 // serverTimeSkew is how far ahead of receipt a server-time tag may be
