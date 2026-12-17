@@ -811,6 +811,12 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 	// older append from resurfacing the buffer after buffer_closed.
 	s.hub.bufferMutationMu.Lock()
 	defer s.hub.bufferMutationMu.Unlock()
+	// Messages that arrived while the bulk purge ran are still stored (it
+	// leaves them alone) and are deleted just below. With appends held off
+	// by the mutex, the newest of them is the newest thing this purge
+	// deletes — the cutoff must reach that far, or the next discovery would
+	// take a message the user purged for new activity and bring it back.
+	purgedUpTo = max(purgedUpTo, s.hub.purgeCutoff(ctx, d.Network, d.Buffer, purge, fold))
 	var canonical string
 	if purge {
 		canonical, err = s.hub.store.DeleteBufferFolded(ctx, d.Network, d.Buffer, fold, func(name string) {

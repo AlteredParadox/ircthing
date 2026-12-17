@@ -223,3 +223,29 @@ func TestSyncPresenceIsSerialized(t *testing.T) {
 		}
 	}
 }
+
+// SendSecret refuses at the enqueue when the connection is not encrypted —
+// under the same lock as the registered check, so it is about the
+// connection the command would actually go out on.
+func TestSendSecretNeedsAnEncryptedConnection(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6667", Nick: "AlteredParadox", AllowPlaintext: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := newMsg("REGISTER", "*", "*", "s3cret")
+	if err := m.SendSecret(reg); err != ErrNotConnected {
+		t.Fatalf("while disconnected: %v", err)
+	}
+	m.setRegistered(true)
+	if err := m.SendSecret(reg); err != ErrInsecure || len(m.out) != 0 {
+		t.Fatalf("over plaintext: err=%v queued=%d, want ErrInsecure and nothing queued", err, len(m.out))
+	}
+	if err := m.Send(newMsg("PRIVMSG", "#go", "hi")); err != nil {
+		t.Fatalf("an ordinary send over plaintext: %v", err)
+	}
+	<-m.out
+	m.secure.Store(true)
+	if err := m.SendSecret(reg); err != nil || len(m.out) != 1 {
+		t.Fatalf("over TLS: err=%v queued=%d", err, len(m.out))
+	}
+}

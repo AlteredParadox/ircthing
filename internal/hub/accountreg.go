@@ -19,9 +19,9 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
-	"time"
 
 	"ircthing/internal/irc"
 
@@ -169,32 +169,31 @@ func (s *Session) handleVerifyAccount(_ context.Context, env Envelope) {
 	s.sendRegistration(env.Seq, c, &ircv4.Message{Command: "VERIFY", Params: []string{account, d.Code}})
 }
 
-// registrationAnswerWait is how long a REGISTER or VERIFY holds its
-// network's slot waiting for the server's answer.
-const registrationAnswerWait = 60 * time.Second
-
-// pendingRegistration is the session waiting for a network's answer.
+// pendingRegistration is the request a network's answer is awaited for.
 type pendingRegistration struct {
-	s  *Session
-	at time.Time
+	s       *Session
+	step    string // "register" | "verify"
+	account string // as requested; "" when it was "*" (our nick)
 }
 
-// claimRegistration reserves a network's one registration slot for s. The
+// claimRegistration reserves a network's one registration slot. The
 // server's answers carry no hint of who asked, so only one REGISTER/VERIFY
 // may be outstanding per network, and its answer goes to that session
-// alone: two browsers registering at once would otherwise both take the
-// first success as their own — and the second would save a password the
-// account does not have.
-func (h *Hub) claimRegistration(network string, s *Session) bool {
+// alone: two requests at once — from two browsers, or one dialog reopened —
+// would otherwise both take the first success as their own, and the second
+// would save a password the account does not have.
+//
+// The slot has no time limit. It is released by the answer to THIS request
+// (relayRegistration) or by the connection ending (clearRegistration): an
+// answer that merely arrives late must not be taken for the answer to a
+// request made since.
+func (h *Hub) claimRegistration(network string, p pendingRegistration) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// Also against the same session: a dialog closed and reopened while its
-	// first request is still unanswered must not take that answer for a
-	// second request made with a different password.
-	if p, busy := h.regPending[network]; busy && time.Since(p.at) < registrationAnswerWait {
+	if _, busy := h.regPending[network]; busy {
 		return false
 	}
-	h.regPending[network] = pendingRegistration{s: s, at: time.Now()}
+	h.regPending[network] = p
 	return true
 }
 
@@ -206,15 +205,34 @@ func (h *Hub) releaseRegistration(network string, s *Session) {
 	h.mu.Unlock()
 }
 
+// clearRegistration frees a network's slot when its connection is replaced:
+// whatever was asked on the old one will not be answered on the new.
+func (h *Hub) clearRegistration(network string) {
+	h.mu.Lock()
+	delete(h.regPending, network)
+	h.mu.Unlock()
+}
+
 // sendRegistration sends the command and acks the request. The error text
 // never includes the message: it carries the password.
 func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
-	if !s.hub.claimRegistration(c.Name(), s) {
-		s.push(errEnvelope(seq, "busy", "another registration on this network is waiting for the server's answer; try again in a moment"))
+	p := pendingRegistration{s: s, step: strings.ToLower(msg.Command)}
+	if account := msg.Param(0); account != "*" {
+		p.account = account
+	}
+	if !s.hub.claimRegistration(c.Name(), p) {
+		s.push(errEnvelope(seq, "busy", "a registration on this network is still waiting for the server's answer; it is released when that arrives or the network reconnects"))
 		return
 	}
-	if err := c.Send(msg); err != nil {
+	// SendSecret: the encryption check is repeated where the command is
+	// actually queued — the connection may have been replaced since
+	// registrationConn looked.
+	if err := c.SendSecret(msg); err != nil {
 		s.hub.releaseRegistration(c.Name(), s)
+		if errors.Is(err, irc.ErrInsecure) {
+			s.push(errEnvelope(seq, "unavailable", "account registration needs an encrypted (TLS) connection: the password would be sent in the clear"))
+			return
+		}
 		s.push(errEnvelope(seq, "send_failed", "could not send the request to the server; try again"))
 		return
 	}
@@ -268,14 +286,20 @@ func (h *Hub) relayRegistration(ev irc.Event) bool {
 	if len(rest) > 1 {
 		d.Account = clampServerInfo(rest[0])
 	}
-	// To the session that asked, and only to it (see claimRegistration). An
-	// answer nobody is waiting for any more is not delivered; a FAIL still
-	// shows as a line of the server buffer.
+	// To the session that asked, and only to it — and only if this is the
+	// answer to what it asked: the same step, and the same account where
+	// both name one. Anything else (a late answer to an earlier request,
+	// something nobody asked for) is delivered to no one and leaves the slot
+	// as it is.
 	h.mu.Lock()
 	p, waiting := h.regPending[ev.Network]
-	delete(h.regPending, ev.Network)
+	matches := waiting && p.step == d.Step &&
+		(p.account == "" || d.Account == "" || d.Account == "*" || strings.EqualFold(p.account, d.Account))
+	if matches {
+		delete(h.regPending, ev.Network)
+	}
 	h.mu.Unlock()
-	if waiting {
+	if matches {
 		p.s.push(envelope("account_registration", 0, d))
 	}
 	return true

@@ -146,6 +146,32 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 	}
 }
 
+// The encryption check is made again where the command is queued: a request
+// that passed the first look can reach the send after the connection has
+// been replaced by an unencrypted one.
+func TestRegisterIsRefusedAtTheSendToo(t *testing.T) {
+	_, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	c := &secureThenNot{fakeConn: conn}
+	s.sendRegistration(1, c, &ircv4.Message{Command: "REGISTER", Params: []string{"*", "*", "s3cret"}})
+	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "unavailable" || strings.Contains(e.Message, "s3cret") {
+		t.Fatalf("error = %+v", e)
+	}
+	if len(conn.sentMsgs()) != 0 {
+		t.Fatal("REGISTER reached a plaintext connection")
+	}
+	// The refused request does not hold the slot.
+	if !s.hub.claimRegistration("libera", pendingRegistration{s: s, step: "register"}) {
+		t.Fatal("a refused request kept the network's slot")
+	}
+}
+
+// secureThenNot looks encrypted to a caller that asks, and is not by the
+// time the command is queued.
+type secureThenNot struct{ *fakeConn }
+
+func (c *secureThenNot) Secure() bool                    { return true }
+func (c *secureThenNot) SendSecret(*ircv4.Message) error { return irc.ErrInsecure }
+
 // REGISTER carries a password: over a plaintext connection it is neither
 // offered nor sent, whatever the capability says.
 func TestRegisterNeedsAnEncryptedConnection(t *testing.T) {
@@ -187,7 +213,16 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 	ask := func(seq int64) {
 		t.Helper()
 		s.Handle(ctx, request(t, "register_account", seq, RegisterAccountReq{Network: "libera", Password: "hunter2"}))
-		recv(t, s, "ok", "server_info")
+		recv(t, s, "ok")
+	}
+	askFor := func(seq int64, line string) {
+		t.Helper()
+		if strings.Contains(line, " VERIFY ") {
+			s.Handle(ctx, request(t, "verify_account", seq, VerifyAccountReq{Network: "libera", Code: "c0de"}))
+			recv(t, s, "ok")
+			return
+		}
+		ask(seq)
 	}
 	for i, tc := range []struct {
 		line string
@@ -206,9 +241,11 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 		{":srv FAIL REGISTER TEMPORARILY_UNAVAILABLE :Try again later",
 			AccountRegistrationData{Network: "libera", Step: "register", Result: "failed", Code: "TEMPORARILY_UNAVAILABLE", Message: "Try again later"}},
 	} {
-		ask(int64(100 + i))
+		askFor(int64(100+i), tc.line)
 		feed(tc.line)
-		if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got != tc.want {
+		// Nothing but the answer reaches the requester: a failure is not
+		// also a line of the server buffer (recv fails on any other type).
+		if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration")); got != tc.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", tc.line, got, tc.want)
 		}
 	}
@@ -217,11 +254,20 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 	// left to take the first answer for its own.
 	ask(200)
 	other.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
-	if e := decode[ErrorData](t, recv(t, other, "error", "server_info")); e.Code != "busy" {
+	if e := decode[ErrorData](t, recv(t, other, "error")); e.Code != "busy" {
 		t.Fatalf("second session's request: %+v, want busy", e)
 	}
+	// An answer to something else — a VERIFY nobody on this network is
+	// waiting for, a late reply about another account — is not taken for
+	// the answer, and does not free the slot.
+	feed(":srv VERIFY SUCCESS tester :late answer to an earlier exchange")
+	feed(":srv FAIL VERIFY INVALID_CODE tester :ditto")
+	other.Handle(ctx, request(t, "register_account", 3, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
+	if e := decode[ErrorData](t, recv(t, other, "error")); e.Code != "busy" {
+		t.Fatalf("after an unrelated answer the slot was freed: %+v", e)
+	}
 	feed(":srv REGISTER SUCCESS tester :done")
-	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got.Result != "success" {
+	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration")); got.Result != "success" || got.Message != "done" {
 		t.Fatalf("the requester's answer: %+v", got)
 	}
 
@@ -246,8 +292,19 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 		break
 	}
 	// Once answered, the slot is free again.
-	other.Handle(ctx, request(t, "register_account", 2, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
+	other.Handle(ctx, request(t, "register_account", 2, RegisterAccountReq{Network: "libera", Account: "wanted", Password: "other-pw"}))
 	recv(t, other, "ok", "server_info")
+	// An answer naming a different account is not this request's.
+	feed(":srv REGISTER SUCCESS someoneelse :not yours")
+	s.Handle(ctx, request(t, "register_account", 300, RegisterAccountReq{Network: "libera", Password: "x"}))
+	if e := decode[ErrorData](t, recv(t, s, "error", "server_info")); e.Code != "busy" {
+		t.Fatalf("an answer for another account freed the slot: %+v", e)
+	}
+	// The slot has no time limit, but a new connection frees it: what was
+	// asked on the old one will not be answered.
+	h.clearRegistration("libera")
+	s.Handle(ctx, request(t, "register_account", 301, RegisterAccountReq{Network: "libera", Password: "x"}))
+	recv(t, s, "ok", "server_info")
 }
 
 // Standard replies about METADATA answer the connection's own requests and

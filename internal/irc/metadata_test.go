@@ -18,6 +18,7 @@ package irc
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -267,21 +268,92 @@ func TestMetadataSubscribesWhenTheCapabilityAppears(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := wireOf(m.ensureMetadataSub()); got != "" {
+	m.metaSyncs = make(map[string]*metaSync)
+	now := time.Unix(1000, 0)
+	var sent []*ircv4.Message
+	room := true
+	try := func(msg *ircv4.Message) bool {
+		if room {
+			sent = append(sent, msg)
+		}
+		return room
+	}
+	take := func() string {
+		out := wireOf(sent)
+		sent = nil
+		return out
+	}
+	m.serviceMetadata(nil, try, now)
+	if got := take(); got != "" {
 		t.Fatalf("subscribed without the capability: %q", got)
 	}
 	m.caps.Store(map[string]bool{metadataCap: true}) // CAP NEW ... ACK after registration
-	if got := wireOf(m.ensureMetadataSub()); got != "METADATA * SUB avatar display-name" {
+	m.serviceMetadata(nil, try, now)
+	if got := take(); got != "METADATA * SUB avatar display-name" {
 		t.Fatalf("capability enabled: %q", got)
 	}
-	if got := wireOf(m.ensureMetadataSub()); got != "" {
+	m.serviceMetadata(nil, try, now)
+	if got := take(); got != "" {
 		t.Fatalf("subscribed twice: %q", got)
 	}
 	m.caps.Store(map[string]bool{}) // CAP DEL
-	m.ensureMetadataSub()
+	m.serviceMetadata(nil, try, now)
 	m.caps.Store(map[string]bool{metadataCap: true})
-	if got := wireOf(m.ensureMetadataSub()); got == "" {
-		t.Fatal("no subscription after the capability came back")
+	m.serviceMetadata(nil, try, now)
+	if got := take(); got != "METADATA * SUB avatar display-name" {
+		t.Fatalf("after the capability came back: %q", got)
+	}
+}
+
+// Metadata work runs on the read loop and never waits for the writer: with
+// no room in the lane nothing is sent and nothing is lost. The subscription
+// and every due sync stay pending and go out, in that order, once there is
+// room — and no sync is ever queued ahead of the subscription.
+func TestMetadataWorkWaitsForRoomWithoutBlocking(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	m.caps.Store(map[string]bool{metadataCap: true})
+	now := time.Unix(1000, 0)
+	var sent []string
+	room := 0 // how many more messages the lane takes
+	try := func(msg *ircv4.Message) bool {
+		if room == 0 {
+			return false
+		}
+		room--
+		sent = append(sent, msg.String())
+		return true
+	}
+	names := ircv4.MustParseMessage(":srv 366 AlteredParadox #go :End of /NAMES list.")
+
+	// The lane is full: a member list completes, someone joins. Nothing can
+	// be queued, nothing is forgotten.
+	m.serviceMetadata(names, try, now)
+	m.joinSync("pal", "#rust", now, try)
+	if len(sent) != 0 || m.metaSubscribed {
+		t.Fatalf("sent %v (subscribed=%v) with no room", sent, m.metaSubscribed)
+	}
+	// Room for one: the subscription goes first, the syncs wait.
+	room = 1
+	m.serviceMetadata(nil, try, now.Add(metaChannelDelay))
+	if strings.Join(sent, " | ") != "METADATA * SUB avatar display-name" {
+		t.Fatalf("with room for one: %v, want the subscription alone", sent)
+	}
+	// Room again: both channels are synced (the join fell back to its
+	// channel, since its own request could not be queued).
+	room = 10
+	m.serviceMetadata(nil, try, now.Add(metaChannelDelay))
+	got := append([]string(nil), sent[1:]...)
+	slices.Sort(got)
+	if strings.Join(got, " | ") != "METADATA #go SYNC | METADATA #rust SYNC" {
+		t.Fatalf("once there was room: %v, want both channels synced", got)
+	}
+	m.serviceMetadata(nil, try, now.Add(time.Hour))
+	if len(sent) != 3 {
+		t.Fatalf("something was sent twice: %v", sent)
 	}
 }
 
@@ -294,28 +366,36 @@ func TestMetadataJoinSyncBudget(t *testing.T) {
 	}
 	m.metaSyncs = make(map[string]*metaSync)
 	now := time.Unix(1000, 0)
-	if m.joinSync("pal", "#go", now) != nil {
-		t.Fatal("a sync was requested without the capability")
+	var sent []string
+	try := func(msg *ircv4.Message) bool {
+		sent = append(sent, msg.String())
+		return true
+	}
+	m.joinSync("pal", "#go", now, try)
+	if len(sent) != 0 || len(m.metaSyncs) != 0 {
+		t.Fatal("a sync was requested or scheduled without the capability")
 	}
 	m.caps.Store(map[string]bool{metadataCap: true})
-	if got := m.joinSync("pal", "#go", now); got == nil || got.String() != "METADATA pal SYNC" {
-		t.Fatalf("first join: %v", got)
+	m.serviceMetadata(nil, try, now) // subscribes
+	sent = nil
+	m.joinSync("pal", "#go", now, try)
+	if strings.Join(sent, "|") != "METADATA pal SYNC" {
+		t.Fatalf("first join: %v", sent)
 	}
-	asked := 1
 	for i := 0; i < 200; i++ {
-		if m.joinSync("n"+string(rune('a'+i%26)), "#go", now) != nil {
-			asked++
-		}
+		m.joinSync("n"+string(rune('a'+i%26)), "#go", now, try)
 	}
-	if asked != metaJoinBurst {
-		t.Fatalf("%d per-user syncs in a join flood, want the budget of %d", asked, metaJoinBurst)
+	if len(sent) != metaJoinBurst {
+		t.Fatalf("%d per-user syncs in a join flood, want the budget of %d", len(sent), metaJoinBurst)
 	}
 	if got := wireOf(m.dueMetadataSyncs(now.Add(metaChannelDelay))); got != "METADATA #go SYNC" {
 		t.Fatalf("after the flood: %q, want one sync of the channel", got)
 	}
 	// The budget refills with time.
-	if m.joinSync("late", "#go", now.Add(3*metaJoinRefill)) == nil {
-		t.Fatal("no per-user sync after the budget had time to refill")
+	sent = nil
+	m.joinSync("late", "#go", now.Add(3*metaJoinRefill), try)
+	if strings.Join(sent, "|") != "METADATA late SYNC" {
+		t.Fatalf("after the budget had time to refill: %v", sent)
 	}
 }
 

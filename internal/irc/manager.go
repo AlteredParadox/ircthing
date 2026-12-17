@@ -1277,6 +1277,23 @@ func (m *Manager) SendAll(msgs []*ircv4.Message) error {
 // connection and consumed by the next — the registered check and the
 // enqueue happen atomically with respect to disconnect and drain.
 func (m *Manager) sendAll(msgs []*ircv4.Message) error {
+	return m.sendAllChecked(msgs, false)
+}
+
+// ErrInsecure is returned by SendSecret when the connection the command
+// would go out on is not encrypted.
+var ErrInsecure = errors.New("irc: not sending a secret over an unencrypted connection")
+
+// SendSecret queues a command that carries a secret (REGISTER's password)
+// and refuses unless the connection it would go out on is encrypted. The
+// check is made under the lifecycle lock, together with the registered
+// check and the enqueue: a caller that looked at Secure() a moment ago may
+// have been looking at the previous connection.
+func (m *Manager) SendSecret(msg *ircv4.Message) error {
+	return m.sendAllChecked([]*ircv4.Message{msg}, true)
+}
+
+func (m *Manager) sendAllChecked(msgs []*ircv4.Message, secret bool) error {
 	limit := m.lineLen()
 	prefix := m.ownPrefixLen()
 	for _, msg := range msgs {
@@ -1304,6 +1321,9 @@ func (m *Manager) sendAll(msgs []*ircv4.Message) error {
 	defer m.sendMu.Unlock()
 	if !m.registered.Load() {
 		return ErrNotConnected
+	}
+	if secret && !m.secure.Load() {
+		return ErrInsecure
 	}
 	if cap(m.out)-len(m.out) < len(msgs) {
 		return ErrSendQueueFull
@@ -1835,9 +1855,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	// registration AWAY was not possible (draft/pre-away).
 	m.SyncPresence()
 	// Subscriptions start empty: ask for the keys we show (draft/metadata-2).
-	if err := lc.send(m.ensureMetadataSub()); err != nil {
-		return err
-	}
+	m.serviceMetadata(nil, lc.trySend, time.Now())
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -1867,6 +1885,19 @@ func (lc *liveConn) sendUrgent(msg *ircv4.Message) {
 	select {
 	case lc.urgent <- msg:
 	case <-lc.cctx.Done():
+	}
+}
+
+// trySend queues a message on the internal lane if there is room, and
+// reports whether it did. It never blocks — which is the point: the read
+// loop may use it. The blocking send waits for the paced writer, and a
+// reader that waits there is not reading the server's PING.
+func (lc *liveConn) trySend(msg *ircv4.Message) bool {
+	select {
+	case lc.internal <- msg:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2001,11 +2032,7 @@ func (m *Manager) processLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		// Someone joined a channel we are in: ask for the metadata they
 		// already have (draft/metadata-2; see joinSync).
 		if in.Command == "JOIN" && in.Prefix != nil && !m.isup.FoldEqual(in.Prefix.Name, m.Nick()) {
-			if req := m.joinSync(in.Prefix.Name, in.Param(0), time.Now()); req != nil {
-				if err := lc.send([]*ircv4.Message{req}); err != nil {
-					return err
-				}
-			}
+			m.joinSync(in.Prefix.Name, in.Param(0), time.Now(), lc.trySend)
 		}
 	}
 	m.emit(ctx, Event{Kind: EventMessage, Msg: in, Affected: affected})
@@ -2121,25 +2148,11 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
 			return err
 		}
-		// draft/metadata-2 may have just been acknowledged (CAP NEW after
-		// registration): subscribe then, not only at registration.
-		if err := lc.send(m.ensureMetadataSub()); err != nil {
-			return err
-		}
 	}
-	if in.Command == "774" { // RPL_METADATASYNCLATER
-		m.noteSyncLater(in, time.Now())
-	}
-	if in.Command == "366" && m.CapEnabled(metadataCap) { // a member list is complete
-		m.noteNamesComplete(in.Param(1), time.Now())
-	}
-	if len(m.metaSyncs) > 0 {
-		if out := m.dueMetadataSyncs(time.Now()); len(out) > 0 {
-			if err := lc.send(out); err != nil {
-				return err
-			}
-		}
-	}
+	// draft/metadata-2 housekeeping: the subscription (also when the
+	// capability arrives late), syncs to schedule, syncs that are due. All
+	// of it non-blocking — see serviceMetadata.
+	m.serviceMetadata(in, lc.trySend, time.Now())
 	if m.reauthDeferred {
 		// Every line the server sends (its PINGs and the replies to our
 		// keepalive at the very least) is a chance to answer a deferred
@@ -2291,7 +2304,7 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	if in.Command == "RENAME" {
 		m.renameJoinIntent(in.Param(0), strings.Clone(in.Param(1)))
 	}
-	if renamedAway(in) {
+	if from, to, ok := RenameRedirect(in, m.isup.IsChannel, m.isup.Fold); ok {
 		// "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the channel we asked
 		// for goes by another name now. Its bookkeeping moves to the new
 		// name, exactly as for a RENAME we witness: the rejoin intent (so a
@@ -2299,7 +2312,7 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 		// under its new name is not undone by a rejoin of the old one) and
 		// the key the JOIN was attempted with (so the hub's redirected JOIN
 		// can carry it — see hub.followRename).
-		m.renameJoinIntent(in.Param(2), strings.Clone(in.Param(3)))
+		m.renameJoinIntent(from, strings.Clone(to))
 	}
 	if err := m.trackJoinIntent(in); err != nil {
 		return affected, err
@@ -2307,10 +2320,37 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	return affected, nil
 }
 
-// renamedAway reports whether a line is draft/channel-rename's answer to a
-// JOIN of a channel that has been renamed.
-func renamedAway(in *ircv4.Message) bool {
-	return in.Command == "FAIL" && len(in.Params) >= 4 && in.Params[0] == "JOIN" && in.Params[1] == "CHANNEL_RENAMED"
+// MaxRedirectChannelLen bounds the channel names of a rename redirect we
+// act on: what the hub is willing to store in a network's autojoin list.
+const MaxRedirectChannelLen = 200
+
+// RenameRedirect reads draft/channel-rename's answer to a JOIN of a channel
+// that has been renamed —
+//
+//	FAIL JOIN CHANNEL_RENAMED <old> <new> :<description>
+//
+// — and reports the two names when the redirect is one to act on: all five
+// parameters present, both names channel names (per isChannel), bounded,
+// valid UTF-8, free of the bytes that would break a JOIN or the stored
+// autojoin list, and different under fold. The manager (which moves its
+// rejoin intent) and the hub (which joins the new name and rewrites the
+// saved list) both go by this one rule, so neither can act on a redirect
+// the other ignores.
+func RenameRedirect(in *ircv4.Message, isChannel func(string) bool, fold func(string) string) (from, to string, ok bool) {
+	if in.Command != "FAIL" || len(in.Params) < 5 || in.Params[0] != "JOIN" || in.Params[1] != "CHANNEL_RENAMED" {
+		return "", "", false
+	}
+	from, to = in.Params[2], in.Params[3]
+	for _, ch := range []string{from, to} {
+		if ch == "" || len(ch) > MaxRedirectChannelLen || !isChannel(ch) ||
+			strings.ContainsAny(ch, " ,\r\n\x00") || !utf8.ValidString(ch) {
+			return "", "", false
+		}
+	}
+	if fold(from) == fold(to) {
+		return "", "", false
+	}
+	return from, to, true
 }
 
 // renameJoinIntent carries a channel's per-connection bookkeeping over to

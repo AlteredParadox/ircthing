@@ -508,6 +508,9 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	}
 	s.hub.bufferMutationMu.Lock()
 	defer s.hub.bufferMutationMu.Unlock()
+	// What we say to services is not kept (services.go) — the same body the
+	// echo/replay path stores, so the two still dedup.
+	text = servicesText(target, text)
 	// The target is client-supplied: file under the canonical stored
 	// spelling (atomically, so "/msg #Go" cannot race the event
 	// consumer into a second buffer next to #go). Strip a leading STATUSMSG

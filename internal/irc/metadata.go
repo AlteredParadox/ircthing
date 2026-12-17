@@ -71,21 +71,49 @@ func metadataSubscribe() *ircv4.Message {
 	return newMsg("METADATA", "*", "SUB", metaAvatar, metaDisplayName)
 }
 
-// ensureMetadataSub returns the subscription to send when the capability
-// is enabled and we have not subscribed on this connection — at
-// registration, and also when the server introduces the capability later
-// (CAP NEW, acknowledged after registration). A capability that went away
-// (CAP DEL) is subscribed to again if it returns. Connection goroutine only.
-func (m *Manager) ensureMetadataSub() []*ircv4.Message {
+// serviceMetadata does the connection's own metadata work, once per inbound
+// line (in is nil when called at registration): subscribe if we have not,
+// note what the line asks to be synced, and send the syncs that are due.
+//
+// It runs on the READ loop, so it must never wait: try queues a message
+// without blocking and reports whether it could. The ordinary send blocks
+// until the paced writer has room, and after a burst — a netjoin, a big
+// paste's rate-limit debt — that can be a long time in which the reader
+// would not read the server's PING, let alone answer it. Whatever cannot
+// be queued now simply stays pending and is tried again on the next line:
+// the subscription (metaSubscribed stays false), each due sync (it stays
+// waiting).
+//
+// Nothing is synced before the subscription has actually been queued: a
+// sync with no keys subscribed syncs nothing.
+func (m *Manager) serviceMetadata(in *ircv4.Message, try func(*ircv4.Message) bool, now time.Time) {
 	if !m.CapEnabled(metadataCap) {
-		m.metaSubscribed = false
-		return nil
+		m.metaSubscribed = false // subscribed again if the capability returns
+		return
 	}
-	if m.metaSubscribed {
-		return nil
+	if in != nil {
+		switch in.Command {
+		case "774": // RPL_METADATASYNCLATER
+			m.noteSyncLater(in, now)
+		case "366": // a member list is complete
+			m.noteNamesComplete(in.Param(1), now)
+		}
 	}
-	m.metaSubscribed = true
-	return []*ircv4.Message{metadataSubscribe()}
+	if !m.metaSubscribed {
+		if !try(metadataSubscribe()) {
+			return
+		}
+		m.metaSubscribed = true
+	}
+	for target, s := range m.metaSyncs {
+		if !s.waiting || now.Before(s.due) {
+			continue
+		}
+		if !try(newMsg("METADATA", target, "SYNC")) {
+			return // no room: this one and the rest stay waiting
+		}
+		s.waiting = false
+	}
 }
 
 // clampMeta bounds and detaches a value; an over-long one is dropped whole
@@ -287,22 +315,24 @@ const (
 	metaChannelDelay = 10 * time.Second // the channel sync after a flood
 )
 
-// joinSync returns the request to make for a user who just joined channel,
-// or nil when a channel-wide sync has been scheduled instead (or nothing can
-// be: no capability). Caller is the connection goroutine.
-func (m *Manager) joinSync(nick, channel string, now time.Time) *ircv4.Message {
+// joinSync asks for the metadata of a user who just joined channel, through
+// try (non-blocking, see serviceMetadata). When the budget is spent — or the
+// request cannot be queued right now — a sync of the whole channel is
+// scheduled instead, which covers the newcomer too. Nothing is asked before
+// we have subscribed. Caller is the connection goroutine.
+func (m *Manager) joinSync(nick, channel string, now time.Time, try func(*ircv4.Message) bool) {
 	if !m.CapEnabled(metadataCap) {
-		return nil
+		return
 	}
 	if !m.metaJoinAt.IsZero() {
 		m.metaJoinTokens = min(metaJoinBurst, m.metaJoinTokens+int(now.Sub(m.metaJoinAt)/metaJoinRefill))
 	} else {
 		m.metaJoinTokens = metaJoinBurst
 	}
-	if m.metaJoinTokens > 0 {
+	if m.metaSubscribed && m.metaJoinTokens > 0 && try(newMsg("METADATA", clampRoster(nick), "SYNC")) {
 		m.metaJoinTokens--
 		m.metaJoinAt = now
-		return newMsg("METADATA", clampRoster(nick), "SYNC")
+		return
 	}
 	key := m.isup.Fold(clampRoster(channel))
 	if s, known := m.metaSyncs[key]; known {
@@ -312,7 +342,6 @@ func (m *Manager) joinSync(nick, channel string, now time.Time) *ircv4.Message {
 	} else if m.metaSyncRoom() {
 		m.metaSyncs[key] = &metaSync{due: now.Add(metaChannelDelay), waiting: true}
 	}
-	return nil
 }
 
 // noteNamesComplete schedules a sync of a channel whose member list has just
@@ -359,7 +388,8 @@ func (m *Manager) metaSyncRoom() bool {
 	return len(m.metaSyncs) < maxMetaSyncs
 }
 
-// dueMetadataSyncs returns the METADATA SYNC requests whose time has come.
+// dueMetadataSyncs takes every sync whose time has come, as if each could
+// be queued — what serviceMetadata does when the lane has room. For tests.
 func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 	var out []*ircv4.Message
 	for target, s := range m.metaSyncs {

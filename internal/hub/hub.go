@@ -77,6 +77,10 @@ type Conn interface {
 	CapValue(name string) string
 	// Secure reports whether the current IRC connection is encrypted.
 	Secure() bool
+	// SendSecret is Send for a command carrying a secret: it is refused
+	// (irc.ErrInsecure) unless the connection it would go out on is
+	// encrypted, checked at the moment of queueing.
+	SendSecret(*ircv4.Message) error
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
@@ -199,6 +203,7 @@ type Hub struct {
 	// loaded once.
 	absent            atomic.Bool
 	awayTimer         *time.Timer
+	awayGen           uint64 // numbers the grace periods (guarded by mu; see presence.go)
 	awayOnce          sync.Once
 	awayOn            atomic.Bool
 	queuedBytes       atomic.Int64
@@ -358,6 +363,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					h.clearMOTD(ev.Network)
 					h.clearHistSync(ev.Network)
 					h.clearRedirects(ev.Network)
+					h.clearRegistration(ev.Network)
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -523,6 +529,17 @@ func (h *Hub) onServerFailure(ctx context.Context, c Conn, ev irc.Event) {
 func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bool {
 	switch ev.Msg.Command {
 	case "FAIL", "WARN", "NOTE":
+		// Standard replies about REGISTER and VERIFY first, and apart from
+		// the rest: those commands carry a password, and what a server
+		// chooses to say about them goes to the session that asked — not
+		// into every browser's server buffer, and not into the log.
+		if about := ev.Msg.Param(0); about == "REGISTER" || about == "VERIFY" {
+			if ev.Msg.Command == "FAIL" {
+				log.Printf("irc[%s]: %s failed: %q", ev.Network, about, clampServerInfo(ev.Msg.Param(1)))
+				h.relayRegistration(ev)
+			}
+			return true
+		}
 		// Standard replies about METADATA answer requests the connection
 		// makes on its own (subscription, syncs — see irc/metadata.go), never
 		// something the user typed: "FAIL METADATA INVALID_TARGET <nick>"
@@ -533,7 +550,6 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 		}
 		if ev.Msg.Command == "FAIL" {
 			h.onServerFailure(ctx, c, ev)
-			h.relayRegistration(ev) // FAIL REGISTER / FAIL VERIFY: also to the dialog
 		}
 		if txt := strings.TrimSpace(strings.Join(ev.Msg.Params, " ")); txt != "" {
 			h.broadcast(envelope("server_info", 0, ServerInfoData{
@@ -2770,13 +2786,16 @@ func storeMessage(ev irc.Event) store.Message {
 	if ev.Msg.Prefix != nil {
 		sender = ev.Msg.Prefix.Name
 	}
+	// What we said to services is not kept (services.go): this covers the
+	// server's echo of it and its replay from history.
+	msg := scrubServices(ev.Msg)
 	return store.Message{
 		Time:    messageTime(ev),
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     ev.Msg.String(),
-		Text:    searchText(ev.Msg),
+		Raw:     msg.String(),
+		Text:    searchText(msg),
 	}
 }
 
