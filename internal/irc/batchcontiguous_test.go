@@ -180,6 +180,24 @@ func TestWriteBatchBody(t *testing.T) {
 		t.Fatalf("unfinished batch: ok=%v wrote=%v cause=%v, want failure with a cause", ok, wrote, cause)
 	}
 
+	// The timeout is on the wait for the next line, not on the batch: slow
+	// writes of a fully queued batch add up to far more than the timeout
+	// and it still goes out whole.
+	m = newM()
+	for _, text := range []string{"a", "b", "c", "d"} {
+		m.out <- line("b4", text)
+	}
+	m.out <- newMsg("BATCH", "-b4")
+	var slow []string
+	ok, _, cause = run(m, context.Background(), "b4", func(msg *ircv4.Message) bool {
+		time.Sleep(25 * time.Millisecond) // 5 writes x 25ms against a 40ms timeout
+		slow = append(slow, msg.Params[len(msg.Params)-1])
+		return true
+	})
+	if !ok || strings.Join(slow, "|") != "a|b|c|d|-b4" {
+		t.Fatalf("slow writes: ok=%v wrote=%q cause=%v, want the whole batch", ok, slow, cause)
+	}
+
 	// A canceled connection, and a failed write, end the writer.
 	m = newM()
 	ctx, cancelCtx := context.WithCancel(context.Background())

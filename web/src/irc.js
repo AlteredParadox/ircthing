@@ -125,6 +125,21 @@ export function hasReply(raw) {
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
 
+// privateInChannel reports whether a message with this wire target, shown
+// in this buffer, is a private one filed in a channel: the buffer is a
+// channel and the message was not addressed to a channel. That is the only
+// way a private message gets into a channel buffer (+channel-context), and
+// it deliberately does not compare the tag's value with the buffer's name —
+// the channel may have been renamed since the message was stored. Channel
+// names are recognised by the common CHANTYPES; a STATUSMSG target
+// ("@#chan") is a channel message.
+function privateInChannel(wireTarget, buffer) {
+	if (!isChannelName(buffer)) return false;
+	let t = wireTarget;
+	while (t.length > 1 && "~&@%+".includes(t[0]) && isChannelName(t.slice(1))) t = t.slice(1);
+	return !isChannelName(t);
+}
+
 // renderable turns a protocol EventData into what a row displays:
 //   { kind: "msg" | "action" | "notice", text }
 //   { kind: "system", mark, markClass, text }
@@ -146,8 +161,7 @@ export function renderable(ev, statusHost) {
 			// +channel-context: the hub filed a PRIVATE message in the
 			// channel it names. Say so on the row — it must not pass for
 			// something the whole channel saw.
-			const ctx = tagValue(line.tags, CONTEXT_TAGS);
-			if (ctx && foldNick(ctx) === foldNick(ev.buffer || "") && foldNick(line.params[0] || "") !== foldNick(ctx)) {
+			if (tagValue(line.tags, CONTEXT_TAGS) && privateInChannel(line.params[0] || "", ev.buffer || "")) {
 				r.private = true;
 			}
 			return r;
@@ -824,7 +838,8 @@ export function groupMembers(members) {
 //     from an idle timer);
 //   - "done" once when the field is cleared or composing is abandoned —
 //     unless that falls inside the 3 seconds, in which case it is not sent
-//     (it is optional; the remote indicator expires by itself).
+//     (it is optional; the remote indicator expires by itself: 6 seconds
+//     after an "active", 30 after a "paused").
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
@@ -877,9 +892,13 @@ export class TypingSender {
 	// handlers MUST be throttled so that any typing notification is not sent
 	// within 3 seconds of another one for a given target", and done itself
 	// only "MAY be sent" — so inside the window it is simply not sent. The
-	// remote indicator then expires by itself (6s after an active). No
-	// timer: a deferred done could fire after the user had resumed typing,
-	// or after another sender for the same target had taken over.
+	// remote indicator then expires by itself: 6 seconds after an "active",
+	// but 30 after a "paused" — so a draft cleared within 3 seconds of its
+	// pause notification can show as paused remotely for up to half a
+	// minute. That is the accepted cost of having no timer: a deferred done
+	// could fire after the user had resumed typing, or after another sender
+	// for the same target had taken over, and clear an indicator that was
+	// true. A stale "paused" overstates; a wrong "done" hides real typing.
 	done() {
 		if (this.state === "none") return;
 		this.state = "none";

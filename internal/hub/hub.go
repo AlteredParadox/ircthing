@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1082,8 +1083,16 @@ func (h *Hub) publishPersisted(stored store.Message, target string, replay bool,
 		h.broadcast(envelope("event", 0, eventData(stored)))
 		return
 	}
-	if batch != nil && isServerBuffer(target) {
+	if batch == nil {
+		return
+	}
+	if isServerBuffer(target) {
 		batch.starTouched = true
+	} else if stored.Target != batch.target {
+		// Filed somewhere other than the batch's target — a +channel-context
+		// message in its channel. (A mere spelling difference from the
+		// target is weeded out at the close.)
+		batch.touch(stored.Target)
 	}
 }
 
@@ -1318,6 +1327,11 @@ type histBatch struct {
 	// of one). The batch-close hint names only `target`, so "*" needs its own
 	// history_changed or the client's cached "*" list is never invalidated.
 	starTouched bool
+	// touched lists the OTHER buffers a replayed event of this batch landed
+	// in or scrubbed (canonical names): a +channel-context message filed in
+	// its channel, or the redaction of one. Each needs its own
+	// history_changed at the close. Bounded by maxBatchTouched.
+	touched []string
 }
 
 // moreHistory decides whether a finished replay batch may be followed by
@@ -1342,6 +1356,19 @@ func moreHistory(b *histBatch) bool {
 	return !b.end && b.count > 0
 }
 
+// maxBatchTouched bounds the extra buffers one replay batch can have clients
+// refresh.
+const maxBatchTouched = 8
+
+// touch records that a replayed event changed a buffer other than the
+// batch's own target.
+func (b *histBatch) touch(buffer string) {
+	if b == nil || buffer == "" || len(b.touched) >= maxBatchTouched || slices.Contains(b.touched, buffer) {
+		return
+	}
+	b.touched = append(b.touched, strings.Clone(buffer))
+}
+
 // maxBackfillPages bounds paginated backfill per target per connection:
 // at the default 100-message pages a reconnect catches up on 1000
 // messages, the hot-scrollback scale. Older remainders stay reachable by
@@ -1359,6 +1386,10 @@ var serverInfoNumerics = map[string]bool{
 	// WHOIS (server/signoff time, account, real host). Those reach here only
 	// when no WHOIS card is open for the nick — see accumulateWhois.
 	"314": true, "369": true, "312": true, "330": true, "338": true, "378": true,
+	// The remaining WHOIS detail lines. Normally fields of a card; shown as
+	// reply lines only when no card is open for the nick — the tail of a
+	// WHOIS that timed out, which must not be dropped without a trace.
+	"313": true, "317": true, "319": true, "335": true, "671": true, "276": true, "320": true, "379": true,
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
 	"221": true,                                        // our user modes ("/mode <ournick>")
@@ -1528,6 +1559,14 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 			w = nil // a real WHOIS for the same nick takes over
 		}
 		if w == nil {
+			// Only the identity line opens a card. A detail line with no
+			// card open belongs to nothing we are building — a straggler of
+			// a WHOIS that timed out, say — and opening one for it would let
+			// the terminator publish a partial card with no identity. It is
+			// left to serverInfo, like a WHOWAS detail line.
+			if m.Command != "311" {
+				return false
+			}
 			sweepWhois(whois, ev.Time)
 			if _, replacing := whois[key]; !replacing && len(whois) >= maxOpenWhois {
 				return true // consumed but not tracked: bound the map
@@ -1835,6 +1874,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
+	h.announceTouched(ctx, ev.Network, c, b)
 	switch b.kind {
 	case histTargets:
 		h.finishTargets(ctx, c)
@@ -1842,7 +1882,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	case histBefore:
 		// Strictly older rows: nothing a client has loaded is invalidated,
 		// so this is announced as history_older, not history_changed.
-		h.finishBefore(ctx, c, b.target, b.count, b.end)
+		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
 		return
 	}
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
@@ -1851,7 +1891,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target)
+		h.resolveDiscovery(ctx, c, b.target, true)
 	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
@@ -1881,6 +1921,24 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		h.broadcast(envelope("history_changed", 0, HistoryChangedData{
 			Network: ev.Network, Buffer: serverBufferTarget,
 		}))
+	}
+}
+
+// announceTouched sends a history_changed for each buffer, other than the
+// batch's own target, that a replayed event of the batch changed (see
+// histBatch.touched) — whatever kind of batch it was: a browser with that
+// channel loaded would otherwise keep showing a message the replay deleted,
+// or never show one it recovered.
+func (h *Hub) announceTouched(ctx context.Context, network string, c Conn, b *histBatch) {
+	if len(b.touched) == 0 {
+		return
+	}
+	own := h.store.CanonicalBuffer(ctx, network, b.target, c.Fold)
+	for _, buffer := range b.touched {
+		if buffer == own {
+			continue // the target's own announcement covers it
+		}
+		h.broadcast(envelope("history_changed", 0, HistoryChangedData{Network: network, Buffer: buffer}))
 	}
 }
 
@@ -2144,6 +2202,14 @@ func (h *Hub) applyRedaction(ctx context.Context, ev irc.Event, c Conn, replay b
 		starBatch = batch
 	}
 	ok, buffer := h.scrubRedaction(ctx, ev, buffer, msgid, reason, retryStar, starBatch)
+	if !ok && retryStar {
+		// Neither the correspondent's buffer nor "*": a private message
+		// carrying +channel-context was filed in the channel it named
+		// (channelContext), and its redaction — a private REDACT like the
+		// message — must find it there, or the deleted text stays readable
+		// and searchable in the channel.
+		ok, buffer = h.scrubRelocated(ctx, c, ev, buffer, msgid, reason, starBatch)
+	}
 	if ok {
 		// Scrub any pending push REGARDLESS of replay: the pending map is
 		// process-local state that survives a reconnect, so a REDACT
@@ -2199,40 +2265,48 @@ func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, r
 	if ok && starBatch != nil {
 		starBatch.starTouched = true
 	}
-	if ok {
-		return true, buffer
-	}
-	// Neither the correspondent's buffer nor "*": a private message carrying
-	// +channel-context was filed in the channel it named (channelContext),
-	// and its redaction — a private REDACT like the message — must find it
-	// there, or the deleted text stays readable and searchable in the
-	// channel. Only a row that was relocated that way qualifies: a private
-	// REDACT is never allowed to reach an ordinary message of some buffer
-	// just because the msgid matches.
-	if relocated, found := h.relocatedByContext(ctx, ev.Network, msgid); found {
-		ok, err = h.store.SetRedacted(ctx, ev.Network, relocated, msgid, reason)
-		if err != nil {
-			h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, relocated, err)
-			return false, relocated
-		}
-		return ok, relocated
-	}
-	return false, buffer
+	return ok, buffer
 }
 
-// relocatedByContext finds the buffer of a stored message that was filed
-// there because of its +channel-context tag (its stored line still carries
-// the tag and its wire target is not that buffer).
-func (h *Hub) relocatedByContext(ctx context.Context, network, msgid string) (string, bool) {
-	stored, found, err := h.store.MessageByMsgID(ctx, network, msgid)
+// scrubRelocated redacts a private message that +channel-context filed in a
+// channel buffer. Only such a row qualifies (privateInChannel): a private
+// REDACT is never allowed to reach an ordinary message of some buffer just
+// because the msgid matches. A replayed scrub is noted on its batch, so the
+// close refreshes the channel for clients that have it loaded.
+func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, msgid, reason string, batch *histBatch) (bool, string) {
+	stored, found, err := h.store.MessageByMsgID(ctx, ev.Network, msgid)
 	if err != nil || !found || stored.Redacted {
-		return "", false
+		return false, buffer
 	}
 	line, perr := ircv4.ParseMessage(stored.Raw)
-	if perr != nil || clientTag(line, contextTagNames) == "" || line.Param(0) == stored.Target {
-		return "", false
+	if perr != nil || !privateInChannel(line, stored.Target, c) {
+		return false, buffer
 	}
-	return stored.Target, true
+	ok, err := h.store.SetRedacted(ctx, ev.Network, stored.Target, msgid, reason)
+	if err != nil {
+		h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, stored.Target, err)
+		return false, stored.Target
+	}
+	if ok {
+		batch.touch(stored.Target)
+	}
+	return ok, stored.Target
+}
+
+// privateInChannel reports whether a stored line is a PRIVATE message filed
+// in a channel buffer: a PRIVMSG/NOTICE carrying +channel-context whose wire
+// target is not a channel, sitting in a buffer that is one. It is the
+// counterpart of the inbound rule (channelContext) for a row already
+// stored, and deliberately does not compare the tag's value with the
+// buffer's name: a channel can be renamed after the message was filed.
+func privateInChannel(line *ircv4.Message, buffer string, c Conn) bool {
+	if line.Command != "PRIVMSG" && line.Command != "NOTICE" {
+		return false
+	}
+	if clientTag(line, contextTagNames) == "" || !c.IsChannel(buffer) {
+		return false
+	}
+	return !c.IsChannel(stripStatusPrefix(line.Param(0), c.StatusPrefixes(), c.IsChannel))
 }
 
 func eventData(m store.Message) EventData {
@@ -2498,6 +2572,15 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 // everything that really came later still sorts and resumes after it; the
 // cost is that messages within the leap second share one timestamp and keep
 // their arrival order.
+//
+// Accepted residual: as a timestamp cursor the pinned value sits BEFORE the
+// leap second, so a resume from it is sent the leap second's messages again.
+// That is an overlap, not a gap, and the store drops the repeats by msgid.
+// Only a server that both stamps :60 and withholds msgids can duplicate
+// them, and only one that also holds a whole page inside the one leap second
+// can fail to advance (bounded by maxBackfillPages). Resuming exactly would
+// take keeping the wire timestamp next to the stored one, for a second that
+// last occurred in 2016.
 func parseServerTime(v string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err == nil {

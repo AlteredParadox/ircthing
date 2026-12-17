@@ -1066,6 +1066,11 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 				// stashing them would pin the whole (up to ~64 KiB) line in
 				// this connection-lifetime map even for a short known cap name.
 				m.pendingCapVals[strings.Clone(name)] = strings.Clone(value)
+			} else {
+				// A valueless announcement REPLACES whatever an earlier one
+				// staged (say, a mechanism list whose request was NAKed): the
+				// ACK must not publish a value the server no longer advertises.
+				delete(m.pendingCapVals, name)
 			}
 		}
 		m.updateCapValues(updated)
@@ -1085,8 +1090,12 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		}
 		return []*ircv4.Message{reqMsg}
 	case "NAK":
-		if slices.Contains(strings.Fields(list), "sasl") {
-			m.saslRequested = false
+		// The request is closed, and what it staged goes with it.
+		for _, name := range strings.Fields(list) {
+			delete(m.pendingCapVals, name)
+			if name == "sasl" {
+				m.saslRequested = false
+			}
 		}
 	case "ACK", "DEL":
 		isACK := strings.ToUpper(in.Params[1]) == "ACK"
@@ -2622,17 +2631,21 @@ var batchStallTimeout = 5 * time.Second
 // the batch — only its close is. Success means the matching close was
 // written. If the next line does not come within batchStallTimeout the
 // batch cannot be finished; the connection is torn down rather than have
-// an unrelated command written into it. It reports false when the
-// connection must end.
+// an unrelated command written into it. The timeout is on the WAIT for the
+// next line only — it is re-armed for each one — so a slow or backpressured
+// write of a batch that is fully queued is not mistaken for a stalled
+// producer (each write has its own, longer, deadline). It reports false
+// when the connection must end.
 func (m *Manager) writeBatchBody(ctx context.Context, cancel context.CancelCauseFunc, ref string, tb *tokenBucket, emit func(*ircv4.Message) bool) bool {
 	stall := time.NewTimer(batchStallTimeout)
 	defer stall.Stop()
 	for range cap(m.out) + 1 {
+		stall.Reset(batchStallTimeout)
 		select {
 		case <-ctx.Done():
 			return false
 		case <-stall.C:
-			cancel(fmt.Errorf("irc: client batch %q was not completed within %v", ref, batchStallTimeout))
+			cancel(fmt.Errorf("irc: client batch %q stalled: no next line within %v", ref, batchStallTimeout))
 			return false
 		case msg := <-m.out:
 			tb.reserve(time.Now()) // charge, do not wait
