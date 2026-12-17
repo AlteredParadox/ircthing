@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -360,9 +361,48 @@ func checkReplaceNetworkLimit(ctx context.Context, tx *sql.Tx, renamed bool, old
 	return nil
 }
 
+// Settings that belong to ONE network and share its lifecycle: the key is
+// the prefix followed by the network's name. They are removed with the
+// network and moved when it is renamed, in the same transaction (see
+// deleteNetworkSettings / moveNetworkSettings) — otherwise a network
+// re-created under an old name would inherit them: a chathistory discovery
+// watermark from history that no longer exists, say.
+const (
+	// ChatHistoryTargetsPrefix keys the CHATHISTORY TARGETS watermark.
+	ChatHistoryTargetsPrefix = "chathistory_targets:"
+	// ChatHistoryPurgedPrefix keys the purge cutoffs of closed queries.
+	ChatHistoryPurgedPrefix = "chathistory_purged:"
+)
+
+var networkSettingPrefixes = []string{ChatHistoryTargetsPrefix, ChatHistoryPurgedPrefix}
+
+// deleteNetworkSettings removes a network's own settings.
+func deleteNetworkSettings(ctx context.Context, tx *sql.Tx, name string) error {
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, prefix+name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// moveNetworkSettings carries a network's own settings over to its new
+// name, replacing whatever a previous network of that name left there.
+func moveNetworkSettings(ctx context.Context, tx *sql.Tx, oldName, name string) error {
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, prefix+name); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET key = ? WHERE key = ?`, prefix+name, prefix+oldName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // moveNetworkHistory retires oldName inside ReplaceNetworkConfig's
 // transaction: the networks row (and everything cascading from it) moves to
-// the new name and the old definition row goes.
+// the new name, its own settings with it, and the old definition row goes.
 func moveNetworkHistory(ctx context.Context, tx *sql.Tx, oldName, name string) error {
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE networks SET name = ? WHERE user_id = ? AND name = ?`,
@@ -375,6 +415,9 @@ func moveNetworkHistory(ctx context.Context, tx *sql.Tx, oldName, name string) e
 			defaultUserID, name); row.Scan(&taken) == nil {
 			return fmt.Errorf("network %q already has stored history", name)
 		}
+		return err
+	}
+	if err := moveNetworkSettings(ctx, tx, oldName, name); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
@@ -419,6 +462,9 @@ func (s *Store) DeleteNetworkWithSettings(ctx context.Context, name string, sett
 	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM networks WHERE user_id = ? AND name = ?`, defaultUserID, name); err != nil {
+		return err
+	}
+	if err := deleteNetworkSettings(ctx, tx, name); err != nil {
 		return err
 	}
 	for k, v := range settings {
@@ -479,6 +525,14 @@ func (s *Store) DeleteNetworkByPageID(ctx context.Context, id int64) error {
 		WHERE user_id = ? AND name =
 			(SELECT name FROM network_configs WHERE rowid = ?)`, defaultUserID, id); err != nil {
 		return err
+	}
+	// Its own settings too (see deleteNetworkSettings), still by SQL only.
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM settings WHERE key = ? ||
+				(SELECT name FROM network_configs WHERE rowid = ?)`, prefix, id); err != nil {
+			return err
+		}
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM network_configs WHERE rowid = ?`, id)
 	if err != nil {
@@ -548,16 +602,85 @@ func (s *Store) purgeNetworkMessages(ctx context.Context, netID int64) error {
 // DeleteBufferFolded runs it first; the hub also calls it ahead of that so
 // its own append/close serialization (bufferMutationMu) is held only across
 // the final row delete + tombstone, not the bulk. New messages that land
-// meanwhile are legitimate (there is no tombstone yet) and are removed by
-// the row delete's cascade. A buffer with no stored row is a no-op.
-func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string, fold func(string) string) error {
+// meanwhile are legitimate (there is no tombstone yet), are NOT touched
+// here, and are removed by the final delete. A buffer with no stored row is
+// a no-op. It reports the time (unix ms) of the newest message it set out
+// to delete.
+func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string, fold func(string) string) (newestMs int64, err error) {
 	s.mu.Lock()
 	_, bufID, err := s.resolveBufferLocked(ctx, network, target, fold)
 	s.mu.Unlock()
 	if err != nil || bufID == 0 {
-		return err
+		return 0, err
 	}
-	return s.purgeBufferMessages(ctx, bufID)
+	// Only what is stored NOW. A row that lands while this runs is left for
+	// the final delete (DeleteBufferFolded), which the hub runs with appends
+	// held off — so the hub can still see, at that point, the newest message
+	// the purge is about to take with it (the conversation's purge cutoff
+	// must not be older than something the purge deleted).
+	//
+	// The time reported is that of the newest row ACTUALLY deleted, taken
+	// from each delete itself (RETURNING) — not from a look at the table
+	// beforehand. A row id can be reused: when a chunk deletes the table's
+	// highest id, the next append may be given an id at or below the bound,
+	// and a later chunk then deletes that newer row too. Whatever goes, its
+	// time is counted.
+	var upTo sql.NullInt64
+	s.mu.Lock()
+	err = s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo)
+	s.mu.Unlock()
+	if err != nil || !upTo.Valid {
+		return 0, err
+	}
+	for {
+		n, newest, cerr := s.purgeChunkReturning(ctx, bufID, upTo.Int64)
+		newestMs = max(newestMs, newest)
+		if cerr != nil {
+			err = cerr
+			break
+		}
+		if n < pruneChunk {
+			break // last (partial) batch
+		}
+		// Yield to waiting appends/history reads, as deleteChunked does.
+		pause := time.NewTimer(pruneChunkPause)
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			err = ctx.Err()
+		case <-pause.C:
+		}
+		if err != nil {
+			break
+		}
+	}
+	s.mu.Lock()
+	s.dropRingLocked(bufID)
+	s.mu.Unlock()
+	return newestMs, err
+}
+
+// purgeChunkReturning deletes one chunk of a buffer's rows with id <= upTo
+// and reports how many went and the newest time among them.
+func (s *Store) purgeChunkReturning(ctx context.Context, bufID, upTo int64) (n int, newestMs int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx,
+		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE buffer_id = ? AND id <= ? LIMIT ?) RETURNING ts`,
+		bufID, upTo, pruneChunk)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return n, newestMs, err
+		}
+		n++
+		newestMs = max(newestMs, ts)
+	}
+	return n, newestMs, rows.Err()
 }
 
 // purgeBufferMessages chunk-deletes one buffer's rows (s.mu taken per chunk;

@@ -787,6 +787,9 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 	if c := s.hub.network(d.Network); c != nil {
 		fold = c.Fold
 	}
+	// The newest row of a conversation about to be purged: its TARGETS
+	// cutoff, recorded once the purge has happened (see notePurged).
+	purgedUpTo := s.hub.purgeCutoff(ctx, d.Network, d.Buffer, purge, fold)
 	if purge {
 		// The bulk of the history goes first, WITHOUT bufferMutationMu: every
 		// network's live appends hold that mutex, and the store releases its
@@ -796,9 +799,18 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 		// long enough to back up the IRC read loops). Lines that land meanwhile
 		// are ordinary traffic (no tombstone yet); the row delete below, still
 		// under the mutex with the tombstone, cascades them.
-		if err := s.hub.store.PurgeBufferMessages(ctx, d.Network, d.Buffer, fold); err != nil {
+		bulkNewest, err := s.hub.store.PurgeBufferMessages(ctx, d.Network, d.Buffer, fold)
+		if err != nil {
 			s.push(errEnvelope(env.Seq, "internal", "closing buffer failed"))
 			return
+		}
+		// What the bulk purge deleted may be newer than the look taken
+		// before it began (a message that arrived in between): the store
+		// reports the newest time within the very bound it deleted up to.
+		if purgedUpTo > 0 || bulkNewest > 0 {
+			if c := s.hub.network(d.Network); !isServerBuffer(d.Buffer) && (c == nil || !c.IsChannel(d.Buffer)) {
+				purgedUpTo = max(purgedUpTo, bulkNewest)
+			}
 		}
 	}
 	// Mutation+tombstone+publication is one observable mutation. Live append
@@ -806,6 +818,12 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 	// older append from resurfacing the buffer after buffer_closed.
 	s.hub.bufferMutationMu.Lock()
 	defer s.hub.bufferMutationMu.Unlock()
+	// Messages that arrived while the bulk purge ran are still stored (it
+	// leaves them alone) and are deleted just below. With appends held off
+	// by the mutex, the newest of them is the newest thing this purge
+	// deletes — the cutoff must reach that far, or the next discovery would
+	// take a message the user purged for new activity and bring it back.
+	purgedUpTo = max(purgedUpTo, s.hub.purgeCutoff(ctx, d.Network, d.Buffer, purge, fold))
 	var canonical string
 	if purge {
 		canonical, err = s.hub.store.DeleteBufferFolded(ctx, d.Network, d.Buffer, fold, func(name string) {
@@ -825,6 +843,7 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 		return
 	}
 	d.Buffer = canonical
+	s.hub.notePurged(ctx, d.Network, fold(canonical), purgedUpTo)
 	s.push(envelope("ok", env.Seq, d))
 	s.hub.broadcast(envelope("buffer_closed", 0, d))
 	// A pending push for a buffer the user just closed (either mode)

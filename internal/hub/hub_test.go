@@ -645,11 +645,15 @@ type fakeConn struct {
 	mu          sync.Mutex
 	sent        []*ircv4.Message
 	sendErr     error
-	hist        []string // RequestChatHistory calls as "target@sinceMs"
-	names       []string // EnsureNames calls
-	multiline   []string // SendMultiline calls
-	monitored   []string // last ReconcileMonitored desired list
-	monRejected []string // MonitorRejected
+	hist        []string      // RequestChatHistory calls as "target@sinceMs"
+	histOther   []string      // BEFORE / LATEST / TARGETS requests
+	histWire    []string      // every queued request as "<SUB> <target>", in send order
+	afterDelay  time.Duration // RequestChatHistory dawdles this long before sending
+	histRefuse  bool          // CHATHISTORY requests report "not queued"
+	names       []string      // EnsureNames calls
+	multiline   []string      // SendMultiline calls
+	monitored   []string      // last ReconcileMonitored desired list
+	monRejected []string      // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
@@ -739,10 +743,56 @@ func (f *fakeConn) sentMsgs() []*ircv4.Message {
 	return append([]*ircv4.Message(nil), f.sent...)
 }
 
-func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string) {
+func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string) bool {
+	if f.afterDelay > 0 {
+		time.Sleep(f.afterDelay) // widen the gap between "recorded" and "on the wire"
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hist = append(f.hist, fmt.Sprintf("%s@%d@%s", target, sinceMs, msgid))
+	if !f.histRefuse {
+		f.histWire = append(f.histWire, "AFTER "+target)
+	}
+	return !f.histRefuse
+}
+
+// The other CHATHISTORY requests are recorded separately (histOther) so the
+// AFTER-only expectations of the resume tests keep reading f.hist.
+func (f *fakeConn) RequestHistoryBefore(target string, beforeMs int64, msgid string) bool {
+	return f.noteHistOther(fmt.Sprintf("BEFORE %s@%d@%s", target, beforeMs, msgid))
+}
+
+func (f *fakeConn) RequestHistoryLatest(target string) bool {
+	return f.noteHistOther("LATEST " + target)
+}
+
+func (f *fakeConn) RequestHistoryTargets(fromMs, toMs int64) bool {
+	return f.noteHistOther(fmt.Sprintf("TARGETS %d %d", fromMs, toMs))
+}
+
+func (f *fakeConn) noteHistOther(req string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.histOther = append(f.histOther, req)
+	if !f.histRefuse {
+		// "<SUB> <target>": the order requests reached the wire in.
+		sub, rest, _ := strings.Cut(req, " ")
+		target, _, _ := strings.Cut(rest, "@")
+		f.histWire = append(f.histWire, sub+" "+target)
+	}
+	return !f.histRefuse
+}
+
+func (f *fakeConn) histWireOrder() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.histWire...)
+}
+
+func (f *fakeConn) histOtherReqs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.histOther...)
 }
 
 func (f *fakeConn) histReqs() []string {

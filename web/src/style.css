@@ -656,6 +656,19 @@ input::placeholder {
 	padding: 6px 0 10px;
 }
 
+/* "Load older history from the server": reads as a link inside the note and
+   keeps the note's height, but with a finger-sized hit area. */
+.top-more {
+	font: inherit;
+	color: var(--accent);
+	background: none;
+	border: 0;
+	padding: 8px 12px;
+	margin: -8px -12px;
+	cursor: pointer;
+	text-decoration: underline;
+}
+
 .sys-row {
 	display: flex;
 	align-items: baseline;

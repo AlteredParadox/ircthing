@@ -85,8 +85,16 @@ type Conn interface {
 	ChannelKey(channel string) string
 	// RequestChatHistory backfills target with messages newer than the
 	// resume point (msgid preferred over sinceMs when non-empty); a
-	// no-op on networks without draft/chathistory.
-	RequestChatHistory(target string, sinceMs int64, msgid string)
+	// no-op on networks without draft/chathistory. Like the three requests
+	// below it reports whether the request was actually queued.
+	RequestChatHistory(target string, sinceMs int64, msgid string) bool
+	// RequestHistoryBefore asks for the page older than the given point,
+	// RequestHistoryLatest for the newest page of a target we hold nothing
+	// of, and RequestHistoryTargets for the targets whose latest message
+	// falls in [fromMs, toMs] (CHATHISTORY BEFORE / LATEST * / TARGETS).
+	RequestHistoryBefore(target string, beforeMs int64, msgid string) bool
+	RequestHistoryLatest(target string) bool
+	RequestHistoryTargets(fromMs, toMs int64) bool
 	// HistoryPageSize is the per-request message limit chathistory
 	// requests are clamped to (ISUPPORT CHATHISTORY); a replay batch of
 	// this size means the gap may extend past it.
@@ -146,11 +154,18 @@ type Hub struct {
 	// fault would otherwise emit one log line per message (see logLimiter).
 	errLog storeErrLogs
 
+	// histSendMu makes "record the kind of a CHATHISTORY request, then
+	// enqueue it" one step across goroutines (the hub loop and sessions both
+	// issue them), so the per-target FIFO of kinds is in wire order. Taken
+	// before mu, never the other way round. See histsync.go.
+	histSendMu sync.Mutex
+
 	mu                sync.Mutex
 	networks          map[string]Conn
 	states            map[string]string          // last known connection state per network
 	presence          map[string]map[string]bool // network -> monitored nick -> online (MONITOR)
 	motdWanted        map[string][]string        // queued explicit /motd targets per network ("" = untargeted)
+	histSync          map[string]*histSync       // connection-scoped chathistory bookkeeping per network
 	procs             map[string]*netProc        // running network lifecycles
 	recoveryRows      map[string]int64           // synthetic stopped label -> invalid DB rowid
 	sessions          map[*Session]struct{}
@@ -223,6 +238,7 @@ func New(st *store.Store) *Hub {
 		states:            make(map[string]string),
 		presence:          make(map[string]map[string]bool),
 		motdWanted:        make(map[string][]string),
+		histSync:          make(map[string]*histSync),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -300,6 +316,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					// the Disconnected clears below are now a harmless backstop.
 					h.clearPresence(ev.Network)
 					h.clearMOTD(ev.Network)
+					h.clearHistSync(ev.Network)
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -454,6 +471,9 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 			// into the log (the client-facing broadcast below is already
 			// clamped; the log must be too).
 			log.Printf("irc[%s]: server failure: %q", ev.Network, clampServerInfo(ev.Msg.String()))
+			if ev.Msg.Param(0) == "CHATHISTORY" {
+				h.historyFailed(ctx, c, ev)
+			}
 		}
 		if txt := strings.TrimSpace(strings.Join(ev.Msg.Params, " ")); txt != "" {
 			h.broadcast(envelope("server_info", 0, ServerInfoData{
@@ -517,6 +537,15 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 	batchRef := clampBatchRef(ev.Msg.Tags["batch"])
 	replay := historyReplay(ev, histBatches)
 	batch := histBatches[batchRef]
+	if batch != nil && batch.kind == histTargets {
+		// A draft/chathistory-targets batch holds only "CHATHISTORY TARGETS
+		// <name> <time>" lines. Anything else in it is not history of any
+		// buffer and is dropped rather than filed under an empty target.
+		if ev.Msg.Command == "CHATHISTORY" {
+			h.onHistoryTarget(ctx, c, ev)
+		}
+		return nil
+	}
 	if replay {
 		batch.noteReplayed(ev)
 	} else if h.liveControlConsumed(ctx, c, ev, whois) {
@@ -705,7 +734,13 @@ func (h *Hub) liveHints(ctx context.Context, c Conn, ev irc.Event) {
 		// wire spelling (a server-valid name).
 		canon := h.store.CanonicalBuffer(ctx, ev.Network, ev.Msg.Param(0), c.Fold)
 		if ts, msgid := h.lastStored(ctx, ev.Network, canon); ts > 0 {
-			c.RequestChatHistory(ev.Msg.Param(0), ts, msgid)
+			h.requestAfter(c, ev.Msg.Param(0), ts, msgid)
+		} else {
+			// Nothing stored (this runs before the JOIN line itself is
+			// persisted): a channel we have never held history for. Fetch
+			// its most recent page — "useful for retrieving the latest
+			// conversation when first joining a channel".
+			h.requestLatest(c, ev.Msg.Param(0))
 		}
 	}
 	h.persistAutojoin(ctx, c, ev)
@@ -1179,7 +1214,7 @@ func (h *Hub) backfill(ctx context.Context, c Conn) {
 		}
 		if b.LastTS > 0 {
 			_, msgid := h.lastStored(ctx, b.Network, b.Target)
-			c.RequestChatHistory(b.Target, b.LastTS, msgid)
+			h.requestAfter(c, b.Target, b.LastTS, msgid)
 		}
 		if markers {
 			// Fetch the account's read position for the query buffer;
@@ -1187,6 +1222,10 @@ func (h *Hub) backfill(ctx context.Context, c Conn) {
 			_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{b.Target}})
 		}
 	}
+	// Conversations we hold no buffer for — a direct message from someone
+	// new while we were away — are found by asking the server which targets
+	// have history since the last time we asked.
+	h.requestTargets(ctx, c)
 }
 
 // lastStored returns the newest stored message's timestamp (unix ms) and
@@ -1232,6 +1271,9 @@ func (h *Hub) applyUpstreamMarker(ctx context.Context, c Conn, ev irc.Event) {
 // histBatch is the replay progress of one open chathistory batch.
 type histBatch struct {
 	target string
+	// kind is the request this batch answers (see histKind); it decides
+	// what happens when the batch closes.
+	kind   histKind
 	count  int
 	lastTS int64  // unix ms of the batch's newest message
 	lastID string // its msgid, "" when it has none
@@ -1634,7 +1676,13 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 	ref := ev.Msg.Params[0]
 	switch {
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "chathistory":
-		openHistoryBatch(ev, ref[1:], batches)
+		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
+			b.kind = h.claimHistory(ev.Network, c.Fold(b.target))
+		}
+	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "draft/chathistory-targets":
+		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
+			b.kind, b.target = histTargets, ""
+		}
 	case strings.HasPrefix(ref, "-"):
 		h.closeHistoryBatch(ctx, ev, c, clampBatchRef(ref[1:]), batches, pages)
 	}
@@ -1671,6 +1719,35 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
+	switch b.kind {
+	case histTargets:
+		h.finishTargets(ctx, c)
+		return
+	case histBefore:
+		// Strictly older rows: nothing a client has loaded is invalidated,
+		// so this is announced as history_older, not history_changed.
+		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
+		h.announceStar(ev.Network, b) // a REDACT in the page may have scrubbed a lobby row
+		return
+	}
+	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
+		h.markJoinHistoryRead(ctx, c, b)
+	}
+	if b.kind == histDiscover || b.kind == histReopen {
+		// The conversation TARGETS pointed at is stored now (or the server
+		// had nothing after all): it no longer holds the watermark back.
+		// "Fetched" means retained, not merely received: a page that had
+		// messages but left no buffer behind — the network is at its
+		// buffer limit, the store failed — was not stored, and the
+		// conversation must stay below the watermark so that a later
+		// connection asks for it again.
+		retained := b.count == 0
+		if !retained {
+			_, retained, _ = h.store.FindBuffer(ctx, c.Name(), b.target, c.Fold)
+		}
+		h.resolveDiscovery(ctx, c, b.target, retained)
+		h.fetchDiscoveredMarker(ctx, c, b.target)
+	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
 	// target: a hostile server can close a chathistory batch for an
@@ -1679,9 +1756,12 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if (b.kind == histAfter || b.kind == histReopen) && moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+		// Only a resume (AFTER) page is followed forward. A LATEST page is
+		// already the newest there is; what lies before it is fetched on
+		// request (see fetchOlder).
 		pages[key]++
-		c.RequestChatHistory(b.target, b.lastTS, b.lastID)
+		h.requestAfter(c, b.target, b.lastTS, b.lastID)
 	}
 	// Announce the CANONICAL stored spelling: clients key buffers by it, so a
 	// wire-spelling hint whose casing differs would miss the client's page-
@@ -1692,9 +1772,15 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	// If a replayed event in this batch was rerouted to the server buffer (a
 	// correspondent's private NOTICE or its redaction), "*" changed too but the
 	// hint above named only b.target — invalidate "*" as well.
+	h.announceStar(ev.Network, b)
+}
+
+// announceStar invalidates clients' cached server buffer when a replayed
+// event of the batch was rerouted there (see histBatch.starTouched).
+func (h *Hub) announceStar(network string, b *histBatch) {
 	if b.starTouched {
 		h.broadcast(envelope("history_changed", 0, HistoryChangedData{
-			Network: ev.Network, Buffer: serverBufferTarget,
+			Network: network, Buffer: serverBufferTarget,
 		}))
 	}
 }

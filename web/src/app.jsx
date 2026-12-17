@@ -317,8 +317,17 @@ function mergeHistoryPage(m, key, page, tombstones) {
 			loaded: true,
 			reachedTop: t.reachedTop,
 			atTail: true,
+			...upstreamState(page),
 		},
 	};
+}
+
+// upstreamState reads a history page's upstream hints: with the local
+// store exhausted (reachedTop), `upstream_more` means the IRC server may
+// hold older history still (offered as "load older history from the
+// server"), `upstream_pending` that such a fetch is already running.
+function upstreamState(page) {
+	return { upstreamMore: !!page?.upstream_more, olderPending: !!page?.upstream_pending };
 }
 
 // useServerRSS polls /api/config for the server's live memory use while
@@ -519,6 +528,10 @@ export function App() {
 	// Bumped when a load settles, to re-run the load effect (a ref clear
 	// alone would not).
 	const [loadTick, setLoadTick] = useState(0);
+	// olderKick re-runs loadOlder when a fetch_older lands rows for the
+	// active buffer; olderTimers bound how long "fetching…" may show.
+	const [olderKick, setOlderKick] = useState(null);
+	const olderTimers = useRef({});
 
 	// The server is the source of truth for prefs; localStorage is a
 	// write-through cache so the first paint has the right theme. This
@@ -1087,6 +1100,29 @@ export function App() {
 			bufRefresh = setTimeout(refreshBuffers, 300);
 		});
 
+		// A fetch_older finished. The rows are strictly older than anything
+		// loaded, so nothing is dropped: with rows, the buffer is no longer at
+		// its top (and the active one pages back into them); without, the
+		// offer is withdrawn.
+		on("history_older", (d) => {
+			const key = bufKey(d.network, d.buffer);
+			clearTimeout(olderTimers.current[key]);
+			setMsgs((m) => {
+				const cur = m[key];
+				if (!cur) return m;
+				return {
+					...m,
+					[key]: {
+						...cur,
+						olderPending: false,
+						upstreamMore: !!d.more,
+						reachedTop: d.count > 0 ? false : cur.reachedTop,
+					},
+				};
+			});
+			if (d.count > 0) setOlderKick((k) => ({ key, n: (k?.n || 0) + 1 }));
+		});
+
 		on("state", (d) => {
 			// `nick` rides along only when our own nick just changed.
 			setNetworks((n) => ({
@@ -1523,6 +1559,7 @@ export function App() {
 				if ((historyGen.current[key] || 0) !== gen) return;
 				failedHistory.current.delete(key);
 				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key)));
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {
 				// Record the failure so the effect doesn't immediately refire;
@@ -2113,7 +2150,11 @@ export function App() {
 			.catch(() => {});
 	}
 
-	function loadOlder() {
+	// loadOlder pages back through stored history. With { upstream: true }
+	// — the top note's button, once the store is exhausted — it instead asks
+	// the server for older history (fetchOlder).
+	function loadOlder(opts) {
+		if (opts?.upstream) return fetchOlder();
 		const buf = buffers[activeKey];
 		const cur = msgs[activeKey];
 		if (!buf || !cur?.list.length || cur.reachedTop) return Promise.resolve();
@@ -2165,12 +2206,50 @@ export function App() {
 							bytes,
 							reachedTop: !historyHasMore(page, PAGE),
 							atTail,
+							...upstreamState(page),
 						},
 					};
 				});
+				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {});
 	}
+
+	// armOlderExpiry bounds how long a buffer shows "fetching older history":
+	// a server that never answers must not leave it up forever. It is armed
+	// by the browser that asks AND by one that merely adopts the state from
+	// a history page (another device asked) — the hub lets go of an
+	// unanswered request after the same 30 seconds, without announcing it.
+	function armOlderExpiry(key) {
+		clearTimeout(olderTimers.current[key]);
+		olderTimers.current[key] = setTimeout(() => {
+			setMsgs((m) => (m[key]?.olderPending ? { ...m, [key]: { ...m[key], olderPending: false } } : m));
+		}, 30000);
+	}
+
+	// fetchOlder asks the server (CHATHISTORY BEFORE, via the hub) for
+	// history older than anything stored locally. Explicit only — the top
+	// note's button — so scrolling never pulls a channel's whole server-side
+	// history into the database. The result arrives as "history_older".
+	function fetchOlder() {
+		const buf = buffers[activeKey];
+		const s = sock.current;
+		if (!buf || !s) return;
+		const key = activeKey;
+		const patch = (p) => setMsgs((m) => (m[key] ? { ...m, [key]: { ...m[key], ...p } } : m));
+		patch({ olderPending: true });
+		armOlderExpiry(key);
+		s.request("fetch_older", { network: buf.network, buffer: buf.buffer }).catch((e) => {
+			clearTimeout(olderTimers.current[key]);
+			// Nothing older, or no server-side history here: withdraw the offer.
+			const gone = e.code === "no_more_history" || e.code === "unavailable";
+			patch(gone ? { olderPending: false, upstreamMore: false } : { olderPending: false });
+		});
+	}
+	// Older rows just landed for the active buffer: page back into them.
+	useEffect(() => {
+		if (olderKick && olderKick.key === activeKey) loadOlder();
+	}, [olderKick]);
 
 	// reloadTail drops a non-tail window (paged past the trim point, or a
 	// search jump) so the history-load effect refetches the live tail and

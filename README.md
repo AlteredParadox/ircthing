@@ -20,7 +20,12 @@ scrollback runs in ~32 MB of RSS.
 
 - **Bouncer core**: persistent connections with reconnect
   (exponential backoff + jitter), scrollback catch-up via `chathistory`
-  with paginated backfill, and replay to every device. (Reconnect
+  with paginated backfill, and replay to every device. On servers with
+  `chathistory`, a channel joined for the first time starts with its
+  latest page of history, direct messages from people you had no
+  conversation with are found after a reconnect, and once local
+  scrollback runs out the top of a buffer offers *Load older history
+  from the server*. (Reconnect
   synchronization is best-effort under load: on a reconnect with very
   many channels the send queue can briefly saturate and silently drop a
   backfill round — logged, re-attempted on the next reconnect — and can

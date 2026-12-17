@@ -863,7 +863,7 @@ func chunkTargets(targets []string, n int) [][]string {
 // RequestChatHistory asks the server for messages in target newer than
 // the given resume point — scrollback resume after reconnects
 // (draft/chathistory AFTER; https://ircv3.net/specs/extensions/
-// chathistory, fetched 2026-07-15). No-op unless the server offers the
+// chathistory, fetched 2026-12-17). No-op unless the server offers the
 // cap. The msgid selector is preferred when the newest stored message
 // has one and MSGREFTYPES allows it: it is an exact cursor. The timestamp
 // fallback is NOT gap-free — AFTER excludes equal timestamps, so a later
@@ -872,12 +872,47 @@ func chunkTargets(targets []string, n int) [][]string {
 // the resume point, on a server that also withholds msgids. One page per
 // call, clamped to the CHATHISTORY ISUPPORT limit; the hub keeps paging
 // while replay batches come back full (paginated backfill).
-func (m *Manager) RequestChatHistory(target string, sinceMs int64, msgid string) {
+//
+// It reports whether the request was queued, as do the other CHATHISTORY
+// requests below: the hub pairs each reply batch with the request that
+// caused it, so it must not count one that never left.
+func (m *Manager) RequestChatHistory(target string, sinceMs int64, msgid string) bool {
+	return m.requestHistory("AFTER", target, m.historySelector("AFTER", target, sinceMs, msgid))
+}
+
+// RequestHistoryBefore asks for the page of messages in target OLDER than
+// the given point (CHATHISTORY BEFORE): paging back past what the local
+// store holds, on the user's request.
+func (m *Manager) RequestHistoryBefore(target string, beforeMs int64, msgid string) bool {
+	return m.requestHistory("BEFORE", target, m.historySelector("BEFORE", target, beforeMs, msgid))
+}
+
+// RequestHistoryLatest asks for the most recent page of target
+// (CHATHISTORY LATEST <target> *) — "useful for retrieving the latest
+// conversation when first joining a channel or opening a query buffer".
+func (m *Manager) RequestHistoryLatest(target string) bool {
+	return m.requestHistory("LATEST", target, "*")
+}
+
+// RequestHistoryTargets asks which channels and correspondents have
+// history whose LATEST message falls in the window (CHATHISTORY TARGETS).
+// The selectors "MUST be timestamps and not msgids". The reply is a
+// draft/chathistory-targets batch of "CHATHISTORY TARGETS <name> <time>".
+func (m *Manager) RequestHistoryTargets(fromMs, toMs int64) bool {
 	if !m.CapEnabled("draft/chathistory") {
-		return
+		return false
 	}
-	limit := m.HistoryPageSize()
-	sel := "timestamp=" + time.UnixMilli(sinceMs).UTC().Format("2006-01-02T15:04:05.000Z")
+	msg := newMsg("CHATHISTORY", "TARGETS", historyTimestamp(fromMs), historyTimestamp(toMs), strconv.Itoa(m.HistoryPageSize()))
+	return m.Send(msg) == nil
+}
+
+func historyTimestamp(ms int64) string {
+	return "timestamp=" + time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// historySelector builds the reference parameter of a CHATHISTORY request.
+func (m *Manager) historySelector(sub, target string, ms int64, msgid string) string {
+	sel := historyTimestamp(ms)
 	if msgid != "" {
 		// Per the chathistory spec, a MISSING MSGREFTYPES means the server supports
 		// both timestamp and msgid; only an explicit list that omits msgid rules it
@@ -889,20 +924,30 @@ func (m *Manager) RequestChatHistory(target string, sinceMs int64, msgid string)
 			// be up to 512 bytes, which would push CHATHISTORY past LINELEN and be
 			// rejected by Send — losing the backfill entirely. Fall back to the
 			// already-computed timestamp selector rather than send nothing.
-			cand := newMsg("CHATHISTORY", "AFTER", target, "msgid="+msgid, strconv.Itoa(limit))
+			cand := newMsg("CHATHISTORY", sub, target, "msgid="+msgid, strconv.Itoa(m.HistoryPageSize()))
 			if checkLineLen(cand, m.lineLen()) == nil {
 				sel = "msgid=" + msgid
 			}
 		}
+	}
+	return sel
+}
+
+// requestHistory sends one CHATHISTORY <sub> <target> <selector> <limit>.
+func (m *Manager) requestHistory(sub, target, sel string) bool {
+	if !m.CapEnabled("draft/chathistory") {
+		return false
 	}
 	// Best-effort: a full send queue drops this backfill round. Log it rather than
 	// discard silently — during a heavy reconnect the writer can favor the paced
 	// rejoin JOINs long enough to fill `out` (see its sizing note), leaving a
 	// history gap for this target until the next backfill/reconnect. Surfacing the
 	// drop is what keeps the README's replay guarantee honest.
-	if err := m.Send(newMsg("CHATHISTORY", "AFTER", target, sel, strconv.Itoa(limit))); errors.Is(err, ErrSendQueueFull) {
+	err := m.Send(newMsg("CHATHISTORY", sub, target, sel, strconv.Itoa(m.HistoryPageSize())))
+	if errors.Is(err, ErrSendQueueFull) {
 		m.noteHistoryDrop(target)
 	}
+	return err == nil
 }
 
 // historyDropLogWindow rate-limits the CHATHISTORY-drop warning: at most one

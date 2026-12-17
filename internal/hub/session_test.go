@@ -2082,6 +2082,7 @@ func TestPaginatedBackfill(t *testing.T) {
 	defer cancel()
 	go h.Run(ctx, conn)
 	waitForNetwork(t, h, "libera")
+	h.expectHistory("libera", "#go", histAfter) // the resume the first batch answers
 	s := h.NewSession()
 	defer s.Close()
 
@@ -2130,7 +2131,9 @@ func TestPaginatedBackfill(t *testing.T) {
 	recv(t, s, "history_changed", "event")
 	waitReqs(2, "after empty page")
 
-	// Follow-ups are bounded per target and connection.
+	// Follow-ups are bounded per target and connection. (The empty page
+	// ended that resume; these answer a new one.)
+	h.expectHistory("libera", "#go", histAfter)
 	for i := 0; i < 15; i++ {
 		fullBatch(fmt.Sprintf("b%d", i), 10+i)
 	}
@@ -2141,6 +2144,11 @@ func TestPaginatedBackfill(t *testing.T) {
 	// (a batch opened between the two events must not be erased).
 	conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting, Time: time.Now()}
 	conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateRegistered, Time: time.Now()}
+	// Wait until the hub has processed both (the reset clears what is
+	// awaited too), then the resume this batch answers.
+	recv(t, s, "state", "history_changed", "event")
+	recv(t, s, "state", "history_changed", "event")
+	h.expectHistory("libera", "#go", histAfter)
 	fullBatch("fresh", 50)
 	waitReqs(maxBackfillPages+1, "after re-registration")
 }
