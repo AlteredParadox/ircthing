@@ -18,6 +18,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -161,5 +162,92 @@ func TestRenameBufferMergesIntoExisting(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].MsgID != "x" {
 		t.Fatalf("search in the merged buffer = %+v", hits)
+	}
+}
+
+// Whichever side is larger, the result is one buffer under the new name
+// whose rows read back labelled with it; and when both hold a message by
+// msgid, a redacted copy is the one kept — a merge must not bring deleted
+// text back.
+func TestRenameBufferMergeKeepsRedactionsEitherDirection(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fromN, toN    int // extra messages on each side
+		redactedInOld bool
+	}{
+		{"source larger, redacted copy in the source", 5, 0, true},
+		{"source larger, redacted copy in the destination", 5, 0, false},
+		{"destination larger, redacted copy in the source", 0, 5, true},
+		{"destination larger, redacted copy in the destination", 0, 5, false},
+	} {
+		s, ctx := renameStore(t)
+		addMsg(t, s, "#old", "dup", 2000)
+		addMsg(t, s, "#new", "dup", 2000)
+		for i := 0; i < tc.fromN; i++ {
+			addMsg(t, s, "#old", "o"+string(rune('a'+i)), int64(3000+i))
+		}
+		for i := 0; i < tc.toN; i++ {
+			addMsg(t, s, "#new", "n"+string(rune('a'+i)), int64(4000+i))
+		}
+		redactedSide := "#new"
+		if tc.redactedInOld {
+			redactedSide = "#old"
+		}
+		if ok, err := s.SetRedacted(ctx, "libera", redactedSide, "dup", "gone"); err != nil || !ok {
+			t.Fatalf("%s: redact = %v, %v", tc.name, ok, err)
+		}
+		// Warm the hot rings so stale cached rows would show.
+		s.Latest(ctx, "libera", "#old", 50)
+		s.Latest(ctx, "libera", "#new", 50)
+
+		if renamed, err := s.RenameBuffer(ctx, "libera", "#old", "#new", strings.ToLower); err != nil || !renamed {
+			t.Fatalf("%s: rename = %v, %v", tc.name, renamed, err)
+		}
+		msgs, err := s.Latest(ctx, "libera", "#new", 50)
+		if err != nil || len(msgs) != 1+tc.fromN+tc.toN {
+			t.Fatalf("%s: merged buffer holds %d rows (err %v), want %d", tc.name, len(msgs), err, 1+tc.fromN+tc.toN)
+		}
+		for _, m := range msgs {
+			if m.Target != "#new" {
+				t.Fatalf("%s: message %s reads back with Target %q", tc.name, m.MsgID, m.Target)
+			}
+			if m.MsgID == "dup" && (!m.Redacted || m.Raw != "") {
+				t.Fatalf("%s: the surviving copy of the redacted message is %+v, want it redacted and scrubbed", tc.name, m)
+			}
+		}
+		if _, ok, _ := s.FindBuffer(ctx, "libera", "#old", strings.ToLower); ok {
+			t.Fatalf("%s: the old name still exists", tc.name)
+		}
+		// The deleted text is not searchable either.
+		if hits, _ := s.Search(ctx, SearchOptions{Network: "libera", Query: "dup"}); len(hits) != 0 {
+			t.Fatalf("%s: the redacted message is still searchable: %+v", tc.name, hits)
+		}
+	}
+}
+
+// Two buffers that are both over the bound are not merged; nothing changes.
+func TestRenameBufferRefusesAnOversizedMerge(t *testing.T) {
+	saved := renameMergeMaxRows
+	renameMergeMaxRows = 2
+	defer func() { renameMergeMaxRows = saved }()
+	s, ctx := renameStore(t)
+	for i := 0; i < 3; i++ {
+		addMsg(t, s, "#old", "o"+string(rune('a'+i)), int64(1000+i))
+		addMsg(t, s, "#new", "n"+string(rune('a'+i)), int64(2000+i))
+	}
+	renamed, err := s.RenameBuffer(ctx, "libera", "#old", "#new", strings.ToLower)
+	if renamed || !errors.Is(err, ErrRenameTooLarge) {
+		t.Fatalf("rename = %v, %v; want ErrRenameTooLarge", renamed, err)
+	}
+	if got := msgIDs(t, s, "#old"); got != "oa,ob,oc" {
+		t.Fatalf("#old after a refused merge: %q", got)
+	}
+	// One small side is enough for it to go ahead, whichever side that is.
+	addMsg(t, s, "#tiny", "t1", 500)
+	if renamed, err := s.RenameBuffer(ctx, "libera", "#old", "#tiny", strings.ToLower); err != nil || !renamed {
+		t.Fatalf("rename onto a small buffer = %v, %v", renamed, err)
+	}
+	if got := msgIDs(t, s, "#tiny"); got != "t1,oa,ob,oc" {
+		t.Fatalf("#tiny after the merge: %q", got)
 	}
 }

@@ -146,3 +146,91 @@ func TestReactionsFollowDeletion(t *testing.T) {
 		t.Fatalf("after deleting the buffer: %d reactions, want 0", n)
 	}
 }
+
+// Reaction events are ordered by their own time, not by arrival. A reaction
+// withdrawn live must not come back when an OLDER "react" for it arrives
+// afterwards — in replayed history after a reconnect, or in an older page
+// fetched on request that does not contain the later withdrawal.
+func TestReactionsNewestEventWins(t *testing.T) {
+	s, ctx := reactionStore(t)
+	apply := func(sender string, ms int64, add bool) bool {
+		t.Helper()
+		changed, err := s.SetReaction(ctx, "libera", "#go", "m1", sender, "👍", time.UnixMilli(ms), add)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	live := func() int {
+		t.Helper()
+		got, err := s.ReactionsFor(ctx, "libera", "#go", []string{"m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got["m1"]) == 0 {
+			return 0
+		}
+		return len(got["m1"][0].Senders)
+	}
+
+	// React at 10, withdraw at 20, then the react from 10 is replayed.
+	if !apply("alice", 10, true) || !apply("alice", 20, false) {
+		t.Fatal("live react then unreact did not both register")
+	}
+	if apply("alice", 10, true) || apply("alice", 15, true) || live() != 0 {
+		t.Fatalf("an older react resurrected a withdrawn reaction (live = %d)", live())
+	}
+	// A genuinely newer react does bring it back; replaying it changes nothing.
+	if !apply("alice", 30, true) || apply("alice", 30, true) || live() != 1 {
+		t.Fatalf("a newer react did not apply exactly once (live = %d)", live())
+	}
+	// An older withdrawal does not undo it either.
+	if apply("alice", 20, false) || live() != 1 {
+		t.Fatalf("an older unreact withdrew a newer reaction (live = %d)", live())
+	}
+
+	// A withdrawal seen before its reaction is remembered: the older react
+	// that arrives afterwards stays withdrawn.
+	if apply("bob", 50, false) || apply("bob", 40, true) || live() != 1 {
+		t.Fatalf("a react older than a recorded withdrawal took effect (live = %d)", live())
+	}
+	// React and unreact stamped with the same millisecond: withdrawn wins,
+	// whichever order they arrive in.
+	apply("carol", 60, true)
+	apply("carol", 60, false)
+	apply("dave", 60, false)
+	apply("dave", 60, true)
+	if live() != 1 {
+		t.Fatalf("same-millisecond react/unreact left %d live, want only alice's", live())
+	}
+}
+
+// Withdrawn rows are bounded too: at the row bound the oldest tombstone
+// makes room, and a message full of live reactions takes no more.
+func TestReactionsRowBound(t *testing.T) {
+	s, ctx := reactionStore(t)
+	rows := func() (n int) {
+		t.Helper()
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reactions`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// maxReactionRows react/unreact pairs from distinct nicks: all tombstones.
+	for i := 0; i < maxReactionRows+20; i++ {
+		nick := "n" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		s.SetReaction(ctx, "libera", "#go", "m1", nick, "👍", time.UnixMilli(int64(2*i)), true)
+		s.SetReaction(ctx, "libera", "#go", "m1", nick, "👍", time.UnixMilli(int64(2*i+1)), false)
+	}
+	if n := rows(); n != maxReactionRows {
+		t.Fatalf("rows = %d, want the bound %d", n, maxReactionRows)
+	}
+	// There is still room for a live one (a tombstone is evicted for it).
+	if changed, err := s.SetReaction(ctx, "libera", "#go", "m1", "late", "👍", time.UnixMilli(9999), true); err != nil || !changed {
+		t.Fatalf("a new reaction on a message full of tombstones: changed=%v err=%v", changed, err)
+	}
+	// An over-long sender is refused outright.
+	if changed, _ := s.SetReaction(ctx, "libera", "#go", "m2", strings.Repeat("x", maxReactionSenderBytes+1), "👍", time.UnixMilli(1), true); changed {
+		t.Fatal("an over-long sender was accepted")
+	}
+}

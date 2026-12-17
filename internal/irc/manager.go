@@ -27,6 +27,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,6 +114,11 @@ type Manager struct {
 	reauth     *saslReauth
 	lastReauth time.Time
 	liveSecure bool
+	// saslRequested: we sent a post-registration CAP REQ :sasl whose ACK is
+	// outstanding. reauthDeferred: a CAP NEW :sasl arrived inside the
+	// re-auth interval and is still to be answered. Read-loop only.
+	saslRequested  bool
+	reauthDeferred bool
 
 	// pendingCapVals holds values from post-registration CAP NEW,
 	// published into capVals when the capability is ACKed. Read-loop
@@ -1046,7 +1052,12 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 			}
 			seen[name] = true
 			if name == "sasl" && !m.CapEnabled(name) && !m.reauthAllowed() {
-				continue // see reauth.go: TLS only, and rate-limited
+				// See reauth.go: TLS only, and rate-limited. Inside the
+				// interval the announcement is not dropped — it may be the
+				// only one we get — but answered once the interval has
+				// passed (retryDeferredReauth).
+				m.deferReauth(value)
+				continue
 			}
 			if m.CapEnabled(name) {
 				// "The NEW subcommand can also update the value of an
@@ -1080,17 +1091,29 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		if checkLineLen(reqMsg, m.lineLen()) != nil {
 			return nil
 		}
+		if seen["sasl"] && !m.CapEnabled("sasl") && slices.Contains(req, "sasl") {
+			m.saslRequested = true // the ACK of THIS request may start a re-auth
+		}
 		return []*ircv4.Message{reqMsg}
+	case "NAK":
+		if slices.Contains(strings.Fields(list), "sasl") {
+			m.saslRequested = false
+		}
 	case "ACK", "DEL":
+		isACK := strings.ToUpper(in.Params[1]) == "ACK"
 		hadSASL := m.CapEnabled("sasl")
-		m.applyCapChange(strings.ToUpper(in.Params[1]) == "ACK", list)
-		switch hasSASL := m.CapEnabled("sasl"); {
+		m.applyCapChange(isACK, list)
+		hasSASL := m.CapEnabled("sasl")
+		switch {
 		case hasSASL && !hadSASL:
 			// The authentication layer is back and the server accepted our
 			// request for it: log in again (sasl-3.2, see reauth.go).
+			m.saslRequested = false
 			return m.beginReauth()
-		case hadSASL && !hasSASL:
-			m.reauth = nil // withdrawn mid-exchange
+		case hadSASL && !hasSASL, !isACK && slices.Contains(strings.Fields(list), "sasl"):
+			// Withdrawn (also while merely requested or deferred): nothing
+			// is in flight, requested or deferred any more.
+			m.forgetReauth()
 		}
 	}
 	return nil
@@ -1143,6 +1166,14 @@ func (m *Manager) applyCapChange(enable bool, list string) {
 			// and turning each ACK into an O(n) copy (O(n²) overall) until
 			// the process dies. wantedCapSet is a small finite set.
 			if !m.wantsCap(name) {
+				continue
+			}
+			// sasl is accepted only as the answer to a CAP REQ :sasl of ours
+			// on this connection. An ACK nobody asked for must not flip the
+			// capability on: that would start an authentication exchange at
+			// the server's bidding, and a later genuine CAP NEW :sasl would
+			// then look like a mere value update and be ignored.
+			if name == "sasl" && !m.saslRequested {
 				continue
 			}
 			// Clone the name (an ACK/DEL line substring) before it becomes a
@@ -1629,6 +1660,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	m.resetNames()
 	m.whoxDone = make(map[string]bool)
 	m.reauth, m.lastReauth, m.liveSecure = nil, time.Time{}, false
+	m.saslRequested, m.reauthDeferred = false, false
 	m.ownMask.Store(ownIdent{})
 	m.keysMu.Lock()
 	m.joinKeys = make(map[string]string)
@@ -2003,6 +2035,16 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
 			return err
+		}
+	}
+	if m.reauthDeferred {
+		// Every line the server sends (its PINGs and the replies to our
+		// keepalive at the very least) is a chance to answer a deferred
+		// CAP NEW :sasl once the interval has passed.
+		if out := m.retryDeferredReauth(); len(out) > 0 {
+			if err := lc.send(out); err != nil {
+				return err
+			}
 		}
 	}
 	if m.reauth != nil { // post-registration SASL exchange in flight
@@ -2518,12 +2560,9 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 	// writeOne emits one message and returns false on a fatal error (the loop
 	// then exits). throttle applies the flood token bucket — NEVER to urgent
 	// PONGs, which must go out immediately regardless of the rejoin pacing.
-	writeOne := func(out *ircv4.Message, throttle bool) bool {
-		if throttle {
-			if err := tb.wait(ctx); err != nil {
-				return false
-			}
-		}
+	// emit writes one message now and returns false on a fatal error (the
+	// loop then exits).
+	emit := func(out *ircv4.Message) bool {
 		// Last-resort framing guard: no message reaches the wire with CR/LF/NUL,
 		// even the internally-queued handshake/PONG lines that never pass
 		// through sendAll. A tainted message tears the connection down.
@@ -2547,16 +2586,62 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 		}
 		return true
 	}
+	// writeOne emits one message; throttle first waits for its slot in the
+	// flood token bucket — NEVER applied to urgent PONGs, which must go out
+	// immediately regardless of pacing, and which keep going out WHILE a
+	// throttled message waits (see waitSlot).
+	writeOne := func(out *ircv4.Message, throttle bool) bool {
+		if throttle && !waitSlot(ctx, tb, urgent, emit) {
+			return false
+		}
+		return emit(out)
+	}
+	batchOpen := false
 	for {
 		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out)
 		if !ok || !writeOne(out, throttle) {
 			break
 		}
-		if ref, opens := clientBatchOpen(out); opens && !m.writeBatchBody(ctx, ref, tb, writeOne) {
-			break
+		if ref, opens := clientBatchOpen(out); opens {
+			batchOpen = true
+			if !m.writeBatchBody(ctx, cancel, ref, tb, emit) {
+				break
+			}
+			batchOpen = false
 		}
 	}
-	m.sayQuit(parent, ctx, conn, w)
+	// A QUIT written into a batch we could not finish would be one more
+	// message that is "not part of the batch"; the socket just closes.
+	if !batchOpen {
+		m.sayQuit(parent, ctx, conn, w)
+	}
+}
+
+// waitSlot reserves the next slot of the flood bucket and waits for it,
+// writing any urgent line (a PONG) that arrives in the meantime. The wait
+// can be long: a batch is sent back to back and charged afterwards, so the
+// message following a 100-line batch waits out minutes of debt — time in
+// which a server PING must still be answered, or the connection is lost to
+// a ping timeout. It reports false when the connection must end.
+func waitSlot(ctx context.Context, tb *tokenBucket, urgent <-chan *ircv4.Message, emit func(*ircv4.Message) bool) bool {
+	d := tb.reserve(time.Now())
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		case msg := <-urgent:
+			if !emit(msg) {
+				return false
+			}
+		}
+	}
 }
 
 // clientBatchOpen reports whether msg opens a client-initiated batch
@@ -2567,6 +2652,13 @@ func clientBatchOpen(msg *ircv4.Message) (ref string, ok bool) {
 	}
 	return strings.CutPrefix(msg.Params[0], "+")
 }
+
+// batchStallTimeout bounds how long the writer waits, inside an open client
+// batch, for the batch's next line. sendAll admits a batch atomically (the
+// capacity check and every enqueue happen under sendMu), so the rest is
+// microseconds behind the opener; a wait this long means it is never
+// coming. A variable so tests need not wait it out.
+var batchStallTimeout = 5 * time.Second
 
 // writeBatchBody writes the rest of a client-initiated batch — everything
 // up to and including its "BATCH -ref" — straight from the user lane, with
@@ -2584,29 +2676,38 @@ func clientBatchOpen(msg *ircv4.Message) (ref string, ok bool) {
 // minute must either break the batch or go unanswered. The lines are sent
 // back to back (the server advertises how many it accepts in one batch) and
 // each is still CHARGED to the flood bucket, so whatever is sent next waits
-// out the debt — the long-run rate is unchanged.
+// out the debt — the long-run rate is unchanged — while urgent lines keep
+// being served during that wait (waitSlot).
 //
-// sendAll queued the batch atomically, so its lines are already in the
-// channel; the non-blocking receive only guards against a queue that was
-// drained underneath us. It reports false when the connection must end.
-func (m *Manager) writeBatchBody(ctx context.Context, ref string, tb *tokenBucket, writeOne func(*ircv4.Message, bool) bool) bool {
+// It BLOCKS for each line: the producer publishes the batch one line at a
+// time and the writer can outrun it, so an empty queue is not the end of
+// the batch — only its close is. Success means the matching close was
+// written. If the next line does not come within batchStallTimeout the
+// batch cannot be finished; the connection is torn down rather than have
+// an unrelated command written into it. It reports false when the
+// connection must end.
+func (m *Manager) writeBatchBody(ctx context.Context, cancel context.CancelCauseFunc, ref string, tb *tokenBucket, emit func(*ircv4.Message) bool) bool {
+	stall := time.NewTimer(batchStallTimeout)
+	defer stall.Stop()
 	for range cap(m.out) + 1 {
 		select {
 		case <-ctx.Done():
 			return false
+		case <-stall.C:
+			cancel(fmt.Errorf("irc: client batch %q was not completed within %v", ref, batchStallTimeout))
+			return false
 		case msg := <-m.out:
 			tb.reserve(time.Now()) // charge, do not wait
-			if !writeOne(msg, false) {
+			if !emit(msg) {
 				return false
 			}
 			if msg.Command == "BATCH" && len(msg.Params) > 0 && msg.Params[0] == "-"+ref {
 				return true
 			}
-		default:
-			return true
 		}
 	}
-	return true
+	cancel(fmt.Errorf("irc: client batch %q never closed", ref))
+	return false
 }
 
 // quitTimeout bounds the goodbye on a deliberate teardown: the QUIT write's

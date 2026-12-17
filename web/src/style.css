@@ -927,9 +927,13 @@ input::placeholder {
 }
 
 /* Quick-reaction strip, opened by the add-reaction hover control. */
+/* It starts 2px INSIDE the add-reaction control's bottom edge, so the
+   pointer travels from the control into the strip without ever leaving
+   the row's hover area (a gap there closes the strip before it is reached
+   on a one-line row at compact density). */
 .react-pick {
 	position: absolute;
-	top: calc(var(--pad-msg) + 24px);
+	top: calc(var(--pad-msg) + 18px);
 	right: 12px;
 	z-index: 5;
 	display: flex;

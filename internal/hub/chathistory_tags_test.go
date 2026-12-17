@@ -95,21 +95,23 @@ func TestChathistoryEndTagStopsPaging(t *testing.T) {
 	hh.reqs(0, "full page with draft/chathistory-end")
 }
 
-// Once the server has shown it sends the tag, the tag decides: a short page
-// without it means more history follows ("servers MAY return more or
-// fewer"), and only an empty page stops. A server that never sends the tag
-// keeps the full-page heuristic (TestPaginatedBackfill).
-func TestChathistoryShortPageContinuesWhenServerUsesEndTag(t *testing.T) {
+// A short page without the tag is not the end, on a FRESH connection too:
+// a server sends draft/chathistory-end on the last page only, and "MAY
+// return more or fewer" messages than asked on any page before it. Only the
+// tag or an empty page stops the paging; stopping on a short page would
+// leave a gap nothing revisits.
+func TestChathistoryShortUntaggedPageIsFollowed(t *testing.T) {
 	hh := newHistHarness(t)
-	hh.batch("r1", "@draft/chathistory-end ", histMsg("a", 1, "one"))
-	hh.reqs(0, "end-tagged page")
-
-	hh.batch("r2", "", histMsg("c", 3, "three")) // short, no tag
-	if got := hh.reqs(1, "short page, tag-sending server"); got[0] != histAnchor(3, "c") {
-		t.Fatalf("follow-up = %q, want %q", got[0], histAnchor(3, "c"))
+	hh.batch("r1", "", histMsg("a", 1, "one")) // short, first page of the connection
+	if got := hh.reqs(1, "short untagged first page"); got[0] != histAnchor(1, "a") {
+		t.Fatalf("follow-up = %q, want %q", got[0], histAnchor(1, "a"))
 	}
-	hh.batch("r3", "") // empty, no tag: nothing to anchor on
-	hh.reqs(1, "empty page")
+	hh.batch("r2", "", histMsg("b", 2, "two"))
+	hh.reqs(2, "second short page")
+	hh.batch("r3", "") // empty: nothing came back, nothing to anchor on
+	hh.reqs(2, "empty page")
+	hh.batch("r4", "@draft/chathistory-end ", histMsg("c", 3, "three"))
+	hh.reqs(2, "end-tagged page")
 }
 
 // draft/chathistory-context lines (a react/redact the server attaches to
@@ -119,14 +121,14 @@ func TestChathistoryContextLinesNeitherCountNorAnchor(t *testing.T) {
 	hh := newHistHarness(t)
 	ctxLine := "draft/chathistory-context;msgid=x;time=2026-07-15T00:00:50.000Z :amy!u@h TAGMSG #go"
 
-	// One real message plus a context line is NOT a full 2-message page.
-	hh.batch("r1", "", histMsg("a", 1, "one"), ctxLine)
-	hh.reqs(0, "one message + one context line")
+	// A batch of nothing but context lines is an empty page.
+	hh.batch("r1", "", ctxLine)
+	hh.reqs(0, "context lines only")
 
-	// Two real messages are; the anchor is the last REAL message even though
-	// a context line follows it.
+	// The anchor is the last REAL message even though a context line
+	// follows it.
 	hh.batch("r2", "", histMsg("b", 2, "two"), histMsg("c", 3, "three"), ctxLine)
-	if got := hh.reqs(1, "full page ending in a context line"); got[0] != histAnchor(3, "c") {
+	if got := hh.reqs(1, "page ending in a context line"); got[0] != histAnchor(3, "c") {
 		t.Fatalf("follow-up = %q, want %q", got[0], histAnchor(3, "c"))
 	}
 }

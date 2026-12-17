@@ -138,14 +138,17 @@ func TestChannelRenamedRedirectIsFollowed(t *testing.T) {
 }
 
 // The stored autojoin list follows a rename — a restart must rejoin the
-// channel under the name it has now — and carries the channel's key along.
-// A CHANNEL_RENAMED redirect drops the old name (the JOIN echo of the new
-// one adds that later, like any join).
+// channel under the name it has now — and carries the channel's key along,
+// in one write. A CHANNEL_RENAMED redirect leaves the old entry alone until
+// our JOIN of the new name comes back: a JOIN that never succeeds must not
+// leave neither name saved.
 func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 	h := newTestHub(t)
 	ctx := context.Background()
 	raw, err := json.Marshal(netconf.Network{
-		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox", Channels: []string{"#boaring", "#other", "#foo"},
+		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox",
+		Channels:    []string{"#boaring", "#other", "#foo"},
+		ChannelKeys: map[string]string{"#boaring": "sesame", "#foo": "fookey"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -153,9 +156,7 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
 		t.Fatal(err)
 	}
-	// The connection knows the key under the channel's new name (the
-	// manager moved it there when it applied the RENAME).
-	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{"#boring": "sesame"}}
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}}
 	stored := func() netconf.Network {
 		got, ok, err := h.store.NetworkConfig(ctx, "libera")
 		if err != nil || !ok {
@@ -167,23 +168,40 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 		}
 		return parsed
 	}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
 
-	h.applyRename(ctx, c, irc.Event{Network: "libera", Kind: irc.EventMessage,
-		Msg: ircv4.MustParseMessage(":op!u@h RENAME #BOARING #boring :Typo fix"), Time: time.Now()})
+	// A rename: the entry is replaced and its stored key moves with it.
+	h.applyRename(ctx, c, msg(":op!u@h RENAME #BOARING #boring :Typo fix"))
 	nc := stored()
 	if got := strings.Join(nc.Channels, ","); got != "#other,#foo,#boring" {
 		t.Fatalf("autojoin after RENAME = %q, want #other,#foo,#boring", got)
 	}
-	if nc.ChannelKeys["#boring"] != "sesame" {
-		t.Fatalf("channel keys after RENAME = %v, want the key under #boring", nc.ChannelKeys)
+	if nc.ChannelKeys["#boring"] != "sesame" || nc.ChannelKeys["#boaring"] != "" {
+		t.Fatalf("channel keys after RENAME = %v, want the key carried to #boring", nc.ChannelKeys)
 	}
 
-	h.followRename(ctx, c, irc.Event{Network: "libera", Kind: irc.EventMessage,
-		Msg: ircv4.MustParseMessage(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed")})
-	if got := strings.Join(stored().Channels, ","); got != "#other,#boring" {
-		t.Fatalf("autojoin after the redirect = %q, want #foo dropped", got)
-	}
+	// A redirect: we JOIN the new name, and the old entry is still saved.
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed"))
 	if sent := c.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #bar" {
 		t.Fatalf("sent = %v, want JOIN #bar", sent)
+	}
+	if got := strings.Join(stored().Channels, ","); got != "#other,#foo,#boring" {
+		t.Fatalf("autojoin right after the redirect = %q, want #foo still saved", got)
+	}
+	// The JOIN succeeds: now #foo is replaced by #bar, key and all.
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #bar"))
+	nc = stored()
+	if got := strings.Join(nc.Channels, ","); got != "#other,#boring,#bar" {
+		t.Fatalf("autojoin after the confirmed redirect = %q, want #foo replaced by #bar", got)
+	}
+	if nc.ChannelKeys["#bar"] != "fookey" || nc.ChannelKeys["#foo"] != "" {
+		t.Fatalf("channel keys after the confirmed redirect = %v", nc.ChannelKeys)
+	}
+	// The redirect is used once: a later ordinary JOIN of #bar drops nothing.
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #bar"))
+	if got := strings.Join(stored().Channels, ","); got != "#other,#boring,#bar" {
+		t.Fatalf("autojoin after a second JOIN = %q", got)
 	}
 }
