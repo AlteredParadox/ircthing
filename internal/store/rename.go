@@ -63,16 +63,31 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 	}
 	s.mu.Unlock()
 
-	// Merge fromID into toID. First drop from `from` what `to` already holds
-	// (the unique (buffer, msgid) index would refuse those moves), then move
-	// the rest.
+	if err := s.mergeBufferRows(ctx, fromID, toID); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropRingLocked(fromID)
+	s.dropRingLocked(toID)
+	delete(s.buffers, bufKey{network: network, target: fromName})
+	return true, nil
+}
+
+// mergeBufferRows moves everything buffer fromID holds into buffer toID and
+// removes the fromID row: messages (in bounded chunks, s.mu released
+// between them), then reactions, the read marker and the row itself in one
+// transaction. Caller must NOT hold s.mu.
+func (s *Store) mergeBufferRows(ctx context.Context, fromID, toID int64) error {
+	// First drop from `from` what `to` already holds (the unique
+	// (buffer, msgid) index would refuse those moves), then move the rest.
 	if _, err := s.deleteChunked(ctx, nil,
 		`DELETE FROM messages WHERE id IN (
 			SELECT m.id FROM messages m
 			WHERE m.buffer_id = ?1 AND m.msgid IS NOT NULL
 			  AND EXISTS (SELECT 1 FROM messages t WHERE t.buffer_id = ?2 AND t.msgid = m.msgid)
 			LIMIT ?3)`, fromID, toID); err != nil {
-		return false, err
+		return err
 	}
 	for {
 		s.mu.Lock()
@@ -81,14 +96,14 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 			toID, fromID, renameMergeChunk)
 		s.mu.Unlock()
 		if err != nil {
-			return false, err
+			return err
 		}
 		if n, _ := res.RowsAffected(); n < renameMergeChunk {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return ctx.Err()
 		case <-time.After(pruneChunkPause):
 		}
 	}
@@ -97,7 +112,7 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
@@ -111,14 +126,8 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 		`DELETE FROM buffers WHERE id = ?2`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, toID, fromID); err != nil {
-			return false, err
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	s.dropRingLocked(fromID)
-	s.dropRingLocked(toID)
-	delete(s.buffers, bufKey{network: network, target: fromName})
-	return true, nil
+	return tx.Commit()
 }
