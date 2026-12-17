@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { REGISTRATION_START, registrationProblem, registrationSent, registrationStep, registrationTimeout, requestOutcome } from "../src/accountreg.js";
+import { REGISTRATION_START, registeredText, registrationProblem, registrationSent, registrationStep, registrationTimeout, requestOutcome } from "../src/accountreg.js";
 
 test("registrationProblem applies what the capability says", () => {
 	const ok = { account: "me", email: "", password: "hunter2" };
@@ -159,4 +159,23 @@ test("a lost connection ends the exchange and retires its credentials", () => {
 	st = registrationSent({ ...st, phase: "sending" }, "register", next, undefined);
 	st = registrationStep(st, { step: "register", result: "success", message: "ok" });
 	is(st.cred.password, "second-pw");
+});
+
+// Once registered, the server's own words and ours are separate paragraphs.
+// Joined into one line they read as a single sentence whenever the server's
+// has no full stop ("Account successfully registered You are signed in now.").
+test("the server's note and ours are not run together", () => {
+	const two = registeredText("Account successfully registered");
+	is(two.length, 2);
+	is(two[0], "Account successfully registered", "the server's words, untouched");
+	is(two[1].startsWith("You are signed in now."), true);
+	// Whatever its punctuation, it is shown as it came.
+	is(registeredText("  Welcome aboard!  ")[0], "Welcome aboard!");
+	is(registeredText("Done.")[0], "Done.");
+	// The server said nothing: one paragraph, in our words.
+	for (const none of ["", "   ", undefined, null]) {
+		const one = registeredText(none);
+		is(one.length, 1);
+		is(one[0].startsWith("The account is registered. You are signed in now."), true);
+	}
 });
