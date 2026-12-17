@@ -107,6 +107,13 @@ type Manager struct {
 	events chan Event
 	out    chan *ircv4.Message
 	sendMu sync.Mutex // lifecycle lock: enqueue vs registered/drain
+	// reauth is the in-flight post-registration SASL exchange, lastReauth
+	// when the last one started, and liveSecure whether the current
+	// connection runs over TLS (see reauth.go). Read-loop only.
+	reauth     *saslReauth
+	lastReauth time.Time
+	liveSecure bool
+
 	// pendingCapVals holds values from post-registration CAP NEW,
 	// published into capVals when the capability is ACKed. Read-loop
 	// only.
@@ -944,8 +951,9 @@ func (m *Manager) setCaps(caps map[string]bool) {
 
 // handleCapNotify processes CAP NEW/DEL/ACK after registration
 // (cap-notify, implicitly enabled by CAP LS 302). Returns messages to
-// send. sasl appearing in NEW is ignored — mid-session re-auth is out of
-// scope here. Values advertised by NEW (e.g. draft/multiline's
+// send. sasl appearing in NEW (when SASL is configured) is requested like
+// any wanted capability and its ACK starts a re-authentication — see
+// reauth.go. Values advertised by NEW (e.g. draft/multiline's
 // max-bytes/max-lines) are stashed and published once the capability is
 // ACKed — the ACK itself carries only names; a NEW naming a capability that
 // is ALREADY enabled only updates its value. Read-loop only, so
@@ -968,10 +976,13 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 			// a multi-kilobyte CAP REQ that trips the writer's FATAL length
 			// guard (the internal path has no sendAll check), looping the
 			// connection.
-			if !wantedCapSet[name] || seen[name] {
+			if !m.wantsCap(name) || seen[name] {
 				continue
 			}
 			seen[name] = true
+			if name == "sasl" && !m.CapEnabled(name) && !m.reauthAllowed() {
+				continue // see reauth.go: TLS only, and rate-limited
+			}
 			if m.CapEnabled(name) {
 				// "The NEW subcommand can also update the value of an
 				// existing capability" (capability-negotiation, clarified
@@ -1006,7 +1017,16 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		}
 		return []*ircv4.Message{reqMsg}
 	case "ACK", "DEL":
+		hadSASL := m.CapEnabled("sasl")
 		m.applyCapChange(strings.ToUpper(in.Params[1]) == "ACK", list)
+		switch hasSASL := m.CapEnabled("sasl"); {
+		case hasSASL && !hadSASL:
+			// The authentication layer is back and the server accepted our
+			// request for it: log in again (sasl-3.2, see reauth.go).
+			return m.beginReauth()
+		case hadSASL && !hasSASL:
+			m.reauth = nil // withdrawn mid-exchange
+		}
 	}
 	return nil
 }
@@ -1057,7 +1077,7 @@ func (m *Manager) applyCapChange(enable bool, list string) {
 			// registration, growing this copy-on-write map without limit
 			// and turning each ACK into an O(n) copy (O(n²) overall) until
 			// the process dies. wantedCapSet is a small finite set.
-			if !wantedCapSet[name] {
+			if !m.wantsCap(name) {
 				continue
 			}
 			// Clone the name (an ACK/DEL line substring) before it becomes a
@@ -1543,6 +1563,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	defer m.roster.clear()
 	m.resetNames()
 	m.whoxDone = make(map[string]bool)
+	m.reauth, m.lastReauth, m.liveSecure = nil, time.Time{}, false
 	m.ownMask.Store(ownIdent{})
 	m.keysMu.Lock()
 	m.joinKeys = make(map[string]string)
@@ -1625,6 +1646,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 		return nil
 	}
 	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, addr: addr, secure: secure}
+	m.liveSecure = secure
 
 	hs, err := m.register(ctx, lc)
 	if err != nil {
@@ -1908,6 +1930,20 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 			}
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
+			return err
+		}
+	}
+	if m.reauth != nil { // post-registration SASL exchange in flight
+		out, err := m.handleReauthLine(in)
+		if len(out) > 0 {
+			if sendErr := lc.send(out); sendErr != nil {
+				return sendErr
+			}
+		}
+		if err != nil {
+			if len(out) > 0 {
+				lc.flushParting() // let the "AUTHENTICATE *" abort out first
+			}
 			return err
 		}
 	}
