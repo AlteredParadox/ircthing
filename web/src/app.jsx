@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
 import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
 import { applyReactionLog, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "./irc.js";
+import { foldFor } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -897,7 +898,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "", casemapping: n.casemapping || "" };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -1413,7 +1414,9 @@ export function App() {
 		});
 
 		// Someone (possibly us, via the echo) added or withdrew a reaction.
-		on("reaction", (d) => {
+		on("reaction", (raw) => {
+			// Who reacted is compared as THIS network compares nicks.
+			const d = { ...raw, fold: foldFor(networksRef.current[raw.network]?.casemapping) };
 			const key = bufKey(d.network, d.buffer);
 			rememberReaction(reactionLog.current, key, d);
 			setMsgs((m) => {
@@ -2569,6 +2572,7 @@ export function App() {
 					<Chat
 						buf={activeBuf} msgs={msgs[activeKey]} selfNick={selfNick} theme={theme}
 						renamed={renamed}
+						casemapping={networks[activeBuf?.network]?.casemapping}
 						nickColors={prefs.nickColors}
 						tailNav={tailNav}
 						connected={connected && netState === "registered"}

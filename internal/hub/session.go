@@ -1151,6 +1151,7 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 		if c := h.networks[name]; c != nil {
 			info.Nick = c.Nick()
 			info.ChanTypes = c.ChanTypes()
+			info.Casemapping = casemappingOf(c.Fold)
 			info.AccountExtban = clampServerInfo(c.AccountExtban())
 			info.Icon = networkIcon(c.ISupport("draft/ICON"))
 		}

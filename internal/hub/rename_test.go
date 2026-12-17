@@ -480,3 +480,34 @@ func TestOfflineRenameMovesTheStoredBuffer(t *testing.T) {
 		}
 	}
 }
+
+// The redirect's JOIN also starts the channel's history resume, and the
+// cursor for that is the newest message stored for the channel. The old
+// scrollback must already be under the new name when the cursor is chosen:
+// otherwise nothing is found there, only the latest page is fetched, and
+// whatever else was missed while offline is a gap.
+func TestOfflineRenameResumesHistoryFromTheOldScrollback(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox", Channels: []string{"#old"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Append(ctx, "libera", "#old", store.Message{
+		Time: time.UnixMilli(1000), MsgID: "m1", Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #old :before the rename",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}, caps: map[string]bool{"draft/chathistory": true}}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #old #new :The channel has been renamed"))
+	h.liveHints(ctx, c, msg(":AlteredParadox!u@h JOIN #new"))
+	if got := c.histReqs(); len(got) != 1 || got[0] != "#new@1000@m1" {
+		t.Fatalf("history requests = %v (other: %v), want a resume after the old scrollback's last message", got, c.histOtherReqs())
+	}
+}
