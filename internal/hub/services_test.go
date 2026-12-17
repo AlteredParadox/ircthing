@@ -33,6 +33,7 @@ func TestServicesTarget(t *testing.T) {
 		"NickServ": true, "nickserv": true, "ChanServ": true, "AuthServ": true, "BotServ": true,
 		"NickServ@services.libera.chat": true, "Q@CServe.quakenet.org": true, "x@channels.undernet.org": true,
 		"Q": false, "x": false, "alice": false, "#nickserv": false, "observ": false, "": false, "q@": false,
+		"Observer": false, "Conserv": false, "preserv": false, "deserv@host": false, // ordinary nicks ending in "serv"
 	} {
 		if got := servicesTarget(target); got != want {
 			t.Errorf("servicesTarget(%q) = %v, want %v", target, got, want)
@@ -134,9 +135,43 @@ func TestServicesMessagesAreNotStored(t *testing.T) {
 		}
 	})
 
-	// Ordinary conversation is untouched.
-	m := ircv4.MustParseMessage(":a!u@h PRIVMSG bob :my password is not " + secret)
-	if scrubServices(m) != m {
-		t.Fatal("a message to an ordinary nick was scrubbed")
+	// Ordinary conversation is untouched — also with someone whose nick
+	// merely ends in "serv".
+	for _, line := range []string{
+		":a!u@h PRIVMSG bob :my password is not " + secret,
+		":a!u@h PRIVMSG Conserv :see you at the " + secret,
+	} {
+		if m := ircv4.MustParseMessage(line); scrubServices(m) != m {
+			t.Fatalf("an ordinary private message was scrubbed: %q", line)
+		}
 	}
+
+	// No echo-message, but chathistory: the row our own send stored and the
+	// replay of that line later must be recognised as one message — both
+	// carry the placeholder — or every reconnect would add a second copy.
+	t.Run("own send, then its history replay", func(t *testing.T) {
+		h := newTestHub(t)
+		conn := &fakeConn{ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox"}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go h.Run(ctx, conn)
+		waitForNetwork(t, h, "libera")
+		s := h.NewSession()
+		defer s.Close()
+		s.Handle(ctx, request(t, "send", 1, SendData{Network: "libera", Target: "NickServ", Text: "IDENTIFY " + secret}))
+		recv(t, s, "ok", "event", "buffers_changed")
+		for _, line := range []string{
+			":srv BATCH +h1 chathistory NickServ",
+			"@batch=h1;msgid=r1;time=" + time.Now().UTC().Format("2006-01-02T15:04:05.000Z") + " :AlteredParadox!u@h PRIVMSG NickServ :IDENTIFY " + secret,
+			":srv BATCH -h1",
+		} {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+		recv(t, s, "history_changed", "buffers_changed", "event")
+		msgs := stored(t, h, "NickServ")
+		if len(msgs) != 1 || msgs[0].MsgID != "r1" {
+			t.Fatalf("after the replay: %+v, want the one row, now carrying the server's msgid", msgs)
+		}
+		holds(t, h, "send then replay")
+	})
 }
