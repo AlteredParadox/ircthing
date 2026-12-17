@@ -602,23 +602,31 @@ function parseComposerLine(input, buffer, chantypes) {
 }
 
 // servicesTarget mirrors the hub's rule (internal/hub/services.go): a
-// message target that names a services bot — the "…Serv" family, with or
-// without "@server", and the "Q@…" / "X@…" forms.
+// message target that names a services bot — an explicit list of names,
+// with or without "@server", and the "Q@…" / "X@…" forms.
+const SERVICES_NAMES = new Set([
+	"nickserv", "chanserv", "authserv", "userserv", "saslserv", "operserv",
+	"memoserv", "hostserv", "botserv", "groupserv", "helpserv", "infoserv",
+]);
 export function servicesTarget(target) {
 	const [name, server] = (target || "").toLowerCase().split("@");
-	if (!/^[a-z]/.test(name)) return false;
-	if (name.length >= 7 && name.endsWith("serv")) return true;
+	if (SERVICES_NAMES.has(name)) return true;
 	return !!server && (name === "q" || name === "x");
 }
 
-// sensitiveInput reports whether a composer line talks to services — where
-// passwords are typed ("/msg NickServ IDENTIFY …") — and so must not be
-// kept for Up/Down recall: plain text in a services query, or /msg, /query
-// or /notice addressed to one. The hub does not store such messages either.
+// sensitiveInput reports whether a composer line is SENT to services —
+// where passwords are typed ("/msg NickServ IDENTIFY …") — and so must not
+// be kept for Up/Down recall. It goes by where the line ends up: /msg,
+// /query and /notice by the target they name; everything that is sent to
+// the current buffer (plain text, "//text", /me) by that buffer. Other
+// commands go nowhere near services. The hub does not store such messages
+// either.
 export function sensitiveInput(text, buffer) {
-	const m = /^\/(msg|query|notice)\s+(\S+)/i.exec(text || "");
+	if (!text) return false;
+	const m = /^\/(msg|query|notice)\s+(\S+)/i.exec(text);
 	if (m) return servicesTarget(m[2]);
-	return !!text && !text.startsWith("/") && servicesTarget(buffer);
+	const toBuffer = !text.startsWith("/") || text.startsWith("//") || /^\/me(\s|$)/i.test(text);
+	return toBuffer && servicesTarget(buffer);
 }
 
 // One parser per command, uniform (rest, buffer, chantypes, err)
