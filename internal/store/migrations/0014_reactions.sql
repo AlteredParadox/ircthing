@@ -22,7 +22,8 @@
 CREATE TABLE reactions (
     buffer_id INTEGER NOT NULL REFERENCES buffers(id) ON DELETE CASCADE,
     msgid     TEXT NOT NULL,    -- the parent message's msgid
-    sender    TEXT NOT NULL,    -- reacting nick, as sent
+    sender    TEXT NOT NULL,    -- who reacted: the nick FOLDED by the network's casemapping (identity)
+    nick      TEXT NOT NULL DEFAULT '', -- the same nick as last spelled, for display ('' = show sender)
     reaction  TEXT NOT NULL,    -- the tag value: an emoji or short text
     ts        INTEGER NOT NULL, -- unix ms of the newest react/unreact applied
     removed   INTEGER NOT NULL DEFAULT 0, -- 1: withdrawn (a tombstone, never shown)
