@@ -600,6 +600,7 @@ const CMD_PARSERS = Object.assign(Object.create(null), {
 			? err("usage: /nick <newnick>")
 			: { type: "cmd", command: "NICK", params: [rest] },
 	topic: parseTopicCmd,
+	cleartopic: parseClearTopicCmd,
 	whois: nickArgCmd("WHOIS"),
 	whowas: nickArgCmd("WHOWAS"),
 	who: nickArgCmd("WHO"),
@@ -630,14 +631,30 @@ function nickArgCmd(command) {
 			: { type: "cmd", command, params: [rest] };
 }
 
-// parseTopicCmd: /topic <text> sets the topic; /topic -delete clears it
-// (an empty TOPIC parameter — the irssi spelling, since a bare "/topic" is
-// more likely a slip than a wish to wipe the topic).
+// parseTopicCmd: /topic <text> sets the topic. The text is always taken
+// literally — "Edit topic" prefills the composer with the current topic,
+// whatever another client set it to, so no topic text may double as a
+// flag. Clearing is its own command (parseClearTopicCmd).
 function parseTopicCmd(rest, buffer, chantypes, err) {
 	if (!isChannelName(buffer, chantypes)) return err("/topic: not in a channel");
-	if (!rest) return err("usage: /topic <text>, or /topic -delete to clear it");
-	if (rest === "-delete") return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
+	if (!rest) return err("usage: /topic <text>, or /cleartopic to clear it");
 	return { type: "cmd", command: "TOPIC", params: [buffer, rest] };
+}
+
+// parseClearTopicCmd: /cleartopic clears the current channel's topic (an
+// empty TOPIC parameter). Takes no arguments, so a slip cannot wipe a topic
+// while meaning to set one.
+function parseClearTopicCmd(rest, buffer, chantypes, err) {
+	if (!isChannelName(buffer, chantypes)) return err("/cleartopic: not in a channel");
+	if (rest) return err("usage: /cleartopic");
+	return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
+}
+
+// canModerate reports whether a member with this status prefix (the highest
+// one, as shown before the nick) may be offered moderation of other
+// people's messages: halfop and above. The server still decides.
+export function canModerate(prefix) {
+	return /[~&@%]/.test(prefix || "");
 }
 
 function parseNoticeCmd(rest, _buffer, _ct, err) {
