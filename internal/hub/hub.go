@@ -547,7 +547,12 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		return nil
 	}
 	switch ev.Msg.Command {
-	case "TAGMSG": // ephemeral, never persisted
+	case "PRIVMSG", "NOTICE":
+		// A reaction may also ride on a message with a body; the message
+		// itself is persisted as usual below.
+		h.applyReaction(ctx, c, ev, replay, batch)
+	case "TAGMSG": // never persisted: a reaction is state, typing is ephemeral
+		h.applyReaction(ctx, c, ev, replay, batch)
 		if !replay {
 			h.relayTyping(ctx, ev, c)
 		}
@@ -1961,7 +1966,10 @@ func newPrivmsg(target, text string) *ircv4.Message {
 // Client-only tag names we understand, ratified name first. A tag ratified
 // out of draft is still sent under its draft name by software that predates
 // the ratification, so both are read; only the ratified one is sent.
-var contextTagNames = []string{"+channel-context", "+draft/channel-context"}
+var (
+	replyTagNames   = []string{"+reply", "+draft/reply"}
+	contextTagNames = []string{"+channel-context", "+draft/channel-context"}
+)
 
 // clientTag returns the first non-empty value among the given tag names.
 func clientTag(m *ircv4.Message, names []string) string {

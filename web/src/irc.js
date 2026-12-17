@@ -90,6 +90,33 @@ export function tagValue(tags, names) {
 	return "";
 }
 
+// applyReactionPush folds one "reaction" push (nick added or removed a
+// reaction on the message with msgid) into a buffer's loaded message list,
+// returning a new list — or the same one when the message is not loaded or
+// nothing changes. Events are treated as immutable: the changed one is
+// replaced, so memoized per-event work (row text, height) stays valid for
+// every other row.
+export function applyReactionPush(list, d) {
+	const i = list.findIndex((e) => e.msgid && e.msgid === d.msgid);
+	if (i === -1) return list;
+	const cur = list[i].reactions || [];
+	const at = cur.findIndex((r) => r.reaction === d.reaction);
+	let next;
+	if (d.removed) {
+		if (at === -1 || !cur[at].nicks.includes(d.nick)) return list;
+		const nicks = cur[at].nicks.filter((n) => n !== d.nick);
+		next = nicks.length ? cur.map((r, j) => (j === at ? { ...r, nicks } : r)) : cur.filter((_, j) => j !== at);
+	} else if (at === -1) {
+		next = [...cur, { reaction: d.reaction, nicks: [d.nick] }];
+	} else {
+		if (cur[at].nicks.includes(d.nick)) return list;
+		next = cur.map((r, j) => (j === at ? { ...r, nicks: [...r.nicks, d.nick] } : r));
+	}
+	const out = list.slice();
+	out[i] = { ...list[i], reactions: next };
+	return out;
+}
+
 // hasReply is the cheap test the row-height estimator uses: does this raw
 // line carry a reply tag (and so render the one-line reply header)?
 export function hasReply(raw) {

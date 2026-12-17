@@ -297,6 +297,8 @@ func (s *Session) Handle(ctx context.Context, env Envelope) {
 		s.handleGetHistory(ctx, env)
 	case "fetch_older":
 		s.handleFetchOlder(ctx, env)
+	case "react":
+		s.handleReact(ctx, env)
 	case "search":
 		s.handleSearch(ctx, env)
 	case "get_read_marker":
@@ -1230,6 +1232,7 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 	}
 
 	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around)
+	s.hub.attachReactions(ctx, &page)
 	if direction == historyBackward && !page.HasMore {
 		// The local store ends here; the server may not (see fetch_older).
 		page.UpstreamMore, page.UpstreamPending = s.hub.upstreamOlder(d.Network, d.Buffer)

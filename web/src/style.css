@@ -873,8 +873,79 @@ input::placeholder {
 	opacity: 0;
 }
 
-.msg-act.second {
-	right: 38px;
+/* Reactions under a message (design mockup: pill chips, ours tinted). The
+   row is one 22px line of chips with a 5px gap above — REACTIONS_PX in
+   chat.jsx is their sum. */
+.msg-reactions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+	margin-top: 5px;
+}
+
+.react-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: 22px;
+	padding: 1px 7px;
+	border: 1px solid var(--border);
+	border-radius: 11px;
+	background: var(--panel);
+	color: var(--text-dim);
+	cursor: pointer;
+}
+
+.react-chip.mine {
+	background: var(--accent-soft);
+	border-color: var(--accent-line);
+	color: var(--text);
+}
+
+.react-chip:disabled {
+	cursor: default;
+}
+
+.react-emoji {
+	font-size: 0.9286rem;
+	line-height: 1;
+}
+
+.react-count {
+	font-family: var(--mono-font);
+	font-size: 0.7857rem;
+	font-weight: 600;
+}
+
+/* Quick-reaction strip, opened by the add-reaction hover control. */
+.react-pick {
+	position: absolute;
+	top: calc(var(--pad-msg) + 24px);
+	right: 12px;
+	z-index: 5;
+	display: flex;
+	gap: 2px;
+	padding: 3px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--panel);
+	box-shadow: 0 4px 14px rgb(0 0 0 / 0.18);
+}
+
+.react-pick-btn {
+	width: 30px;
+	height: 30px;
+	border: 0;
+	border-radius: 6px;
+	background: none;
+	font-size: 1.0714rem;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.react-pick-btn:hover,
+.react-pick-btn:focus-visible {
+	background: var(--elev);
 }
 
 .msg-row:hover .msg-act,

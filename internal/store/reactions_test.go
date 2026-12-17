@@ -1,0 +1,148 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func reactionStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "r.db"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	ctx := context.Background()
+	for i, id := range []string{"m1", "m2"} {
+		if _, err := s.Append(ctx, "libera", "#go", Message{
+			Time: time.UnixMilli(int64(1000 * (i + 1))), MsgID: id, Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #go :" + id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s, ctx
+}
+
+// Reactions are per (message, sender, reaction): adding twice or removing
+// what is not there changes nothing, and reads come back grouped by
+// reaction in the order first given.
+func TestReactionsAddRemoveAndRead(t *testing.T) {
+	s, ctx := reactionStore(t)
+	at := time.UnixMilli(5000)
+	set := func(msgid, sender, reaction string, add bool) bool {
+		t.Helper()
+		changed, err := s.SetReaction(ctx, "libera", "#go", msgid, sender, reaction, at, add)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Millisecond)
+		return changed
+	}
+	steps := []struct {
+		msgid, sender, reaction string
+		add, want               bool
+	}{
+		{"m1", "alice", "👍", true, true},
+		{"m1", "alice", "👍", true, false}, // already there
+		{"m1", "carol", "👍", true, true},
+		{"m1", "alice", "lol", true, true},
+		{"m2", "alice", "👍", true, true},
+		{"m1", "dave", "👍", false, false}, // never reacted
+		{"m1", "carol", "👍", false, true},
+		{"nope", "alice", "👍", true, false}, // no such message in the buffer
+		{"m1", "alice", "", true, false},
+		{"m1", "alice", strings.Repeat("x", MaxReactionBytes+1), true, false},
+		{"m1", "alice", "bad\x01", true, false},
+	}
+	for i, st := range steps {
+		if got := set(st.msgid, st.sender, st.reaction, st.add); got != st.want {
+			t.Fatalf("step %d %+v: changed = %v, want %v", i, st, got, st.want)
+		}
+	}
+	got, err := s.ReactionsFor(ctx, "libera", "#go", []string{"m1", "m2", "absent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]Reaction{
+		"m1": {{Reaction: "👍", Senders: []string{"alice"}}, {Reaction: "lol", Senders: []string{"alice"}}},
+		"m2": {{Reaction: "👍", Senders: []string{"alice"}}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reactions = %+v\n     want %+v", got, want)
+	}
+	// Unknown buffers and empty lookups are empty, not errors.
+	if got, err := s.ReactionsFor(ctx, "libera", "#nowhere", []string{"m1"}); err != nil || len(got) != 0 {
+		t.Fatalf("unknown buffer: %v, %v", got, err)
+	}
+	if got, err := s.ReactionsFor(ctx, "libera", "#go", nil); err != nil || got != nil {
+		t.Fatalf("no msgids: %v, %v", got, err)
+	}
+}
+
+// One message cannot collect reactions without limit.
+func TestReactionsPerMessageBound(t *testing.T) {
+	s, ctx := reactionStore(t)
+	for i := 0; i < maxReactionsPerMessage+10; i++ {
+		if _, err := s.SetReaction(ctx, "libera", "#go", "m1", "nick"+strings.Repeat("x", i%7)+string(rune('a'+i%26))+string(rune('a'+i/26)), "👍", time.UnixMilli(int64(i)), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := s.ReactionsFor(ctx, "libera", "#go", []string{"m1"})
+	if n := len(got["m1"][0].Senders); n != maxReactionsPerMessage {
+		t.Fatalf("stored %d reactions on one message, want the bound %d", n, maxReactionsPerMessage)
+	}
+}
+
+// Reactions go with their buffer, and those whose parent message was pruned
+// are swept.
+func TestReactionsFollowDeletion(t *testing.T) {
+	s, ctx := reactionStore(t)
+	for _, id := range []string{"m1", "m2"} {
+		if _, err := s.SetReaction(ctx, "libera", "#go", id, "alice", "👍", time.UnixMilli(9000), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func() (n int) {
+		t.Helper()
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reactions`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The parent of m1's reaction disappears (as retention would do it).
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE msgid = 'm1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pruneOrphanReactions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("after the orphan sweep: %d reactions, want 1 (m2's)", n)
+	}
+	if err := s.DeleteBuffer(ctx, "libera", "#go"); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("after deleting the buffer: %d reactions, want 0", n)
+	}
+}

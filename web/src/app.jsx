@@ -16,7 +16,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
-import { applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
+import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -1363,6 +1363,17 @@ export function App() {
 			setMsgs((m) => applyRedaction(m, key, d));
 		});
 
+		// Someone (possibly us, via the echo) added or withdrew a reaction.
+		on("reaction", (d) => {
+			const key = bufKey(d.network, d.buffer);
+			setMsgs((m) => {
+				const cur = m[key];
+				if (!cur) return m;
+				const list = applyReactionPush(cur.list, d);
+				return list === cur.list ? m : { ...m, [key]: { ...cur, list } };
+			});
+		});
+
 		on("typing", (d) => {
 			const key = bufKey(d.network, d.buffer);
 			setTypers((t) => updateTypingState(t, key, d, !!buffersRef.current[key]));
@@ -2154,6 +2165,16 @@ export function App() {
 			});
 	}
 
+	// reactTo adds our reaction to a message of the active buffer, or
+	// withdraws it. The change shows when the server (or, without
+	// echo-message, the hub) announces it — the same path as anyone else's.
+	function reactTo(msgid, reaction, remove) {
+		if (!activeBuf) return;
+		sock.current?.request("react", {
+			network: activeBuf.network, buffer: activeBuf.buffer, msgid, reaction, ...(remove ? { remove: true } : {}),
+		}).catch((e) => setCmdError(e.message || "reaction failed"));
+	}
+
 	// jumpToReply shows the message a reply answers: already loaded, it is
 	// scrolled to and flashed in place; otherwise the window around it is
 	// fetched by msgid, like a search jump.
@@ -2465,6 +2486,7 @@ export function App() {
 						composerApi={composerApi}
 						onNick={(nick, x, y) => openUserMenu(activeBuf.network, nick, x, y)}
 						onReplyJump={jumpToReply}
+						onReact={reactTo}
 						isHighlight={(t) => highlightText(t, selfNick, rules, activeBuf.network)}
 						onRedact={(msgid) =>
 							sock.current?.request("redact", {

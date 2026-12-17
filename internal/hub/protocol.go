@@ -61,6 +61,38 @@ type EventData struct {
 	Raw          string `json:"raw"`
 	Redacted     bool   `json:"redacted,omitempty"`
 	RedactReason string `json:"redact_reason,omitempty"`
+	// Reactions on this message (history pages only; live changes arrive
+	// as "reaction" pushes).
+	Reactions []ReactionData `json:"reactions,omitempty"`
+}
+
+// ReactionData is one distinct reaction on a message and the nicks that
+// gave it, in the order they did.
+type ReactionData struct {
+	Reaction string   `json:"reaction"`
+	Nicks    []string `json:"nicks"`
+}
+
+// ReactReq adds or (Remove) withdraws our reaction to a message ("react";
+// +draft/react / +draft/unreact with +reply naming the message). Acked with
+// "ok"; the change itself arrives as a "reaction" push like anyone else's.
+type ReactReq struct {
+	Network  string `json:"network"`
+	Buffer   string `json:"buffer"`
+	MsgID    string `json:"msgid"`
+	Reaction string `json:"reaction"`
+	Remove   bool   `json:"remove,omitempty"`
+}
+
+// ReactionPush is the "reaction" push: Nick added (or Removed) Reaction on
+// the message with MsgID in a buffer.
+type ReactionPush struct {
+	Network  string `json:"network"`
+	Buffer   string `json:"buffer"`
+	MsgID    string `json:"msgid"`
+	Nick     string `json:"nick"`
+	Reaction string `json:"reaction"`
+	Removed  bool   `json:"removed,omitempty"`
 }
 
 // MonitorEntry is one monitored nick and its last-known presence.
