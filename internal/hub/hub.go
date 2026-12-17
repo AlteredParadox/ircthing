@@ -1820,6 +1820,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		// Strictly older rows: nothing a client has loaded is invalidated,
 		// so this is announced as history_older, not history_changed.
 		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
+		h.announceStar(ev.Network, b) // a REDACT in the page may have scrubbed a lobby row
 		return
 	}
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
@@ -1855,9 +1856,15 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	// If a replayed event in this batch was rerouted to the server buffer (a
 	// correspondent's private NOTICE or its redaction), "*" changed too but the
 	// hint above named only b.target — invalidate "*" as well.
+	h.announceStar(ev.Network, b)
+}
+
+// announceStar invalidates clients' cached server buffer when a replayed
+// event of the batch was rerouted there (see histBatch.starTouched).
+func (h *Hub) announceStar(network string, b *histBatch) {
 	if b.starTouched {
 		h.broadcast(envelope("history_changed", 0, HistoryChangedData{
-			Network: ev.Network, Buffer: serverBufferTarget,
+			Network: network, Buffer: serverBufferTarget,
 		}))
 	}
 }
