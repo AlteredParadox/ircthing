@@ -2146,6 +2146,15 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 // everything that really came later still sorts and resumes after it; the
 // cost is that messages within the leap second share one timestamp and keep
 // their arrival order.
+//
+// Accepted residual: as a timestamp cursor the pinned value sits BEFORE the
+// leap second, so a resume from it is sent the leap second's messages again.
+// That is an overlap, not a gap, and the store drops the repeats by msgid.
+// Only a server that both stamps :60 and withholds msgids can duplicate
+// them, and only one that also holds a whole page inside the one leap second
+// can fail to advance (bounded by maxBackfillPages). Resuming exactly would
+// take keeping the wire timestamp next to the stored one, for a second that
+// last occurred in 2016.
 func parseServerTime(v string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err == nil {
