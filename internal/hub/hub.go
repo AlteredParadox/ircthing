@@ -74,6 +74,9 @@ type Conn interface {
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
 	IsChannel(target string) bool // per the network's ISUPPORT CHANTYPES
+	// ChanTypesKnown reports whether CHANTYPES has been advertised on this
+	// connection; until then IsChannel goes by the defaults.
+	ChanTypesKnown() bool
 	ChanTypes() string
 	// StatusPrefixes is the ISUPPORT STATUSMSG set (e.g. "~&@%+"): a
 	// PRIVMSG/NOTICE to "@#chan" targets ops of #chan. Empty when
@@ -2332,11 +2335,31 @@ func (h *Hub) markPrivate(ev *EventData) {
 	if err != nil {
 		return
 	}
-	var namer channelNamer = defaultChannelNamer{}
-	if c := h.network(ev.Network); c != nil {
-		namer = c
+	// With the network's own channel types at hand the rule is exact.
+	if c := h.network(ev.Network); c != nil && c.ChanTypesKnown() {
+		ev.Private = privateInChannel(line, ev.Buffer, c)
+		return
 	}
-	ev.Private = privateInChannel(line, ev.Buffer, namer)
+	// Without them — no connection, or one whose ISUPPORT has not arrived
+	// yet after a reconnect — fail CLOSED. The default types would miss a
+	// private row filed in a "+" or "!" channel, and a row wrongly left
+	// unmarked offers a reply that goes to the whole channel. So besides
+	// the default rule, any tagged private line sitting in a buffer that is
+	// neither its wire target, nor its sender's query, nor the server
+	// buffer counts: it can only have got there by being relocated. (The
+	// price is a tagged CHANNEL message in a since-renamed channel being
+	// marked too, until the types are known again — a chip and two missing
+	// buttons.)
+	ev.Private = privateInChannel(line, ev.Buffer, defaultChannelNamer{}) || relocatedLine(line, ev.Buffer)
+}
+
+// relocatedLine reports whether a line is filed in a buffer it could not
+// have reached by ordinary routing (see markPrivate).
+func relocatedLine(line *ircv4.Message, buffer string) bool {
+	if clientTag(line, contextTagNames) == "" || isServerBuffer(buffer) || line.Prefix == nil {
+		return false
+	}
+	return !strings.EqualFold(buffer, line.Param(0)) && !strings.EqualFold(buffer, line.Prefix.Name)
 }
 
 // privateInChannel reports whether a stored line is a PRIVATE message filed
