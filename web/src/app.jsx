@@ -2369,7 +2369,6 @@ export function App() {
 						composerApi={composerApi}
 						onNick={(nick, x, y) => openUserMenu(activeBuf.network, nick, x, y)}
 						isHighlight={(t) => highlightText(t, selfNick, rules, activeBuf.network)}
-						canModerate={/[~&@%]/.test(memberPrefixes.get((selfNick || "").toLowerCase()) || "")}
 						onRedact={(msgid) =>
 							sock.current?.request("redact", {
 								network: activeBuf.network, buffer: activeBuf.buffer, msgid,
