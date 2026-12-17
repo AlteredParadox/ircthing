@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -647,25 +648,42 @@ type fakeConn struct {
 	mu            sync.Mutex
 	sent          []*ircv4.Message
 	sendErr       error
-	partialNames  map[string]bool // channels whose NAMES has not come in (see InChannel)
-	presenceSyncs int             // SyncPresence calls
-	hist          []string        // RequestChatHistory calls as "target@sinceMs"
-	histOther     []string        // BEFORE / LATEST / TARGETS requests
-	histWire      []string        // every queued request as "<SUB> <target>", in send order
-	afterDelay    time.Duration   // RequestChatHistory dawdles this long before sending
-	histRefuse    bool            // CHATHISTORY requests report "not queued"
-	names         []string        // EnsureNames calls
-	multiline     []string        // SendMultiline calls
-	mlTags        []ircv4.Tags    // their tags, in step with multiline
-	monitored     []string        // last ReconcileMonitored desired list
-	monRejected   []string        // MonitorRejected
-	typesUnknown  bool            // ChanTypesKnown reports false (ISUPPORT not in yet)
+	partialNames  map[string]bool   // channels whose NAMES has not come in (see InChannel)
+	presenceSyncs int               // SyncPresence calls
+	capVals       map[string]string // CapValue
+	plaintext     bool              // Secure reports false
+	connGen       atomic.Uint64     // added to the base generation 1 (ConnGeneration)
+	hist          []string          // RequestChatHistory calls as "target@sinceMs"
+	histOther     []string          // BEFORE / LATEST / TARGETS requests
+	histWire      []string          // every queued request as "<SUB> <target>", in send order
+	afterDelay    time.Duration     // RequestChatHistory dawdles this long before sending
+	histRefuse    bool              // CHATHISTORY requests report "not queued"
+	names         []string          // EnsureNames calls
+	multiline     []string          // SendMultiline calls
+	mlTags        []ircv4.Tags      // their tags, in step with multiline
+	monitored     []string          // last ReconcileMonitored desired list
+	monRejected   []string          // MonitorRejected
+	typesUnknown  bool              // ChanTypesKnown reports false (ISUPPORT not in yet)
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
 func (f *fakeConn) Name() string                { return f.name }
 func (f *fakeConn) Nick() string                { return f.nick }
 func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
+func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
+func (f *fakeConn) Secure() bool                { return !f.plaintext }
+
+// SendSecret mirrors the manager's: refused over plaintext, else a Send on
+// the current connection generation.
+func (f *fakeConn) SendSecret(m *ircv4.Message) (uint64, error) {
+	if f.plaintext {
+		return f.ConnGeneration(), irc.ErrInsecure
+	}
+	return f.ConnGeneration(), f.Send(m)
+}
+
+// ConnGeneration is 1 unless a test moves it on (connGen).
+func (f *fakeConn) ConnGeneration() uint64 { return f.connGen.Load() + 1 }
 
 // ClientTagAllowed: every client-only tag except those in denyTags.
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }

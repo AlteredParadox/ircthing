@@ -261,6 +261,34 @@ func TestSyncPresenceIsSerialized(t *testing.T) {
 	}
 }
 
+// SendSecret refuses at the enqueue when the connection is not encrypted —
+// under the same lock as the registered check, so it is about the
+// connection the command would actually go out on.
+func TestSendSecretNeedsAnEncryptedConnection(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6667", Nick: "AlteredParadox", AllowPlaintext: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := newMsg("REGISTER", "*", "*", "s3cret")
+	if _, err := m.SendSecret(reg); err != ErrNotConnected {
+		t.Fatalf("while disconnected: %v", err)
+	}
+	m.setRegistered(true)
+	if _, err := m.SendSecret(reg); err != ErrInsecure || len(m.out) != 0 {
+		t.Fatalf("over plaintext: err=%v queued=%d, want ErrInsecure and nothing queued", err, len(m.out))
+	}
+	if err := m.Send(newMsg("PRIVMSG", "#go", "hi")); err != nil {
+		t.Fatalf("an ordinary send over plaintext: %v", err)
+	}
+	<-m.out
+	m.secure.Store(true)
+	m.connGen.Store(7)
+	// It reports the generation of the connection it queued on.
+	if gen, err := m.SendSecret(reg); err != nil || len(m.out) != 1 || gen != 7 || m.ConnGeneration() != 7 {
+		t.Fatalf("over TLS: gen=%d err=%v queued=%d", gen, err, len(m.out))
+	}
+}
+
 // A reconciliation that finds the send queue full is not dropped: nothing
 // else would call again once the queue drains. It is tried again shortly,
 // and reads the situation afresh when it is.

@@ -73,6 +73,18 @@ type Conn interface {
 	// whether anybody is attached (draft/pre-away; see presence.go).
 	SyncPresence()
 	CapEnabled(name string) bool
+	// CapValue is the advertised value of an enabled capability, or "".
+	CapValue(name string) string
+	// Secure reports whether the current IRC connection is encrypted.
+	Secure() bool
+	// SendSecret is Send for a command carrying a secret: it is refused
+	// (irc.ErrInsecure) unless the connection it would go out on is
+	// encrypted, checked at the moment of queueing.
+	// It reports the connection generation the command was queued on.
+	SendSecret(*ircv4.Message) (uint64, error)
+	// ConnGeneration numbers the connection attempts; it has already gone
+	// up when the StateConnecting of a new attempt is delivered.
+	ConnGeneration() uint64
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
@@ -191,6 +203,13 @@ type Hub struct {
 	procs        map[string]*netProc // running network lifecycles
 	recoveryRows map[string]int64    // synthetic stopped label -> invalid DB rowid
 	sessions     map[*Session]struct{}
+	// regPending is, per network, the session awaiting a REGISTER/VERIFY
+	// answer (accountreg.go). Guarded by mu.
+	regPending map[string]pendingRegistration
+	regSeq     uint64 // numbers the reservations (guarded by mu)
+	// regMu orders a registration request (claim, send, stamp, "ok")
+	// against the delivery of the server's answer. Taken before mu.
+	regMu sync.Mutex
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
@@ -280,6 +299,7 @@ func newHub(st *store.Store) *Hub {
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
+		regPending:        make(map[string]pendingRegistration),
 		sessionQueueBytes: defaultSessionQueueBytes,
 		hubQueueBytes:     defaultHubQueueBytes,
 		largeResponseSem:  make(chan struct{}, 4),
@@ -306,6 +326,11 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 		h.mu.Lock()
 		delete(h.networks, name)
 		h.mu.Unlock()
+		// This connection object is going away (the network was stopped, or
+		// saved and so replaced by a new manager — whose generations start
+		// over): whatever registration was pending on it will not be
+		// answered, and must not keep the slot from its successor.
+		h.dropRegistration(name)
 	}()
 
 	// Open chathistory batches on this connection: ref -> replay
@@ -356,6 +381,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					h.clearMOTD(ev.Network)
 					h.clearHistSync(ev.Network)
 					h.clearRedirects(ev.Network)
+					h.clearRegistration(ev.Network, c.ConnGeneration())
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -517,6 +543,17 @@ func (h *Hub) onServerFailure(ctx context.Context, c Conn, ev irc.Event) {
 func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bool {
 	switch ev.Msg.Command {
 	case "FAIL", "WARN", "NOTE":
+		// Standard replies about REGISTER and VERIFY first, and apart from
+		// the rest: those commands carry a password, and what a server
+		// chooses to say about them goes to the session that asked — not
+		// into every browser's server buffer, and not into the log.
+		if about := ev.Msg.Param(0); about == "REGISTER" || about == "VERIFY" {
+			if ev.Msg.Command == "FAIL" {
+				log.Printf("irc[%s]: %s failed: %q", ev.Network, about, clampServerInfo(ev.Msg.Param(1)))
+				h.relayRegistration(ev)
+			}
+			return true
+		}
 		if ev.Msg.Command == "FAIL" {
 			h.onServerFailure(ctx, c, ev)
 		}
@@ -636,6 +673,10 @@ func (h *Hub) handledWithoutPersist(ctx context.Context, c Conn, ev irc.Event, r
 	case "RENAME": // draft/channel-rename: the buffer follows the channel
 		if !replay {
 			h.applyRename(ctx, c, ev)
+		}
+	case "REGISTER", "VERIFY": // draft/account-registration answers, never persisted
+		if !replay {
+			h.relayRegistration(ev)
 		}
 	case "MARKREAD": // marker state, never persisted
 		if !replay {

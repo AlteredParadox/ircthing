@@ -18,6 +18,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { proxyCredsExposed } from "./irc.js";
 import { formDirty } from "./networkedit.js";
 import { canonicalSASL } from "./sasl.js";
+import { RegisterDialog } from "./register.jsx";
 
 // useEscape closes a modal on Escape, the pattern the settings modal uses.
 function useEscape(onClose) {
@@ -77,7 +78,10 @@ function Field({ label, children }) {
 	);
 }
 
-export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, onClose }) {
+// registration, when set, is the live connection's offer to register an
+// account ({ info, nick, event, request } — see RegisterDialog): the network
+// exists, is connected, and has draft/account-registration.
+export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, onClose, registration }) {
 	const [cfg, setCfg] = useState(() => ({
 		tls: true,
 		...initial,
@@ -89,7 +93,30 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 	const set = (patch) => setCfg((c) => ({ ...c, ...patch }));
 	const setWG = (patch) => setCfg((c) => ({ ...c, wireguard: { ...c.wireguard, ...patch } }));
 	const [sasl, setSasl] = useState(() => saslChoice(initial || {}));
-	useEscape(onClose);
+	// The "Register account" dialog on top of this form. The ref is for the
+	// Escape handler, which is bound once: Escape closes the dialog first,
+	// not the form underneath with it.
+	const [registering, setRegisteringState] = useState(false);
+	const registeringRef = useRef(false);
+	const setRegistering = (on) => {
+		registeringRef.current = on;
+		setRegisteringState(on);
+	};
+	useEscape(() => !registeringRef.current && onClose());
+	// The offer comes and goes with the IRC connection, but an open dialog
+	// must not: someone fetching a verification code from their mail would
+	// lose the pending account, password and step to a reconnect. While the
+	// dialog is open it keeps the last offer it had; a request made while
+	// the connection is down simply fails and can be repeated.
+	const lastOffer = useRef(registration);
+	if (registration) lastOffer.current = registration;
+	const offer = registration || lastOffer.current;
+	// A registered account goes into the SASL fields; saving is still the
+	// user's step. A mechanism that takes no password switches to automatic.
+	function adoptAccount({ account, password }) {
+		setCfg((c) => ({ ...c, sasl: { ...c.sasl, login: account, password } }));
+		setSasl((m) => (m === "none" || m === "EXTERNAL" ? "auto" : m));
+	}
 	// A click on the scrim closes the form only while it is untouched: a
 	// stray click outside a half-filled form silently discarded it. The
 	// close button and Escape always close.
@@ -159,6 +186,7 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 		(wg.private_key && wg.peer_public_key && wg.endpoint && wg.address && wg.dns);
 	const valid = (cfg.addr || "").includes(":") && (cfg.nick || "").trim() && wgReady;
 	return (
+		<>
 		<div class="search-scrim" aria-hidden="true" onClick={(e) => e.target === e.currentTarget && !dirty && onClose()}>
 			<form class="settings-panel net-form" onSubmit={submit}>
 				<div class="settings-head">
@@ -221,6 +249,12 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 								{SASL_CHOICES.map((c) => <option key={c} value={c}>{c}</option>)}
 							</select>
 						</Field>
+						{registration && !cfg.sasl?.login && (
+							<div class="settings-note">
+								No account on this network yet?{" "}
+								<button type="button" class="btn-inline" onClick={() => setRegistering(true)}>Register one…</button>
+							</div>
+						)}
 						{sasl !== "none" && sasl !== "EXTERNAL" && (
 							<>
 								<Field label="Account">
@@ -320,6 +354,14 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 				</div>
 			</form>
 		</div>
+		{registering && offer && (
+			<RegisterDialog
+				network={oldName} nick={offer.nick} info={offer.info}
+				event={registration?.event} request={offer.request}
+				onRegistered={adoptAccount} onClose={() => setRegistering(false)}
+			/>
+		)}
+		</>
 	);
 }
 

@@ -163,9 +163,16 @@ type Manager struct {
 	// reconnect cannot stamp its request into the fresh connection's map.
 	namesMu sync.Mutex
 	// away is our own away status on the current connection (preaway.go).
-	away     awayTracker
-	namesReq map[string]bool
-	namesGen uint64
+	away awayTracker
+	// secure is whether the current connection runs over TLS (the real
+	// transport, as the handshake sees it — not the configured intent).
+	secure atomic.Bool
+	// connGen numbers the connection attempts (ConnGeneration);
+	// lastSecretGen is the generation SendSecret last queued on.
+	connGen       atomic.Uint64
+	lastSecretGen atomic.Uint64
+	namesReq      map[string]bool
+	namesGen      uint64
 
 	// whoxDone tracks channels already WHOX-queried this connection (see
 	// maybeWHOX). Only the read loop touches it.
@@ -489,6 +496,12 @@ func (m *Manager) ISupport(name string) string {
 	v, _ := m.isup.Raw(name)
 	return v
 }
+
+// Secure reports whether the current connection is encrypted (TLS). It is
+// what gates sending a secret after registration, as the handshake's own
+// rule does before it: no password over a plaintext connection, even one
+// the configuration explicitly allows.
+func (m *Manager) Secure() bool { return m.secure.Load() }
 
 // ChanTypesKnown reports whether the server has advertised CHANTYPES on
 // this connection. Until it has, ChanTypes is only the default — after a
@@ -1267,6 +1280,33 @@ func (m *Manager) SendAll(msgs []*ircv4.Message) error {
 // connection and consumed by the next — the registered check and the
 // enqueue happen atomically with respect to disconnect and drain.
 func (m *Manager) sendAll(msgs []*ircv4.Message) error {
+	return m.sendAllChecked(msgs, false)
+}
+
+// ErrInsecure is returned by SendSecret when the connection the command
+// would go out on is not encrypted.
+var ErrInsecure = errors.New("irc: not sending a secret over an unencrypted connection")
+
+// SendSecret queues a command that carries a secret (REGISTER's password)
+// and refuses unless the connection it would go out on is encrypted. The
+// check is made under the lifecycle lock, together with the registered
+// check and the enqueue: a caller that looked at Secure() a moment ago may
+// have been looking at the previous connection.
+//
+// It also reports the generation of the connection the command was queued
+// on (ConnGeneration), read under the same lock: the caller can tie what it
+// expects back to exactly that connection.
+func (m *Manager) SendSecret(msg *ircv4.Message) (uint64, error) {
+	err := m.sendAllChecked([]*ircv4.Message{msg}, true)
+	return m.lastSecretGen.Load(), err
+}
+
+// ConnGeneration numbers the connection attempts: it goes up by one before
+// each StateConnecting is announced. Something that was asked on
+// generation n will not be answered on a later one.
+func (m *Manager) ConnGeneration() uint64 { return m.connGen.Load() }
+
+func (m *Manager) sendAllChecked(msgs []*ircv4.Message, secret bool) error {
 	limit := m.lineLen()
 	prefix := m.ownPrefixLen()
 	for _, msg := range msgs {
@@ -1294,6 +1334,12 @@ func (m *Manager) sendAll(msgs []*ircv4.Message) error {
 	defer m.sendMu.Unlock()
 	if !m.registered.Load() {
 		return ErrNotConnected
+	}
+	if secret && !m.secure.Load() {
+		return ErrInsecure
+	}
+	if secret {
+		m.lastSecretGen.Store(m.connGen.Load()) // under sendMu, with the enqueue
 	}
 	if cap(m.out)-len(m.out) < len(msgs) {
 		return ErrSendQueueFull
@@ -1351,6 +1397,10 @@ func (m *Manager) Run(ctx context.Context) error {
 			case <-time.After(stsBO.next()):
 			}
 		}
+		// A new connection generation, numbered BEFORE it is announced:
+		// whoever handles the announcement must already see the new number
+		// (see ConnGeneration).
+		m.connGen.Add(1)
 		m.emit(ctx, Event{Kind: EventState, State: StateConnecting})
 		err := m.runOnce(ctx, bo)
 		if ctx.Err() != nil {
@@ -1873,6 +1923,7 @@ func (lc *liveConn) flushParting() {
 func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error) {
 	hs := newHandshake(&m.cfg)
 	hs.secure = lc.secure
+	m.secure.Store(lc.secure)
 	m.resetAway()
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err
