@@ -1259,12 +1259,6 @@ func (m *Manager) SendAll(msgs []*ircv4.Message) error {
 // connection and consumed by the next — the registered check and the
 // enqueue happen atomically with respect to disconnect and drain.
 func (m *Manager) sendAll(msgs []*ircv4.Message) error {
-	return m.sendAllAs(msgs, false)
-}
-
-// sendAllAs is sendAll; auto marks commands the manager sends on its own
-// behalf rather than the user's (see noteAway).
-func (m *Manager) sendAllAs(msgs []*ircv4.Message, auto bool) error {
 	limit := m.lineLen()
 	prefix := m.ownPrefixLen()
 	for _, msg := range msgs {
@@ -1302,7 +1296,7 @@ func (m *Manager) sendAllAs(msgs []*ircv4.Message, auto bool) error {
 		case "JOIN":
 			m.noteJoinKeys(msg)
 		case "AWAY":
-			m.noteAway(msg, auto)
+			m.noteAway(msg, false) // the user's own (ours go through SyncPresence)
 		}
 	}
 	return nil
