@@ -236,6 +236,30 @@ func (s *isupport) Raw(name string) (string, bool) {
 	return v, ok
 }
 
+// ClientTagAllowed reports whether the server relays the client-only tag
+// name (given WITHOUT its "+" prefix, e.g. "typing"), per the CLIENTTAGDENY
+// ISUPPORT token (message-tags,
+// https://ircv3.net/specs/extensions/message-tags, fetched 2026-12-17): a
+// comma-separated list of blocked tags, "*" for all of them, and "-tag" to
+// exempt one from a catch-all block. "An empty or missing CLIENTTAGDENY …
+// indicates that all client-only tags are allowed." A blocked tag "will be
+// silently ignored" by the server, so sending it is only wasted traffic.
+func (s *isupport) ClientTagAllowed(name string) bool {
+	deny, _ := s.Raw("CLIENTTAGDENY")
+	allowed := true
+	for _, item := range strings.Split(deny, ",") {
+		switch {
+		case item == "*":
+			allowed = false
+		case item == name:
+			return false
+		case item == "-"+name:
+			return true
+		}
+	}
+	return allowed
+}
+
 // IsChannel reports whether target names a channel per CHANTYPES.
 func (s *isupport) IsChannel(target string) bool {
 	s.mu.Lock()
