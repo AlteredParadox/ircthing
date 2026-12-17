@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useState } from "preact/hooks";
-import { REGISTRATION_START, REGISTRATION_WAIT_MS, registrationProblem, registrationSent, registrationStep, registrationTimeout } from "./accountreg.js";
+import { REGISTRATION_START, REGISTRATION_WAIT_MS, registeredText, registrationProblem, registrationSent, registrationStep, registrationTimeout } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
 // draft/account-registration (REGISTER, then VERIFY if the server asks for a
@@ -98,11 +98,7 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 				<div class="settings-body">
 					{phase === "done" ? (
 						<>
-							<div class="settings-note">
-								{note || "The account is registered."} You are signed in now. The account
-								name and password have been put into this network's SASL fields —
-								save the network to keep signing in with them.
-							</div>
+							{registeredText(note).map((text) => <div class="settings-note" key={text}>{text}</div>)}
 							<div class="nf-actions">
 								<div class="nf-spacer" />
 								<button type="button" class="btn-accent" onClick={onClose} autofocus>Done</button>

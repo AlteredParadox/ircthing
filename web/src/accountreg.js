@@ -132,3 +132,15 @@ export function registrationTimeout(state) {
 		error: "No answer from the server yet. If it still comes, this dialog will pick it up; a new attempt is refused until it does or the network reconnects.",
 	};
 }
+
+// registeredText is what the dialog says once the account exists, as
+// separate paragraphs: the server's own words, when it said anything, and
+// then ours. The two are never run together into one line — the server's
+// sentence may or may not end in a full stop ("Account successfully
+// registered"), and its punctuation is not ours to guess or to add.
+export function registeredText(note) {
+	const ours =
+		"You are signed in now. The account name and password have been put into this network's SASL fields — save the network to keep signing in with them.";
+	const said = String(note || "").trim();
+	return said ? [said, ours] : ["The account is registered. " + ours];
+}
