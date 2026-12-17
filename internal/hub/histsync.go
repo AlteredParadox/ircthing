@@ -313,8 +313,8 @@ func (h *Hub) sendHistory(c Conn, target string, kind histKind, send func() bool
 
 // requestAfter resumes target after the given point; requestLatest fetches
 // the newest page of a channel we hold nothing of.
-func (h *Hub) requestAfter(c Conn, target string, sinceMs int64, msgid string) {
-	h.sendHistory(c, target, histAfter, func() bool { return c.RequestChatHistory(target, sinceMs, msgid) })
+func (h *Hub) requestAfter(c Conn, target string, since irc.HistoryAnchor) {
+	h.sendHistory(c, target, histAfter, func() bool { return c.RequestChatHistory(target, since) })
 }
 
 func (h *Hub) requestLatest(c Conn, target string) {
@@ -392,8 +392,7 @@ func (h *Hub) purgeCutoff(ctx context.Context, network, buffer string, purge boo
 	if c := h.network(network); c != nil && c.IsChannel(buffer) {
 		return 0
 	}
-	ts, _ := h.lastStored(ctx, network, h.store.CanonicalBuffer(ctx, network, buffer, fold))
-	return ts
+	return h.lastStored(ctx, network, h.store.CanonicalBuffer(ctx, network, buffer, fold)).Ms
 }
 
 func (h *Hub) loadPurged(ctx context.Context, network string) map[string]int64 {
@@ -586,7 +585,7 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 // there would bring the purged messages straight back.
 func (h *Hub) discover(c Conn, name string, cutoff int64) bool {
 	if cutoff > 0 {
-		return h.sendHistory(c, name, histReopen, func() bool { return c.RequestChatHistory(name, cutoff, "") })
+		return h.sendHistory(c, name, histReopen, func() bool { return c.RequestChatHistory(name, irc.HistoryAnchor{Ms: cutoff}) })
 	}
 	return h.sendHistory(c, name, histDiscover, func() bool { return c.RequestHistoryLatest(name) })
 }
@@ -789,7 +788,7 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	// It gives the place up only when histReplyTTL presumes it lost; a reply
 	// that turns up after that is histUnasked — stored, never paged from.
 	if !h.sendHistory(c, buffer, histBefore, func() bool {
-		return c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID)
+		return c.RequestHistoryBefore(buffer, storedAnchor(oldest[0]))
 	}) {
 		h.mu.Lock()
 		delete(hs.beforeBusy, key)

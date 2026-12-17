@@ -112,15 +112,15 @@ type Conn interface {
 	// persisting a +k channel's key has to ask the connection.
 	ChannelKey(channel string) string
 	// RequestChatHistory backfills target with messages newer than the
-	// resume point (msgid preferred over sinceMs when non-empty); a
+	// resume point (its msgid preferred over its time when it has one); a
 	// no-op on networks without draft/chathistory. Like the three requests
 	// below it reports whether the request was actually queued.
-	RequestChatHistory(target string, sinceMs int64, msgid string) bool
+	RequestChatHistory(target string, since irc.HistoryAnchor) bool
 	// RequestHistoryBefore asks for the page older than the given point,
 	// RequestHistoryLatest for the newest page of a target we hold nothing
 	// of, and RequestHistoryTargets for the targets whose latest message
 	// falls in [fromMs, toMs] (CHATHISTORY BEFORE / LATEST * / TARGETS).
-	RequestHistoryBefore(target string, beforeMs int64, msgid string) bool
+	RequestHistoryBefore(target string, before irc.HistoryAnchor) bool
 	RequestHistoryLatest(target string) bool
 	RequestHistoryTargets(fromMs, toMs int64) bool
 	// HistoryPageSize is the per-request message limit chathistory
@@ -789,6 +789,35 @@ func (b *histBatch) noteReplayed(ev irc.Event) {
 	// and it would be interpolated into the next CHATHISTORY request,
 	// which the writer drops as over-length anyway.
 	b.lastID = clampDetach(ev.Msg.Tags["msgid"])
+	// A line stamped inside a leap second is paged from by its own time,
+	// not the time it is stored under (see irc.HistoryAnchor).
+	pinned, milli, leap := leapSecond(ev.Msg.Tags["time"])
+	b.lastLeap, b.lastLeapMilli = leap && pinned.Equal(t), milli
+}
+
+// anchor is the batch's newest message as a point to page on from.
+func (b *histBatch) anchor() irc.HistoryAnchor {
+	return irc.HistoryAnchor{Ms: b.lastTS, MsgID: b.lastID, Leap: b.lastLeap, LeapMilli: b.lastLeapMilli}
+}
+
+// storedAnchor is a stored message as a point to page from. A message from
+// a leap second is stored under the millisecond before it; its own time is
+// still in the stored line's server-time tag, and is used only when that
+// tag is what the stored time was taken from — a tag that was distrusted
+// as implausible (serverTime) left the message under its receipt time.
+func storedAnchor(m store.Message) irc.HistoryAnchor {
+	a := irc.HistoryAnchor{Ms: m.Time.UnixMilli(), MsgID: m.MsgID}
+	if !strings.Contains(m.Raw, ":60") {
+		return a // nearly always: no need to parse the line
+	}
+	parsed, err := ircv4.ParseMessage(m.Raw)
+	if err != nil {
+		return a
+	}
+	if pinned, milli, ok := leapSecond(parsed.Tags["time"]); ok && pinned.UnixMilli() == a.Ms {
+		a.Leap, a.LeapMilli = true, milli
+	}
+	return a
 }
 
 // liveControlConsumed runs the side effects only LIVE (non-replayed)
@@ -865,8 +894,8 @@ func (h *Hub) liveHints(ctx context.Context, c Conn, ev irc.Event) {
 		// leaving a permanent scrollback gap. RequestChatHistory keeps the
 		// wire spelling (a server-valid name).
 		canon := h.store.CanonicalBuffer(ctx, ev.Network, ev.Msg.Param(0), c.Fold)
-		if ts, msgid := h.lastStored(ctx, ev.Network, canon); ts > 0 {
-			h.requestAfter(c, ev.Msg.Param(0), ts, msgid)
+		if last := h.lastStored(ctx, ev.Network, canon); last.Ms > 0 {
+			h.requestAfter(c, ev.Msg.Param(0), last)
 		} else {
 			// Nothing stored (this runs before the JOIN line itself is
 			// persisted): a channel we have never held history for. Fetch
@@ -1416,8 +1445,12 @@ func (h *Hub) backfill(ctx context.Context, c Conn) {
 			continue
 		}
 		if b.LastTS > 0 {
-			_, msgid := h.lastStored(ctx, b.Network, b.Target)
-			h.requestAfter(c, b.Target, b.LastTS, msgid)
+			// Time, msgid and leap-second mark all from the one newest row.
+			last := h.lastStored(ctx, b.Network, b.Target)
+			if last.Ms == 0 {
+				last.Ms = b.LastTS
+			}
+			h.requestAfter(c, b.Target, last)
 		}
 		if markers {
 			// Fetch the account's read position for the query buffer;
@@ -1431,14 +1464,14 @@ func (h *Hub) backfill(ctx context.Context, c Conn) {
 	h.requestTargets(ctx, c)
 }
 
-// lastStored returns the newest stored message's timestamp (unix ms) and
-// msgid for one buffer; (0, "") when the buffer has no history.
-func (h *Hub) lastStored(ctx context.Context, network, target string) (int64, string) {
+// lastStored returns the newest stored message of one buffer as a point to
+// resume from; the zero anchor when the buffer has no history.
+func (h *Hub) lastStored(ctx context.Context, network, target string) irc.HistoryAnchor {
 	msgs, err := h.store.Latest(ctx, network, target, 1)
 	if err != nil || len(msgs) == 0 {
-		return 0, ""
+		return irc.HistoryAnchor{}
 	}
-	return msgs[0].Time.UnixMilli(), msgs[0].MsgID
+	return storedAnchor(msgs[0])
 }
 
 // applyUpstreamMarker folds a draft/read-marker MARKREAD line (another
@@ -1480,6 +1513,10 @@ type histBatch struct {
 	count  int
 	lastTS int64  // unix ms of the batch's newest message
 	lastID string // its msgid, "" when it has none
+	// lastLeap: that message is stamped inside a leap second, lastLeapMilli
+	// milliseconds into it (see noteReplayed).
+	lastLeap      bool
+	lastLeapMilli int
 	// end is the server's draft/chathistory-end tag on the BATCH open: no
 	// more messages are available past this batch, so requesting the next
 	// page would only return an empty one.
@@ -2092,7 +2129,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		// already the newest there is; what lies before it is fetched on
 		// request (see fetchOlder).
 		pages[key]++
-		h.requestAfter(c, b.target, b.lastTS, b.lastID)
+		h.requestAfter(c, b.target, b.anchor())
 	}
 	// Announce the CANONICAL stored spelling: clients key buffers by it, so a
 	// wire-spelling hint whose casing differs would miss the client's page-
@@ -2831,26 +2868,36 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 // cost is that messages within the leap second share one timestamp and keep
 // their arrival order.
 //
-// Accepted residual: as a timestamp cursor the pinned value sits BEFORE the
-// leap second, so a resume from it is sent the leap second's messages again.
-// That is an overlap, not a gap, and the store drops the repeats by msgid.
-// Only a server that both stamps :60 and withholds msgids can duplicate
-// them, and only one that also holds a whole page inside the one leap second
-// can fail to advance (bounded by maxBackfillPages). Resuming exactly would
-// take keeping the wire timestamp next to the stored one, for a second that
-// last occurred in 2016.
+// As a CHATHISTORY selector the pinned value would sit BEFORE the leap
+// second, so a request to page from such a message names the leap second
+// itself instead: the message's own time is kept (in the stored line's tag,
+// and on an open batch) and carried to the request — see
+// irc.HistoryAnchor, storedAnchor and noteReplayed.
 func parseServerTime(v string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err == nil {
 		return t, nil
 	}
-	// YYYY-MM-DDThh:mm:60…: the seconds field sits at bytes 17–18.
-	if len(v) >= 20 && v[10] == 'T' && v[16] == ':' && v[17:19] == "60" {
-		if t, lerr := time.Parse(time.RFC3339Nano, v[:17]+"59"+v[19:]); lerr == nil {
-			return t.Truncate(time.Second).Add(999 * time.Millisecond), nil
-		}
+	if pinned, _, ok := leapSecond(v); ok {
+		return pinned, nil
 	}
 	return time.Time{}, err
+}
+
+// leapSecond reports whether v is a server-time inside a leap second
+// (YYYY-MM-DDThh:mm:60…) and, if it is, the time such a message is stored
+// under — the last millisecond before the leap second — and how many
+// milliseconds into the leap second it was sent.
+func leapSecond(v string) (pinned time.Time, milli int, ok bool) {
+	// The seconds field sits at bytes 17–18.
+	if len(v) < 20 || v[10] != 'T' || v[16] != ':' || v[17:19] != "60" {
+		return time.Time{}, 0, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, v[:17]+"59"+v[19:])
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	return t.Truncate(time.Second).Add(999 * time.Millisecond), t.Nanosecond() / int(time.Millisecond), true
 }
 
 // serverTimeSkew is how far ahead of receipt a server-time tag may be

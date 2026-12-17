@@ -19,6 +19,7 @@ package irc
 import (
 	"net"
 	"testing"
+	"time"
 )
 
 // The three request shapes beyond the reconnect resume (AFTER): BEFORE for
@@ -37,13 +38,13 @@ func TestManagerHistoryBeforeLatestTargets(t *testing.T) {
 	s.registerCaps("AlteredParadox", "draft/chathistory batch server-time message-tags")
 	waitState(t, m, StateRegistered)
 
-	if !m.RequestHistoryBefore("#go", 1752570000000, "abc123") {
+	if !m.RequestHistoryBefore("#go", HistoryAnchor{Ms: 1752570000000, MsgID: "abc123"}) {
 		t.Fatal("BEFORE was not queued")
 	}
 	if got := s.readCmd("CHATHISTORY").String(); got != "CHATHISTORY BEFORE #go msgid=abc123 100" {
 		t.Fatalf("wire = %q", got)
 	}
-	m.RequestHistoryBefore("#go", 1752570000000, "")
+	m.RequestHistoryBefore("#go", HistoryAnchor{Ms: 1752570000000})
 	if got := s.readCmd("CHATHISTORY").String(); got != "CHATHISTORY BEFORE #go timestamp=2025-07-15T09:00:00.000Z 100" {
 		t.Fatalf("wire = %q", got)
 	}
@@ -76,7 +77,7 @@ func TestManagerHistoryRequestsNeedTheCap(t *testing.T) {
 	s.register("AlteredParadox") // no draft/chathistory
 	waitState(t, m, StateRegistered)
 
-	if m.RequestChatHistory("#go", 1000, "") || m.RequestHistoryBefore("#go", 1000, "") ||
+	if m.RequestChatHistory("#go", HistoryAnchor{Ms: 1000}) || m.RequestHistoryBefore("#go", HistoryAnchor{Ms: 1000}) ||
 		m.RequestHistoryLatest("#go") || m.RequestHistoryTargets(1, 2) {
 		t.Fatal("a CHATHISTORY request was reported queued without the capability")
 	}
@@ -85,5 +86,30 @@ func TestManagerHistoryRequestsNeedTheCap(t *testing.T) {
 	}
 	if got := s.readCmd("PRIVMSG").Trailing(); got != "marker" {
 		t.Fatalf("next line on the wire = %q, want the marker", got)
+	}
+}
+
+// The timestamp selector of a point to page from. An ordinary message is
+// formatted exactly as before; one from a leap second names the leap second
+// itself, formatted from numbers.
+func TestHistoryAnchorTimestamp(t *testing.T) {
+	pinned := time.Date(2016, 12, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli()
+	for _, tc := range []struct {
+		a    HistoryAnchor
+		want string
+	}{
+		{HistoryAnchor{Ms: 1752570000000}, "timestamp=2025-07-15T09:00:00.000Z"},
+		{HistoryAnchor{Ms: 1752570000000, MsgID: "abc"}, "timestamp=2025-07-15T09:00:00.000Z"},
+		{HistoryAnchor{Ms: pinned}, "timestamp=2016-12-31T23:59:59.999Z"},
+		{HistoryAnchor{Ms: pinned, Leap: true, LeapMilli: 419}, "timestamp=2016-12-31T23:59:60.419Z"},
+		{HistoryAnchor{Ms: pinned, Leap: true}, "timestamp=2016-12-31T23:59:60.000Z"},
+		// Nonsense is not turned into a selector: the stored time is used.
+		{HistoryAnchor{Ms: 1752570000000, Leap: true, LeapMilli: 419}, "timestamp=2025-07-15T09:00:00.000Z"},
+		{HistoryAnchor{Ms: pinned, Leap: true, LeapMilli: 1000}, "timestamp=2016-12-31T23:59:59.999Z"},
+		{HistoryAnchor{Ms: pinned, Leap: true, LeapMilli: -1}, "timestamp=2016-12-31T23:59:59.999Z"},
+	} {
+		if got := tc.a.timestamp(); got != tc.want {
+			t.Errorf("%+v: %q, want %q", tc.a, got, tc.want)
+		}
 	}
 }

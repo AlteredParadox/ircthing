@@ -792,7 +792,7 @@ func TestManagerRequestsChatHistory(t *testing.T) {
 
 	// With a msgid and MSGREFTYPES support, the precise selector wins
 	// (a timestamp selector loses same-millisecond messages).
-	m.RequestChatHistory("#go", since, "abc123")
+	m.RequestChatHistory("#go", HistoryAnchor{Ms: since, MsgID: "abc123"})
 	got := s.readCmd("CHATHISTORY")
 	if got.Param(0) != "AFTER" || got.Param(1) != "#go" ||
 		got.Param(2) != "msgid=abc123" || got.Param(3) != "50" {
@@ -800,11 +800,28 @@ func TestManagerRequestsChatHistory(t *testing.T) {
 	}
 
 	// Without a msgid the timestamp selector is used.
-	m.RequestChatHistory("#go", since, "")
+	m.RequestChatHistory("#go", HistoryAnchor{Ms: since})
 	got = s.readCmd("CHATHISTORY")
 	wantTS := time.UnixMilli(since).UTC().Format("2006-01-02T15:04:05.000Z")
 	if got.Param(2) != "timestamp="+wantTS {
 		t.Fatalf("wire = %q", got.String())
+	}
+
+	// A message from a leap second: paged from by its own time, in both
+	// directions — unless it has a msgid, which is still the exact cursor.
+	leap := HistoryAnchor{Ms: time.Date(2016, 12, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli(), Leap: true, LeapMilli: 419}
+	m.RequestChatHistory("#go", leap)
+	if got = s.readCmd("CHATHISTORY"); got.Param(0) != "AFTER" || got.Param(2) != "timestamp=2016-12-31T23:59:60.419Z" {
+		t.Fatalf("leap second, AFTER: wire = %q", got.String())
+	}
+	m.RequestHistoryBefore("#go", leap)
+	if got = s.readCmd("CHATHISTORY"); got.Param(0) != "BEFORE" || got.Param(2) != "timestamp=2016-12-31T23:59:60.419Z" {
+		t.Fatalf("leap second, BEFORE: wire = %q", got.String())
+	}
+	leap.MsgID = "abc123"
+	m.RequestChatHistory("#go", leap)
+	if got = s.readCmd("CHATHISTORY"); got.Param(2) != "msgid=abc123" {
+		t.Fatalf("leap second with a msgid: wire = %q", got.String())
 	}
 }
 
@@ -836,7 +853,7 @@ func TestManagerChatHistoryMsgidWithoutMsgRefTypes(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	m.RequestChatHistory("#go", int64(1752570000000), "abc123")
+	m.RequestChatHistory("#go", HistoryAnchor{Ms: 1752570000000, MsgID: "abc123"})
 	got := s.readCmd("CHATHISTORY")
 	if got.Param(2) != "msgid=abc123" {
 		t.Fatalf("absent MSGREFTYPES should still use msgid selector; wire = %q", got.String())
@@ -854,7 +871,7 @@ func TestManagerChatHistoryWithoutCapIsNoop(t *testing.T) {
 	s.register("AlteredParadox") // no chathistory in LS
 	waitState(t, m, StateRegistered)
 
-	m.RequestChatHistory("#go", 1000, "x")
+	m.RequestChatHistory("#go", HistoryAnchor{Ms: 1000, MsgID: "x"})
 	// A marker message must be the next thing on the wire.
 	if err := m.Send(newMsg("PRIVMSG", "#go", "marker")); err != nil {
 		t.Fatal(err)

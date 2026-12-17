@@ -929,18 +929,20 @@ func chunkTargets(targets []string, n int) [][]string {
 // call, clamped to the CHATHISTORY ISUPPORT limit; the hub keeps paging
 // while replay batches come back full (paginated backfill).
 //
+// The resume point is the message to page from (HistoryAnchor).
+//
 // It reports whether the request was queued, as do the other CHATHISTORY
 // requests below: the hub pairs each reply batch with the request that
 // caused it, so it must not count one that never left.
-func (m *Manager) RequestChatHistory(target string, sinceMs int64, msgid string) bool {
-	return m.requestHistory("AFTER", target, m.historySelector("AFTER", target, sinceMs, msgid))
+func (m *Manager) RequestChatHistory(target string, since HistoryAnchor) bool {
+	return m.requestHistory("AFTER", target, m.historySelector("AFTER", target, since))
 }
 
 // RequestHistoryBefore asks for the page of messages in target OLDER than
 // the given point (CHATHISTORY BEFORE): paging back past what the local
 // store holds, on the user's request.
-func (m *Manager) RequestHistoryBefore(target string, beforeMs int64, msgid string) bool {
-	return m.requestHistory("BEFORE", target, m.historySelector("BEFORE", target, beforeMs, msgid))
+func (m *Manager) RequestHistoryBefore(target string, before HistoryAnchor) bool {
+	return m.requestHistory("BEFORE", target, m.historySelector("BEFORE", target, before))
 }
 
 // RequestHistoryLatest asks for the most recent page of target
@@ -966,9 +968,43 @@ func historyTimestamp(ms int64) string {
 	return "timestamp=" + time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
+// HistoryAnchor is the message a CHATHISTORY request pages from: the newest
+// one held (AFTER) or the oldest (BEFORE).
+type HistoryAnchor struct {
+	Ms    int64  // its time, Unix milliseconds
+	MsgID string // its msgid; "" when it has none
+	// Leap marks a message stamped inside a leap second ("…T23:59:60.419Z",
+	// the form the server-time specification itself shows). Unix time has
+	// no such instant, so Ms holds the last millisecond BEFORE the leap
+	// second — which is how the message is stored — and LeapMilli the
+	// milliseconds within it.
+	Leap      bool
+	LeapMilli int
+}
+
+// timestamp is the anchor as a "timestamp=" selector. For a leap-second
+// message it names the leap second itself: the stored time sits before it,
+// and as an AFTER selector that would have the server send the whole leap
+// second again — once more on every resume, and without msgids nothing
+// tells the repeats from new messages; a full page of them could not be
+// paged past at all. As a BEFORE selector it would skip the earlier part of
+// that second instead.
+//
+// The chathistory specification (fetched 2026-12-17) gives the format as
+// "timestamp=YYYY-MM-DDThh:mm:ss.sssZ, as in the server-time extension" and
+// says nothing about leap seconds itself; a server that stamps :60 on its
+// messages is taken to accept the same in a selector. The string is
+// formatted here from numbers, never echoed from the server's tag.
+func (a HistoryAnchor) timestamp() string {
+	if t := time.UnixMilli(a.Ms).UTC(); a.Leap && t.Second() == 59 && a.LeapMilli >= 0 && a.LeapMilli <= 999 {
+		return "timestamp=" + t.Format("2006-01-02T15:04:") + fmt.Sprintf("60.%03dZ", a.LeapMilli)
+	}
+	return historyTimestamp(a.Ms)
+}
+
 // historySelector builds the reference parameter of a CHATHISTORY request.
-func (m *Manager) historySelector(sub, target string, ms int64, msgid string) string {
-	sel := historyTimestamp(ms)
+func (m *Manager) historySelector(sub, target string, a HistoryAnchor) string {
+	sel, msgid := a.timestamp(), a.MsgID
 	if msgid != "" {
 		// Per the chathistory spec, a MISSING MSGREFTYPES means the server supports
 		// both timestamp and msgid; only an explicit list that omits msgid rules it
