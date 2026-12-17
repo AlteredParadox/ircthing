@@ -103,6 +103,14 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 		setRegisteringState(on);
 	};
 	useEscape(() => !registeringRef.current && onClose());
+	// The offer comes and goes with the IRC connection, but an open dialog
+	// must not: someone fetching a verification code from their mail would
+	// lose the pending account, password and step to a reconnect. While the
+	// dialog is open it keeps the last offer it had; a request made while
+	// the connection is down simply fails and can be repeated.
+	const lastOffer = useRef(registration);
+	if (registration) lastOffer.current = registration;
+	const offer = registration || lastOffer.current;
 	// A registered account goes into the SASL fields; saving is still the
 	// user's step. A mechanism that takes no password switches to automatic.
 	function adoptAccount({ account, password }) {
@@ -346,10 +354,10 @@ export function NetworkForm({ initial, oldName, error, busy, onSave, onDelete, o
 				</div>
 			</form>
 		</div>
-		{registering && registration && (
+		{registering && offer && (
 			<RegisterDialog
-				network={oldName} nick={registration.nick} info={registration.info}
-				event={registration.event} request={registration.request}
+				network={oldName} nick={offer.nick} info={offer.info}
+				event={registration?.event} request={offer.request}
 				onRegistered={adoptAccount} onClose={() => setRegistering(false)}
 			/>
 		)}

@@ -189,6 +189,9 @@ type Hub struct {
 	procs           map[string]*netProc                  // running network lifecycles
 	recoveryRows    map[string]int64                     // synthetic stopped label -> invalid DB rowid
 	sessions        map[*Session]struct{}
+	// regPending is, per network, the session awaiting a REGISTER/VERIFY
+	// answer (accountreg.go). Guarded by mu.
+	regPending map[string]pendingRegistration
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
@@ -276,6 +279,7 @@ func newHub(st *store.Store) *Hub {
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
+		regPending:        make(map[string]pendingRegistration),
 		sessionQueueBytes: defaultSessionQueueBytes,
 		hubQueueBytes:     defaultHubQueueBytes,
 		largeResponseSem:  make(chan struct{}, 4),

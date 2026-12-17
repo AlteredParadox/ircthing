@@ -49,3 +49,18 @@ export function registrationStep(state, ev) {
 	}
 	return state;
 }
+
+// REGISTRATION_WAIT_MS is how long the dialog waits for the server's answer
+// (the hub holds the network's registration slot for 60 s).
+export const REGISTRATION_WAIT_MS = 45000;
+
+// registrationTimeout is what the dialog falls back to when no answer came:
+// the step it was on, with an explanation. Not waiting: unchanged.
+export function registrationTimeout(state) {
+	if (state.phase !== "sending" && state.phase !== "verifying") return state;
+	return {
+		phase: state.phase === "verifying" ? "verify" : "form",
+		note: state.note,
+		error: "No answer from the server. It may still have gone through — check the server buffer before trying again.",
+	};
+}

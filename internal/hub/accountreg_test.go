@@ -18,6 +18,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -144,11 +145,20 @@ func TestRegisterNeedsTheCapability(t *testing.T) {
 	}
 }
 
-// The server's answers reach clients as account_registration pushes — and a
-// FAIL is still shown as a server-buffer line as well.
-func TestRegistrationAnswersAreRelayed(t *testing.T) {
-	_, _, s, feed := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
-	for _, tc := range []struct {
+// The server's answer goes to the session that asked, and only to it; a
+// FAIL is still shown as a server-buffer line to everyone. Only one request
+// may be outstanding per network: the answers do not say who asked.
+func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
+	h, _, s, feed := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	other := h.NewSession()
+	defer other.Close()
+	ctx := context.Background()
+	ask := func(seq int64) {
+		t.Helper()
+		s.Handle(ctx, request(t, "register_account", seq, RegisterAccountReq{Network: "libera", Password: "hunter2"}))
+		recv(t, s, "ok", "server_info")
+	}
+	for i, tc := range []struct {
 		line string
 		want AccountRegistrationData
 	}{
@@ -165,21 +175,46 @@ func TestRegistrationAnswersAreRelayed(t *testing.T) {
 		{":srv FAIL REGISTER TEMPORARILY_UNAVAILABLE :Try again later",
 			AccountRegistrationData{Network: "libera", Step: "register", Result: "failed", Code: "TEMPORARILY_UNAVAILABLE", Message: "Try again later"}},
 	} {
+		ask(int64(100 + i))
 		feed(tc.line)
 		if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got != tc.want {
 			t.Errorf("%s:\n got %+v\nwant %+v", tc.line, got, tc.want)
 		}
 	}
-	// Nothing else is taken for an answer.
-	for _, line := range []string{
-		":srv FAIL JOIN CHANNEL_RENAMED #a #b :moved",
-		":srv REGISTER SOMETHING_ELSE tester :?",
-		":srv REGISTER",
-	} {
-		feed(line)
+
+	// While one session waits, another's request is refused rather than
+	// left to take the first answer for its own.
+	ask(200)
+	other.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
+	if e := decode[ErrorData](t, recv(t, other, "error", "server_info")); e.Code != "busy" {
+		t.Fatalf("second session's request: %+v, want busy", e)
 	}
-	feed(":srv REGISTER SUCCESS last :done")
-	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got.Account != "last" {
-		t.Fatalf("an unrelated line was relayed as %+v", got)
+	feed(":srv REGISTER SUCCESS tester :done")
+	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got.Result != "success" {
+		t.Fatalf("the requester's answer: %+v", got)
 	}
+
+	// The other session never saw an answer; and one nobody is waiting for
+	// is not delivered to anyone.
+	feed(":srv REGISTER SUCCESS stray :nobody asked")
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #a #b :moved") // not an answer at all
+	for {
+		select {
+		case queued := <-other.Outbound():
+			var env Envelope
+			if err := json.Unmarshal(queued.Data, &env); err != nil {
+				t.Fatal(err)
+			}
+			queued.Release()
+			if env.Type == "account_registration" {
+				t.Fatal("a session that did not ask received a registration answer")
+			}
+			continue
+		case <-time.After(100 * time.Millisecond):
+		}
+		break
+	}
+	// Once answered, the slot is free again.
+	other.Handle(ctx, request(t, "register_account", 2, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
+	recv(t, other, "ok", "server_info")
 }

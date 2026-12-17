@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { registrationProblem, registrationStep } from "../src/accountreg.js";
+import { registrationProblem, registrationStep, registrationTimeout } from "../src/accountreg.js";
 
 test("registrationProblem applies what the capability says", () => {
 	const ok = { account: "me", email: "", password: "hunter2" };
@@ -53,4 +53,15 @@ test("registrationStep follows the server's answers", () => {
 	is(registrationStep(idle, { result: "success", message: "x" }), idle);
 	is(registrationStep(verify, { result: "failed", code: "X", message: "x" }), verify);
 	is(registrationStep(sending, { result: "something-new" }), sending);
+});
+
+test("registrationTimeout returns to the step that was waiting", () => {
+	const t = registrationTimeout({ phase: "sending", note: "", error: "" });
+	is(t.phase, "form");
+	is(/No answer/.test(t.error), true);
+	const v = registrationTimeout({ phase: "verifying", note: "Check your mail", error: "" });
+	is(v.phase, "verify");
+	is(v.note, "Check your mail");
+	const idle = { phase: "verify", note: "x", error: "" };
+	is(registrationTimeout(idle), idle);
 });
