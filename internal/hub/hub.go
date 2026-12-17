@@ -148,7 +148,6 @@ type Hub struct {
 	states            map[string]string          // last known connection state per network
 	presence          map[string]map[string]bool // network -> monitored nick -> online (MONITOR)
 	motdWanted        map[string][]string        // queued explicit /motd targets per network ("" = untargeted)
-	histSync          map[string]*histSync       // connection-scoped chathistory bookkeeping per network
 	procs             map[string]*netProc        // running network lifecycles
 	recoveryRows      map[string]int64           // synthetic stopped label -> invalid DB rowid
 	sessions          map[*Session]struct{}
@@ -221,7 +220,6 @@ func New(st *store.Store) *Hub {
 		states:            make(map[string]string),
 		presence:          make(map[string]map[string]bool),
 		motdWanted:        make(map[string][]string),
-		histSync:          make(map[string]*histSync),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -299,7 +297,6 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					// the Disconnected clears below are now a harmless backstop.
 					h.clearPresence(ev.Network)
 					h.clearMOTD(ev.Network)
-					h.clearHistSync(ev.Network)
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -1191,62 +1188,26 @@ type histBatch struct {
 	starTouched bool
 }
 
-// histSync is one network's connection-scoped chathistory bookkeeping,
-// reset on every new connection. Guarded by h.mu.
-type histSync struct {
-	// endTagSeen records that this server has sent draft/chathistory-end at
-	// least once on this connection. From then on the tag — not whether a
-	// page came back full — says whether more history follows (see
-	// moreHistory).
-	endTagSeen bool
-}
-
-func (h *Hub) clearHistSync(network string) {
-	h.mu.Lock()
-	delete(h.histSync, network)
-	h.mu.Unlock()
-}
-
-// noteHistEndTag records that the server uses draft/chathistory-end.
-func (h *Hub) noteHistEndTag(network string) {
-	h.mu.Lock()
-	hs := h.histSync[network]
-	if hs == nil {
-		hs = &histSync{}
-		h.histSync[network] = hs
-	}
-	hs.endTagSeen = true
-	h.mu.Unlock()
-}
-
-func (h *Hub) histEndTagSeen(network string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	hs := h.histSync[network]
-	return hs != nil && hs.endTagSeen
-}
-
 // moreHistory decides whether a finished replay batch may be followed by
 // more history. The spec (2026-05): servers "MAY return more or fewer
 // [messages than the limit] due to implementation constraints. The
 // draft/chathistory-end tag indicates whether more messages are available."
 //
 //   - The batch carried the tag: no.
-//   - This server is known to send the tag (seen earlier on this
-//     connection) and did not: yes, whatever the page size, as long as the
-//     page was not empty — a short page is then just a short page.
-//   - Otherwise the pre-tag heuristic: only a full page suggests more.
-//     Paging "until empty" instead would cost a tag-less server one extra
-//     request per target on every reconnect.
-func (h *Hub) moreHistory(network string, b *histBatch, pageSize int) bool {
-	switch {
-	case b.end:
-		return false
-	case h.histEndTagSeen(network):
-		return b.count > 0
-	default:
-		return b.count >= pageSize
-	}
+//   - It was empty: no — there is nothing to anchor a next request on, and
+//     nothing came back.
+//   - Otherwise yes, whatever its size. A short page is not the end: a
+//     server that sends the tag sends it on the LAST page only, so the
+//     absence of the tag on a short page is the one signal we get that more
+//     follows — and a server that never sends the tag at all may still cut a
+//     page short. Stopping on a short page leaves a gap nothing ever
+//     revisits (later resumes anchor on newer rows).
+//
+// The price is one extra request, answered by an empty batch, per target
+// that had anything new, on servers that do not send the tag. Paging stays
+// bounded by maxBackfillPages either way.
+func moreHistory(b *histBatch) bool {
+	return !b.end && b.count > 0
 }
 
 // maxBackfillPages bounds paginated backfill per target per connection:
@@ -1603,9 +1564,7 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 	ref := ev.Msg.Params[0]
 	switch {
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "chathistory":
-		if b := openHistoryBatch(ev, ref[1:], batches); b != nil && b.end {
-			h.noteHistEndTag(ev.Network)
-		}
+		openHistoryBatch(ev, ref[1:], batches)
 	case strings.HasPrefix(ref, "-"):
 		h.closeHistoryBatch(ctx, ev, c, clampBatchRef(ref[1:]), batches, pages)
 	}
@@ -1650,7 +1609,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if h.moreHistory(ev.Network, b, c.HistoryPageSize()) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
 		pages[key]++
 		c.RequestChatHistory(b.target, b.lastTS, b.lastID)
 	}
