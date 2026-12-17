@@ -2246,11 +2246,13 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	}
 	if renamedAway(in) {
 		// "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the channel we asked
-		// for goes by another name now. The old name leaves the rejoin list
-		// (the new one is remembered when our JOIN of it comes back, like
-		// any join). Kept, every reconnect would rejoin the old name and be
-		// redirected again — also after the user had left the channel.
-		m.forgetJoinIntent(in.Param(2))
+		// for goes by another name now. Its bookkeeping moves to the new
+		// name, exactly as for a RENAME we witness: the rejoin intent (so a
+		// reconnect asks for the name that exists, and leaving the channel
+		// under its new name is not undone by a rejoin of the old one) and
+		// the key the JOIN was attempted with (so the hub's redirected JOIN
+		// can carry it — see hub.followRename).
+		m.renameJoinIntent(in.Param(2), strings.Clone(in.Param(3)))
 	}
 	if err := m.trackJoinIntent(in); err != nil {
 		return affected, err
