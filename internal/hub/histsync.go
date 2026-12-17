@@ -272,12 +272,12 @@ func (h *Hub) claimHistoryFor(network, folded string) (histKind, string) {
 
 // claimHistoryOf pops the oldest outstanding request for a target whose
 // kind is one of kinds, leaving the others in place.
-func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (histKind, bool) {
+func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (kind histKind, to string, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	hs := h.histSync[network]
 	if hs == nil {
-		return 0, false
+		return 0, "", false
 	}
 	q := dropLostRequests(hs.pending[folded], time.Now())
 	for i, p := range q {
@@ -288,10 +288,10 @@ func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (histKind
 			} else {
 				hs.pending[folded] = q
 			}
-			return p.kind, true
+			return p.kind, p.to, true
 		}
 	}
-	return 0, false
+	return 0, "", false
 }
 
 // sendHistory records a request's kind and enqueues it as ONE step, so the
@@ -868,9 +868,15 @@ func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	default:
 		return
 	}
-	kind, ok := h.claimHistoryOf(ev.Network, c.Fold(target), kinds)
+	kind, to, ok := h.claimHistoryOf(ev.Network, c.Fold(target), kinds)
 	if !ok {
 		return
+	}
+	if to != "" {
+		// The channel was renamed after this request was sent, and the
+		// failure is about a name it no longer has. The request is over;
+		// nothing is concluded about the channel's history.
+		target, final = to, false
 	}
 	switch kind {
 	case histBefore:
