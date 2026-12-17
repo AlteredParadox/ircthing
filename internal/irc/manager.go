@@ -1061,6 +1061,11 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 				// stashing them would pin the whole (up to ~64 KiB) line in
 				// this connection-lifetime map even for a short known cap name.
 				m.pendingCapVals[strings.Clone(name)] = strings.Clone(value)
+			} else {
+				// A valueless announcement REPLACES whatever an earlier one
+				// staged (say, a mechanism list whose request was NAKed): the
+				// ACK must not publish a value the server no longer advertises.
+				delete(m.pendingCapVals, name)
 			}
 		}
 		m.updateCapValues(updated)
@@ -1080,8 +1085,12 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		}
 		return []*ircv4.Message{reqMsg}
 	case "NAK":
-		if slices.Contains(strings.Fields(list), "sasl") {
-			m.saslRequested = false
+		// The request is closed, and what it staged goes with it.
+		for _, name := range strings.Fields(list) {
+			delete(m.pendingCapVals, name)
+			if name == "sasl" {
+				m.saslRequested = false
+			}
 		}
 	case "ACK", "DEL":
 		isACK := strings.ToUpper(in.Params[1]) == "ACK"
