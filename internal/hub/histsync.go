@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -246,6 +247,30 @@ func (h *Hub) claimHistory(network, folded string) histKind {
 	return kind
 }
 
+// claimHistoryOf pops the oldest outstanding request for a target whose
+// kind is one of kinds, leaving the others in place.
+func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (histKind, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	hs := h.histSync[network]
+	if hs == nil {
+		return 0, false
+	}
+	q := dropLostRequests(hs.pending[folded], time.Now())
+	for i, p := range q {
+		if slices.Contains(kinds, p.kind) {
+			q = slices.Delete(slices.Clone(q), i, i+1)
+			if len(q) == 0 {
+				delete(hs.pending, folded)
+			} else {
+				hs.pending[folded] = q
+			}
+			return p.kind, true
+		}
+	}
+	return 0, false
+}
+
 // sendHistory records a request's kind and enqueues it as ONE step, so the
 // FIFO order is the wire order whichever goroutine sends. It reports whether
 // the request went out; if not, nothing stays recorded.
@@ -401,22 +426,24 @@ func (h *Hub) notePurged(ctx context.Context, network, folded string, ms int64) 
 	h.mu.Unlock()
 }
 
-// prunePurged drops cutoffs the watermark has passed: those conversations
-// lie outside every later window, so there is nothing left to guard, and
-// one that has new activity is no longer dismissed.
-func (h *Hub) prunePurged(ctx context.Context, network string, watermark int64, reopened []string) {
+// prunePurged drops the cutoffs of conversations that were re-opened this
+// round (fetched again from their cutoff: the buffer exists once more, so
+// the cutoff has done its job). A cutoff is NOT dropped just because the
+// discovery watermark has moved past it: the watermark only keeps old
+// TARGETS entries out, and when that correspondent writes again the
+// conversation is listed anew — without its cutoff it would be fetched with
+// LATEST and the purged messages would come back. The set is bounded by
+// maxPurgeCutoffs instead (savePurged, oldest out first).
+func (h *Hub) prunePurged(ctx context.Context, network string, reopened []string) {
+	if len(reopened) == 0 {
+		return
+	}
 	h.histSendMu.Lock()
 	defer h.histSendMu.Unlock()
 	cutoffs := h.loadPurged(ctx, network)
 	changed := false
 	for _, k := range reopened {
 		if _, ok := cutoffs[k]; ok {
-			delete(cutoffs, k)
-			changed = true
-		}
-	}
-	for k, v := range cutoffs {
-		if v <= watermark {
 			delete(cutoffs, k)
 			changed = true
 		}
@@ -630,7 +657,7 @@ func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
 		until = round.minOpen - 1
 	}
 	h.raiseTargetsWatermark(ctx, c.Name(), until)
-	h.prunePurged(ctx, c.Name(), h.targetsWatermark(ctx, c.Name()), round.reopened)
+	h.prunePurged(ctx, c.Name(), round.reopened)
 }
 
 // upstreamOlder reports, for a buffer whose LOCAL history is exhausted,
@@ -762,7 +789,27 @@ func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	if target == "" {
 		return
 	}
-	switch h.claimHistory(ev.Network, c.Fold(target)) {
+	// The FAIL names the subcommand it answers: take the oldest pending
+	// request OF THAT KIND, not simply the oldest. With a BEFORE whose reply
+	// went missing still queued, a failed AFTER would otherwise finish the
+	// BEFORE and stay pending itself. A failure matching nothing we are
+	// waiting for is left alone.
+	var kinds []histKind
+	switch ev.Msg.Param(2) {
+	case "BEFORE":
+		kinds = []histKind{histBefore}
+	case "AFTER":
+		kinds = []histKind{histAfter, histReopen}
+	case "LATEST":
+		kinds = []histKind{histLatest, histDiscover}
+	default:
+		return
+	}
+	kind, ok := h.claimHistoryOf(ev.Network, c.Fold(target), kinds)
+	if !ok {
+		return
+	}
+	switch kind {
 	case histBefore:
 		h.finishBefore(ctx, c, target, 0, final)
 	case histDiscover, histReopen:
