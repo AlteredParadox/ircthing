@@ -91,9 +91,11 @@ export function Sidebar({ networks, buffers, activeKey, monitors, truncated, mem
 									{...longPress(openMenu, pressFired, pressTimer)}
 								>
 									<span class={"dot " + stateDot(sec.state)} />
-									{/* Network icon (draft/ICON), only while the server's
-									    previews switch allows remote fetches at all. */}
-									{previews === true && sec.icon && <NetIcon url={sec.icon} net={sec.name} />}
+									{/* Network icon (draft/ICON): only while the server's
+									    previews switch allows remote fetches at all, and only
+									    for a registered connection — the URL is what THAT
+									    connection's server advertised. */}
+									{previews === true && sec.state === "registered" && sec.icon && <NetIcon url={sec.icon} net={sec.name} />}
 									<span class="net-name">{sec.name}</span>
 									{srvUnread && (
 										<span class={"badge" + (sec.server?.mention ? " mention" : "")}>

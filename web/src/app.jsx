@@ -1124,10 +1124,17 @@ export function App() {
 		});
 
 		on("state", (d) => {
-			// `nick` rides along only when our own nick just changed.
+			// `nick` rides along only when our own nick just changed. The
+			// icon belongs to one connection's ISUPPORT: it is discarded when
+			// that connection is gone, so it cannot reappear (or be fetched)
+			// before the next registration's buffer list supplies a fresh one.
 			setNetworks((n) => ({
 				...n,
-				[d.network]: { ...n[d.network], state: d.state, ...(d.nick ? { nick: d.nick } : {}) },
+				[d.network]: {
+					...n[d.network], state: d.state,
+					...(d.nick ? { nick: d.nick } : {}),
+					...(d.state === "registered" ? {} : { icon: "" }),
+				},
 			}));
 			// A (re)registered network's ISUPPORT (chantypes, nick) lands
 			// just after 001; refresh the buffer list once it settles.
