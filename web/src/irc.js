@@ -637,6 +637,26 @@ function parseComposerLine(input, buffer, chantypes) {
 	return parse ? parse(rest, buffer, chantypes, err) : err("unknown command /" + cmd);
 }
 
+// servicesTarget mirrors the hub's rule (internal/hub/services.go): a
+// message target that names a services bot — the "…Serv" family, with or
+// without "@server", and the "Q@…" / "X@…" forms.
+export function servicesTarget(target) {
+	const [name, server] = (target || "").toLowerCase().split("@");
+	if (!/^[a-z]/.test(name)) return false;
+	if (name.length >= 7 && name.endsWith("serv")) return true;
+	return !!server && (name === "q" || name === "x");
+}
+
+// sensitiveInput reports whether a composer line talks to services — where
+// passwords are typed ("/msg NickServ IDENTIFY …") — and so must not be
+// kept for Up/Down recall: plain text in a services query, or /msg, /query
+// or /notice addressed to one. The hub does not store such messages either.
+export function sensitiveInput(text, buffer) {
+	const m = /^\/(msg|query|notice)\s+(\S+)/i.exec(text || "");
+	if (m) return servicesTarget(m[2]);
+	return !!text && !text.startsWith("/") && servicesTarget(buffer);
+}
+
 // One parser per command, uniform (rest, buffer, chantypes, err)
 // signature; the table doubles as the COMMANDS completion source.
 const CMD_PARSERS = Object.assign(Object.create(null), {
