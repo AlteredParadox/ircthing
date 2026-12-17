@@ -2277,3 +2277,45 @@ func TestJoinKeyBookkeeping(t *testing.T) {
 		t.Fatalf("joined after PART = %v, want just #c", m.joined)
 	}
 }
+
+// A JOIN answered with "FAIL JOIN CHANNEL_RENAMED" (draft/channel-rename)
+// takes the old name off the rejoin list. Left there, every reconnect would
+// rejoin it and be redirected again — reopening the channel even after the
+// user had left it under its new name.
+func TestRedirectedJoinForgetsTheOldName(t *testing.T) {
+	m, err := NewManager(Config{Addr: "x:1", Nick: "AlteredParadox", AllowPlaintext: true, Channels: []string{"#old", "#keep"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.nick.Store("AlteredParadox")
+	noSend := func([]*ircv4.Message) error { return nil }
+	feed := func(line string) {
+		t.Helper()
+		if _, err := m.onLiveLine(ircv4.MustParseMessage(line), noSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #OLD #new :The channel has been renamed")
+	feed(":AlteredParadox!u@h JOIN #new") // the hub followed the redirect
+	rejoin := func() string {
+		var names []string
+		for _, msg := range m.rejoinList() {
+			names = append(names, msg.Param(0))
+		}
+		return strings.Join(names, " ")
+	}
+	if got := rejoin(); strings.Contains(got, "#old") || !strings.Contains(got, "#new") || !strings.Contains(got, "#keep") {
+		t.Fatalf("rejoin list after the redirect = %q, want #new and #keep without #old", got)
+	}
+	// The user leaves the renamed channel: a reconnect must not bring it back.
+	feed(":AlteredParadox!u@h PART #new")
+	if got := rejoin(); strings.Contains(got, "#old") || strings.Contains(got, "#new") {
+		t.Fatalf("rejoin list after leaving = %q, want neither name", got)
+	}
+	// Other failures touch nothing.
+	feed(":srv FAIL JOIN SOMETHING_ELSE #keep #x :no")
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #keep") // malformed
+	if got := rejoin(); !strings.Contains(got, "#keep") {
+		t.Fatalf("rejoin list = %q, want #keep untouched", got)
+	}
+}

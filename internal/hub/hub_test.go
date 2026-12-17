@@ -660,6 +660,7 @@ type fakeConn struct {
 	mlTags        []ircv4.Tags      // their tags, in step with multiline
 	monitored     []string          // last ReconcileMonitored desired list
 	monRejected   []string          // MonitorRejected
+	typesUnknown  bool              // ChanTypesKnown reports false (ISUPPORT not in yet)
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
@@ -672,6 +673,7 @@ func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
 
 func (f *fakeConn) IsChannel(target string) bool { return defaultIsChannel(target) }
+func (f *fakeConn) ChanTypesKnown() bool         { return !f.typesUnknown }
 func (f *fakeConn) ChanTypes() string            { return "#&" }
 func (f *fakeConn) AccountExtban() string        { return f.extban }
 func (f *fakeConn) ISupport(name string) string  { return f.isupport[name] }
