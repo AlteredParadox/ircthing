@@ -89,9 +89,19 @@ func TestManagerMultilineBatchIsContiguous(t *testing.T) {
 	}
 
 	// The lines were charged to the bucket all the same: the next message
-	// waits out the debt instead of following immediately.
+	// waits out the debt instead of following immediately — and a server
+	// PING during that wait is still answered at once, ahead of it.
 	if err := m.Send(newMsg("PRIVMSG", "#go", "after")); err != nil {
 		t.Fatal(err)
+	}
+	time.Sleep(interval / 2) // the writer is now waiting for the slot
+	pinged := time.Now()
+	s.send("PING :during-debt")
+	if pong := s.read(); pong.Command != "PONG" || pong.Trailing() != "during-debt" {
+		t.Fatalf("during the debt wait: %q, want the PONG before the waiting message", pong.String())
+	}
+	if d := time.Since(pinged); d > interval {
+		t.Fatalf("the PONG took %v while a message waited out the batch's debt", d)
 	}
 	if got := s.readCmd("PRIVMSG").Trailing(); got != "after" {
 		t.Fatalf("next message = %q", got)
@@ -101,9 +111,8 @@ func TestManagerMultilineBatchIsContiguous(t *testing.T) {
 	}
 }
 
-// writeBatchBody's exits, driven directly: it stops after the batch's own
-// close (leaving what follows queued), gives up cleanly on a queue that ran
-// dry, and reports a dead connection or a failed write.
+// writeBatchBody, driven directly. Success means the batch's own close was
+// written — never merely that the queue was empty for a moment.
 func TestWriteBatchBody(t *testing.T) {
 	newM := func() *Manager {
 		m, err := NewManager(Config{Addr: "irc.test:6667", Nick: "AlteredParadox", AllowPlaintext: true})
@@ -112,59 +121,117 @@ func TestWriteBatchBody(t *testing.T) {
 		}
 		return m
 	}
-	body := func(m *Manager, ref string, lines ...string) {
-		for _, l := range lines {
-			m.out <- &ircv4.Message{Tags: ircv4.Tags{"batch": ref}, Command: "PRIVMSG", Params: []string{"#go", l}}
-		}
+	line := func(ref, text string) *ircv4.Message {
+		return &ircv4.Message{Tags: ircv4.Tags{"batch": ref}, Command: "PRIVMSG", Params: []string{"#go", text}}
 	}
-	tb := newTokenBucket(1, time.Hour) // any wait would hang the test
-	var wrote []string
-	record := func(msg *ircv4.Message, throttle bool) bool {
-		if throttle {
-			t.Fatalf("%q was throttled inside a batch", msg.String())
+	tb := newTokenBucket(1, time.Hour) // a real wait here would hang the test
+	run := func(m *Manager, ctx context.Context, ref string, emit func(*ircv4.Message) bool) (ok bool, wrote []string, cause error) {
+		cctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		if emit == nil {
+			emit = func(msg *ircv4.Message) bool {
+				wrote = append(wrote, msg.Command+" "+msg.Params[len(msg.Params)-1])
+				return true
+			}
 		}
-		wrote = append(wrote, msg.Command+" "+msg.Params[len(msg.Params)-1])
-		return true
+		ok = m.writeBatchBody(cctx, cancel, ref, tb, emit)
+		return ok, wrote, context.Cause(cctx)
 	}
 
 	// Stops at its own close; another batch's close and later lines stay put.
 	m := newM()
-	body(m, "b1", "one", "two")
+	m.out <- line("b1", "one")
+	m.out <- line("b1", "two")
 	m.out <- newMsg("BATCH", "-other")
 	m.out <- newMsg("BATCH", "-b1")
 	m.out <- newMsg("PRIVMSG", "#go", "later")
-	if !m.writeBatchBody(context.Background(), "b1", tb, record) {
-		t.Fatal("complete batch reported a dead connection")
-	}
-	if got := strings.Join(wrote, "|"); got != "PRIVMSG one|PRIVMSG two|BATCH -other|BATCH -b1" {
-		t.Fatalf("wrote %q", got)
+	ok, wrote, _ := run(m, context.Background(), "b1", nil)
+	if !ok || strings.Join(wrote, "|") != "PRIVMSG one|PRIVMSG two|BATCH -other|BATCH -b1" {
+		t.Fatalf("ok=%v wrote %q", ok, wrote)
 	}
 	if len(m.out) != 1 {
 		t.Fatalf("%d messages left queued, want the one after the batch", len(m.out))
 	}
 
-	// A queue drained underneath us: nothing to wait for.
-	wrote = nil
+	// The writer outran the producer: the queue is empty for a moment, but
+	// the rest of the batch is on its way. It must be waited for, not taken
+	// as the end — or the next PONG would land inside the open batch.
 	m = newM()
-	body(m, "b2", "only")
-	if !m.writeBatchBody(context.Background(), "b2", tb, record) || len(wrote) != 1 {
-		t.Fatalf("truncated batch: wrote %v", wrote)
+	m.out <- line("b2", "first")
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		m.out <- line("b2", "late")
+		m.out <- newMsg("BATCH", "-b2")
+	}()
+	ok, wrote, _ = run(m, context.Background(), "b2", nil)
+	if !ok || strings.Join(wrote, "|") != "PRIVMSG first|PRIVMSG late|BATCH -b2" {
+		t.Fatalf("late producer: ok=%v wrote %q, want the whole batch through its close", ok, wrote)
+	}
+
+	// A batch whose close never comes cannot be finished: the connection is
+	// torn down (with a cause) rather than returned to normal traffic.
+	saved := batchStallTimeout
+	batchStallTimeout = 40 * time.Millisecond
+	defer func() { batchStallTimeout = saved }()
+	m = newM()
+	m.out <- line("b3", "only")
+	ok, wrote, cause := run(m, context.Background(), "b3", nil)
+	if ok || len(wrote) != 1 || cause == nil {
+		t.Fatalf("unfinished batch: ok=%v wrote=%v cause=%v, want failure with a cause", ok, wrote, cause)
 	}
 
 	// A canceled connection, and a failed write, end the writer.
 	m = newM()
-	body(m, "b3", "never")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	// The select may take either ready case; with nothing queued only the
-	// cancellation is ready.
-	<-m.out
-	if m.writeBatchBody(ctx, "b3", tb, record) {
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	cancelCtx()
+	if ok, _, _ := run(m, ctx, "b4", nil); ok {
 		t.Fatal("canceled context not reported")
 	}
 	m = newM()
-	body(m, "b4", "boom")
-	if m.writeBatchBody(context.Background(), "b4", tb, func(*ircv4.Message, bool) bool { return false }) {
+	m.out <- line("b5", "boom")
+	if ok, _, _ := run(m, context.Background(), "b5", func(*ircv4.Message) bool { return false }); ok {
 		t.Fatal("failed write not reported")
+	}
+}
+
+// waitSlot keeps the urgent lane served while a throttled message waits for
+// its slot. After a batch that wait is the whole accumulated debt — minutes
+// for a large one — and a server PING in that time must still be answered.
+func TestWaitSlotServesUrgentLines(t *testing.T) {
+	tb := newTokenBucket(1, 150*time.Millisecond)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		tb.reserve(now) // debt: the next slot is about half a second away
+	}
+	urgent := make(chan *ircv4.Message, 2)
+	urgent <- newMsg("PONG", "one")
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		urgent <- newMsg("PONG", "two")
+	}()
+	var wrote []string
+	var at []time.Duration
+	start := time.Now()
+	ok := waitSlot(context.Background(), tb, urgent, func(msg *ircv4.Message) bool {
+		wrote = append(wrote, msg.Params[0])
+		at = append(at, time.Since(start))
+		return true
+	})
+	waited := time.Since(start)
+	if !ok || strings.Join(wrote, ",") != "one,two" {
+		t.Fatalf("ok=%v wrote %v, want both PONGs written during the wait", ok, wrote)
+	}
+	if at[1] > 300*time.Millisecond || waited < 400*time.Millisecond {
+		t.Fatalf("second PONG at %v, slot after %v: the PONG must go out during the wait, not after it", at[1], waited)
+	}
+	// A dead connection, or a failed urgent write, ends the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if waitSlot(ctx, tb, urgent, func(*ircv4.Message) bool { return true }) {
+		t.Fatal("canceled context not reported")
+	}
+	urgent <- newMsg("PONG", "three")
+	if waitSlot(context.Background(), tb, urgent, func(*ircv4.Message) bool { return false }) {
+		t.Fatal("failed urgent write not reported")
 	}
 }

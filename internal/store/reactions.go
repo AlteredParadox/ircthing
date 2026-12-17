@@ -18,6 +18,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -40,9 +42,17 @@ const (
 	// may be appropriate"); 64 bytes fits any emoji sequence and a short
 	// word, and keeps a hostile value out of the table.
 	MaxReactionBytes = 64
-	// maxReactionsPerMessage bounds the rows one message can collect, so a
-	// flood of distinct reactions cannot grow a single message without limit.
+	// maxReactionsPerMessage bounds the LIVE reactions one message can show,
+	// and maxReactionRows the rows it can hold including withdrawn ones, so
+	// neither a flood of distinct reactions nor one of react/unreact pairs
+	// can grow a single message without limit. At the row bound the oldest
+	// tombstone makes room.
 	maxReactionsPerMessage = 64
+	maxReactionRows        = 128
+	// maxReactionSenderBytes bounds the reacting nick. Real NICKLEN is a
+	// few dozen bytes; a history page carries every sender of every
+	// reaction, so this is part of what keeps that page bounded.
+	maxReactionSenderBytes = 128
 )
 
 // ValidReaction reports whether value is acceptable as a reaction: non-empty
@@ -59,18 +69,31 @@ func ValidReaction(value string) bool {
 	return true
 }
 
-// SetReaction adds (add) or removes sender's reaction on the message with
-// the given msgid in a buffer. It reports whether anything changed, so the
-// caller only announces real changes: adding a reaction that is already
-// there, removing one that is not, reacting to a message the buffer does not
-// hold, or exceeding the per-message bound all return false.
+// SetReaction applies one react (add) or unreact event, stamped at, to the
+// message with the given msgid in a buffer, and reports whether what clients
+// SEE changed — so the caller only announces real changes.
+//
+// Events are ordered by their own time, not by arrival: the newest one for
+// a (message, sender, reaction) wins, and on a tie the withdrawal does. An
+// event older than what is recorded is ignored, which is what keeps a
+// reaction withdrawn live from being resurrected by an older "react" that
+// arrives afterwards in replayed or fetched history. For that a withdrawal
+// is recorded even when no reaction was known (a tombstone).
+//
+// Nothing changes, and false is returned, for: an invalid reaction or an
+// over-long sender, a message the buffer does not hold, an event older than
+// the recorded one, or a new reaction on a message already at its bound.
 func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender, reaction string, at time.Time, add bool) (bool, error) {
-	if msgid == "" || sender == "" || !ValidReaction(reaction) {
+	if msgid == "" || sender == "" || len(sender) > maxReactionSenderBytes || !ValidReaction(reaction) {
 		return false, nil
 	}
 	msgid = clampUTF8(msgid, maxStoredFieldBytes) // as append stored it
-	sender = strings.Clone(clampUTF8(sender, maxStoredFieldBytes))
-	reaction = strings.Clone(reaction)
+	sender, reaction = strings.Clone(sender), strings.Clone(reaction)
+	ts := at.UnixMilli()
+	removed := 0
+	if !add {
+		removed = 1
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -78,29 +101,59 @@ func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender,
 	if err != nil || bufID == 0 {
 		return false, err
 	}
-	if !add {
-		res, err := s.db.ExecContext(ctx,
-			`DELETE FROM reactions WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
-			bufID, msgid, sender, reaction)
+	var prevTS int64
+	var prevRemoved int
+	err = s.db.QueryRowContext(ctx,
+		`SELECT ts, removed FROM reactions WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
+		bufID, msgid, sender, reaction).Scan(&prevTS, &prevRemoved)
+	switch {
+	case err == nil:
+		// Known pair: the newer event wins; on a tie the withdrawal does.
+		if ts < prevTS || (ts == prevTS && add) {
+			return false, nil
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE reactions SET ts = ?, removed = ? WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
+			ts, removed, bufID, msgid, sender, reaction); err != nil {
+			return false, err
+		}
+		return (prevRemoved == 1) == add, nil // visible only if live <-> withdrawn flipped
+	case !errors.Is(err, sql.ErrNoRows):
+		return false, err
+	}
+
+	// A pair not seen before. The parent must be stored here, and the
+	// message must have room (a new live reaction under the live bound; any
+	// new row under the row bound, evicting the oldest tombstone if needed).
+	var parent, live, rows int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM messages WHERE buffer_id = ?1 AND msgid = ?2),
+		       (SELECT COUNT(*) FROM reactions WHERE buffer_id = ?1 AND msgid = ?2 AND removed = 0),
+		       (SELECT COUNT(*) FROM reactions WHERE buffer_id = ?1 AND msgid = ?2)`,
+		bufID, msgid).Scan(&parent, &live, &rows); err != nil {
+		return false, err
+	}
+	if parent == 0 || (add && live >= maxReactionsPerMessage) {
+		return false, nil
+	}
+	if rows >= maxReactionRows {
+		res, err := s.db.ExecContext(ctx, `
+			DELETE FROM reactions WHERE (buffer_id, msgid, sender, reaction) IN (
+				SELECT buffer_id, msgid, sender, reaction FROM reactions
+				WHERE buffer_id = ? AND msgid = ? AND removed = 1 ORDER BY ts LIMIT 1)`, bufID, msgid)
 		if err != nil {
 			return false, err
 		}
-		n, _ := res.RowsAffected()
-		return n > 0, nil
+		if n, _ := res.RowsAffected(); n == 0 {
+			return false, nil // all live: the row bound holds
+		}
 	}
-	// One statement: insert only when the parent is stored here and the
-	// message is under its bound. OR IGNORE makes a repeat a no-op.
-	res, err := s.db.ExecContext(ctx, `
-		INSERT OR IGNORE INTO reactions (buffer_id, msgid, sender, reaction, ts)
-		SELECT ?1, ?2, ?3, ?4, ?5
-		WHERE EXISTS (SELECT 1 FROM messages WHERE buffer_id = ?1 AND msgid = ?2)
-		  AND (SELECT COUNT(*) FROM reactions WHERE buffer_id = ?1 AND msgid = ?2) < ?6`,
-		bufID, msgid, sender, reaction, at.UnixMilli(), maxReactionsPerMessage)
-	if err != nil {
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO reactions (buffer_id, msgid, sender, reaction, ts, removed) VALUES (?, ?, ?, ?, ?, ?)`,
+		bufID, msgid, sender, reaction, ts, removed); err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return add, nil // a first-seen withdrawal is recorded but shows nothing
 }
 
 // maxReactionLookup bounds the msgids one ReactionsFor call resolves (a
@@ -132,7 +185,7 @@ func (s *Store) ReactionsFor(ctx context.Context, network, target string, msgids
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT msgid, reaction, sender FROM reactions
-		 WHERE buffer_id = ? AND msgid IN (?`+strings.Repeat(",?", len(msgids)-1)+`)
+		 WHERE buffer_id = ? AND removed = 0 AND msgid IN (?`+strings.Repeat(",?", len(msgids)-1)+`)
 		 ORDER BY ts, sender, reaction`, args...)
 	if err != nil {
 		return nil, err

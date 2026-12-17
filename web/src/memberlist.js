@@ -156,3 +156,10 @@ export function memberWindow(rows, scrollTop, viewH, rowH, headH, overscan = 10)
 	}
 	return { start, end, topPad, bottomPad: total - y };
 }
+
+// canModerate reports whether a member with this status prefix (the highest
+// one, as shown before the nick) may be offered moderation of other
+// people's messages: halfop and above. The server still decides.
+export function canModerate(prefix) {
+	return /[~&@%]/.test(prefix || "");
+}

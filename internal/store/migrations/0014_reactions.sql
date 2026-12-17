@@ -4,7 +4,14 @@
 -- A reaction is not a message: it arrives as a TAGMSG (or rides on a
 -- PRIVMSG) naming its parent by msgid, and can be withdrawn again. So it
 -- is state attached to a message rather than a row of scrollback — one row
--- per (buffer, parent msgid, sender, reaction), deleted by an unreact.
+-- per (buffer, parent msgid, sender, reaction).
+--
+-- A withdrawal does not delete the row: it marks it removed and stamps it
+-- with the withdrawal's time. The same events reach us again out of order
+-- — history replayed after a reconnect, or an older page fetched on
+-- request — and only the row's own timestamp can tell an older "react"
+-- from a newer "unreact". The newest event wins; a deleted row would have
+-- nothing to compare against and the reaction would come back.
 --
 -- The parent is referenced by msgid, not by messages.id: the same message
 -- can be stored more than once over its life (pruned, then fetched again
@@ -17,6 +24,7 @@ CREATE TABLE reactions (
     msgid     TEXT NOT NULL,    -- the parent message's msgid
     sender    TEXT NOT NULL,    -- reacting nick, as sent
     reaction  TEXT NOT NULL,    -- the tag value: an emoji or short text
-    ts        INTEGER NOT NULL, -- unix ms it was (first) seen
+    ts        INTEGER NOT NULL, -- unix ms of the newest react/unreact applied
+    removed   INTEGER NOT NULL DEFAULT 0, -- 1: withdrawn (a tombstone, never shown)
     PRIMARY KEY (buffer_id, msgid, sender, reaction)
 ) STRICT, WITHOUT ROWID;
