@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { REGISTRATION_WAIT_MS, registrationProblem, registrationStep, registrationTimeout } from "./accountreg.js";
+import { heldCredentials, REGISTRATION_WAIT_MS, registrationProblem, registrationStep, registrationTimeout } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
 // draft/account-registration (REGISTER, then VERIFY if the server asks for a
@@ -83,14 +83,21 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 		e.preventDefault();
 		if (phase === "form") {
 			if (problem) return setState((st) => ({ ...st, error: problem }));
-			submitted.current = { account: name, password };
-			setState({ phase: "sending", note: "", error: "", pending: "register" });
+			// The credentials are recorded only once the hub has ACCEPTED the
+			// request. A retry after a timeout is refused as busy while the
+			// first request is still owed its answer — and that answer must
+			// then install the password the server actually received, not
+			// the one typed into the refused retry.
+			const attempt = { account: name, password };
+			setState((st) => ({ phase: "sending", note: "", error: "", pending: st.pending || "register" }));
 			request("register_account", {
 				network,
 				account: info?.custom_name && name !== nick ? name : "",
 				email: email.trim(),
 				password,
-			}).catch(fail);
+			}).then(() => {
+				submitted.current = heldCredentials(submitted.current, attempt, true);
+			}, fail);
 		} else if (phase === "verify" && code.trim()) {
 			setState((st) => ({ ...st, phase: "verifying", error: "", pending: "verify" }));
 			request("verify_account", { network, account: registered || submitted.current.account || name, code: code.trim() }).catch(fail);

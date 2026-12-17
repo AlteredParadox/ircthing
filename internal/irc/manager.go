@@ -1816,9 +1816,10 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	rejoins := m.rejoinList()
 	internal := make(chan *ircv4.Message, 16+len(rejoins))
 	urgent := make(chan *ircv4.Message, 8)
+	optional := make(chan *ircv4.Message, optionalLane)
 	go func() {
 		defer close(writerDone)
-		m.writeLoop(ctx, cctx, cancel, conn, w, urgent, internal)
+		m.writeLoop(ctx, cctx, cancel, conn, w, urgent, internal, optional)
 	}()
 
 	send := func(msgs []*ircv4.Message) error {
@@ -1831,7 +1832,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 		}
 		return nil
 	}
-	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, addr: addr, secure: secure}
+	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, optional: optional, addr: addr, secure: secure}
 	m.liveSecure = secure
 
 	hs, err := m.register(ctx, lc)
@@ -1895,6 +1896,7 @@ type liveConn struct {
 	send     func([]*ircv4.Message) error
 	internal chan *ircv4.Message
 	urgent   chan *ircv4.Message // top-priority, unthrottled lane (PONG)
+	optional chan *ircv4.Message // lowest-priority, paced lane (see trySend)
 	addr     string
 	secure   bool
 }
@@ -1909,26 +1911,21 @@ func (lc *liveConn) sendUrgent(msg *ircv4.Message) {
 	}
 }
 
-// internalReserve is how many slots of the internal lane optional work
-// leaves free. The lane is shared with what the protocol REQUIRES of the
-// read loop — SASL re-authentication and its replies, CAP housekeeping —
-// which uses the blocking send; if optional requests could fill the lane
-// to the brim, those would wait for the paced writer after all, and the
-// reader with them.
-const internalReserve = 8
+// optionalLane is the capacity of the lane for optional work.
+const optionalLane = 32
 
-// trySend queues an OPTIONAL message (metadata housekeeping) on the internal
-// lane if that still leaves internalReserve slots free, and reports whether
-// it did. It never blocks — which is the point: the read loop may use it.
-// The blocking send waits for the paced writer, and a reader that waits
-// there is not reading the server's PING. Only the read loop queues on this
-// lane, so the room seen here cannot be taken by someone else meanwhile.
+// trySend queues an OPTIONAL message (metadata housekeeping) and reports
+// whether it could. It never blocks — the read loop uses it, and a reader
+// that waits for the paced writer is not reading the server's PING.
+//
+// Optional messages have a lane of their own, which the writer serves last:
+// after PONGs, after the protocol's own traffic on the internal lane, and
+// after what the user sends. So they can neither fill the lane that required
+// housekeeping (SASL re-authentication, CAP handling) queues on, nor — being
+// a steady trickle in a busy channel — keep a message or a PART waiting.
 func (lc *liveConn) trySend(msg *ircv4.Message) bool {
-	if cap(lc.internal)-len(lc.internal) <= internalReserve {
-		return false
-	}
 	select {
-	case lc.internal <- msg:
+	case lc.optional <- msg:
 		return true
 	default:
 		return false
@@ -2748,7 +2745,7 @@ func summarizeIRCLine(line string) string {
 // handshake/PONG traffic and user messages onto the socket through the
 // flood-protection token bucket. On write failure it cancels the
 // connection context with the error, which the read loop reports.
-func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCauseFunc, conn net.Conn, w *ircv4.Writer, urgent, internal <-chan *ircv4.Message) {
+func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCauseFunc, conn net.Conn, w *ircv4.Writer, urgent, internal, optional <-chan *ircv4.Message) {
 	tb := newTokenBucket(m.cfg.SendBurst, m.cfg.SendInterval)
 	// writeOne emits one message and returns false on a fatal error (the loop
 	// then exits). throttle applies the flood token bucket — NEVER to urgent
@@ -2791,7 +2788,7 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 	}
 	batchOpen := false
 	for {
-		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out)
+		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out, optional)
 		if !ok || !writeOne(out, throttle) {
 			break
 		}
@@ -2940,7 +2937,7 @@ func (m *Manager) sayQuit(parent, cctx context.Context, conn net.Conn, w *ircv4.
 // neither is overtaken by a queued user message. throttle is false only
 // for urgent messages (PONGs bypass the flood bucket); ok is false when
 // ctx ended.
-func nextOutbound(ctx context.Context, urgent, internal, out <-chan *ircv4.Message) (*ircv4.Message, bool, bool) {
+func nextOutbound(ctx context.Context, urgent, internal, out, optional <-chan *ircv4.Message) (*ircv4.Message, bool, bool) {
 	select {
 	case <-ctx.Done():
 		return nil, false, false
@@ -2965,6 +2962,23 @@ func nextOutbound(ctx context.Context, urgent, internal, out <-chan *ircv4.Messa
 	case msg := <-internal:
 		return msg, true, true
 	case msg := <-out:
+		return msg, true, true
+	default:
+	}
+	// Nothing else is waiting: only now is the optional lane considered
+	// (metadata housekeeping — see liveConn.trySend). It is paced like
+	// everything throttled, and BEHIND user traffic: a steady trickle of
+	// optional work must not hold up a message, a PART or a history request.
+	select {
+	case <-ctx.Done():
+		return nil, false, false
+	case msg := <-urgent:
+		return msg, false, true
+	case msg := <-internal:
+		return msg, true, true
+	case msg := <-out:
+		return msg, true, true
+	case msg := <-optional:
 		return msg, true, true
 	}
 }

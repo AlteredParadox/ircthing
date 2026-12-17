@@ -317,6 +317,11 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 	defer func() {
 		h.mu.Lock()
 		delete(h.networks, name)
+		// This connection object is going away (the network was stopped, or
+		// saved and so replaced by a new manager — whose generations start
+		// over): whatever registration was pending on it will not be
+		// answered, and must not keep the slot from its successor.
+		delete(h.regPending, name)
 		h.mu.Unlock()
 	}()
 

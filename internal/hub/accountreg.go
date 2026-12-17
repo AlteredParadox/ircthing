@@ -203,14 +203,29 @@ func (h *Hub) claimRegistration(network string, p pendingRegistration) uint64 {
 }
 
 // sentRegistration records the connection generation a reservation's
-// command was queued on.
-func (h *Hub) sentRegistration(network string, id, gen uint64) {
+// command was queued on — unless that connection is no longer the current
+// one, in which case the reservation is released and false returned: its
+// answer will not come. The comparison and the stamp are ONE step under the
+// lock that clearRegistration takes. Done separately, a reconnect handled in
+// between would find the reservation unstamped and leave it, and the stale
+// generation stamped afterwards would hold the slot on the new connection.
+// (current is read inside the lock: the generation has already gone up when
+// a new attempt is announced, so either this sees the new number, or the
+// announcement's clear runs after the stamp and removes it.)
+func (h *Hub) sentRegistration(network string, id, gen uint64, current func() uint64) bool {
 	h.mu.Lock()
-	if p, ok := h.regPending[network]; ok && p.id == id {
-		p.gen = gen
-		h.regPending[network] = p
+	defer h.mu.Unlock()
+	p, ok := h.regPending[network]
+	if !ok || p.id != id {
+		return false // released meanwhile (the network was stopped)
 	}
-	h.mu.Unlock()
+	if current() != gen {
+		delete(h.regPending, network)
+		return false
+	}
+	p.gen = gen
+	h.regPending[network] = p
+	return true
 }
 
 // releaseRegistration frees the slot if reservation id still holds it.
@@ -260,15 +275,12 @@ func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
 		s.push(errEnvelope(seq, "send_failed", "could not send the request to the server; try again"))
 		return
 	}
-	if c.ConnGeneration() != gen {
-		// Queued on a connection that is already being replaced: its answer
-		// will not come, and the announcement that would clear the slot may
-		// have been handled before we could say which connection this was.
-		s.hub.releaseRegistration(c.Name(), id)
+	if !s.hub.sentRegistration(c.Name(), id, gen, c.ConnGeneration) {
+		// Queued on a connection that is already being replaced (or gone):
+		// its answer will not come.
 		s.push(errEnvelope(seq, "send_failed", "the connection dropped as the request was sent; try again once it is back"))
 		return
 	}
-	s.hub.sentRegistration(c.Name(), id, gen)
 	s.push(envelope("ok", seq, nil))
 }
 

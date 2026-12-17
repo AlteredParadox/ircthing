@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { registrationProblem, registrationStep, registrationTimeout } from "../src/accountreg.js";
+import { heldCredentials, registrationProblem, registrationStep, registrationTimeout } from "../src/accountreg.js";
 
 test("registrationProblem applies what the capability says", () => {
 	const ok = { account: "me", email: "", password: "hunter2" };
@@ -78,4 +78,19 @@ test("an answer that comes after the dialog stopped waiting still completes the 
 	is(v.note, "Check your mail");
 	const idle = { phase: "verify", note: "x", error: "", pending: "" };
 	is(registrationTimeout(idle), idle);
+});
+
+// Timeout, an edited retry refused as busy, then the ORIGINAL request's
+// success: the dialog finishes with the credentials the server received.
+test("a refused retry does not replace the credentials of the accepted request", () => {
+	const first = { account: "me", password: "first-pw" };
+	let held = heldCredentials({ account: "", password: "" }, first, true); // accepted
+	let state = registrationTimeout({ phase: "sending", note: "", error: "", pending: "register" });
+	// The user edits the password and submits again; the hub answers busy.
+	held = heldCredentials(held, { account: "me", password: "edited-pw" }, false);
+	eq(held, first);
+	// The first request's answer arrives and completes the exchange.
+	state = registrationStep(state, { step: "register", result: "success", message: "ok" });
+	is(state.phase, "done");
+	is(held.password, "first-pw");
 });
