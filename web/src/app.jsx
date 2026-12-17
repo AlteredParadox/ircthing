@@ -471,6 +471,7 @@ export function App() {
 	const [rightOpen, setRightOpen] = useState(() => globalThis.innerWidth >= 1000);
 	const [chanInfo, setChanInfo] = useState(null);
 	const [chanTick, setChanTick] = useState(0);
+	const [renamed, setRenamed] = useState(null); // latest buffer rename, as { from, to } keys
 	const [cmdError, setCmdError] = useState("");
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -1210,6 +1211,9 @@ export function App() {
 		// rename if that buffer was the one showing.
 		on("buffer_renamed", (d) => {
 			const wasActive = activeKeyRef.current === bufKey(d.network, d.from);
+			// Composer state kept by buffer key (draft, selected reply) moves
+			// with the buffer — see Chat.
+			setRenamed({ from: bufKey(d.network, d.from), to: bufKey(d.network, d.to) });
 			forgetBuffer(d.network, d.from);
 			// The destination may already be loaded here (a buffer of that
 			// name existed and the two were merged): its cached history is
@@ -2577,6 +2581,7 @@ export function App() {
 				{activeBuf ? (
 					<Chat
 						buf={activeBuf} msgs={msgs[activeKey]} selfNick={selfNick} theme={theme}
+						renamed={renamed}
 						nickColors={prefs.nickColors}
 						tailNav={tailNav}
 						connected={connected && netState === "registered"}
