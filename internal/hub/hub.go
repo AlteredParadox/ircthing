@@ -523,6 +523,14 @@ func (h *Hub) onServerFailure(ctx context.Context, c Conn, ev irc.Event) {
 func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bool {
 	switch ev.Msg.Command {
 	case "FAIL", "WARN", "NOTE":
+		// Standard replies about METADATA answer requests the connection
+		// makes on its own (subscription, syncs — see irc/metadata.go), never
+		// something the user typed: "FAIL METADATA INVALID_TARGET <nick>"
+		// for a sync of someone who left again a moment after joining is
+		// routine, and would fill the server buffer in any busy channel.
+		if ev.Msg.Param(0) == "METADATA" {
+			return true
+		}
 		if ev.Msg.Command == "FAIL" {
 			h.onServerFailure(ctx, c, ev)
 			h.relayRegistration(ev) // FAIL REGISTER / FAIL VERIFY: also to the dialog

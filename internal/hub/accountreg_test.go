@@ -249,3 +249,15 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 	other.Handle(ctx, request(t, "register_account", 2, RegisterAccountReq{Network: "libera", Password: "other-pw"}))
 	recv(t, other, "ok", "server_info")
 }
+
+// Standard replies about METADATA answer the connection's own requests and
+// are not shown: a sync of someone who has already left fails routinely.
+func TestMetadataFailuresAreNotShown(t *testing.T) {
+	_, _, s, feed := regHarness(t, map[string]bool{}, "")
+	feed(":srv FAIL METADATA INVALID_TARGET churnpal :Invalid metadata target")
+	feed(":srv WARN METADATA SOMETHING x :whatever")
+	feed(":srv FAIL JOIN SOMETHING #x :shown")
+	if got := decode[ServerInfoData](t, recv(t, s, "server_info")).Text; !strings.Contains(got, "JOIN") {
+		t.Fatalf("server_info = %q: a METADATA reply was shown, or the JOIN failure was not", got)
+	}
+}
