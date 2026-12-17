@@ -19,6 +19,7 @@ package irc
 import (
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	ircv4 "gopkg.in/irc.v4"
@@ -43,6 +44,12 @@ import (
 // which is the registration exchange minus CAP END. handleCapNotify issues
 // the REQ and, on the ACK, calls beginReauth; the server's AUTHENTICATE
 // lines and result numerics then come through handleReauthLine.
+//
+// The exchange only ever starts on the ACK of a CAP REQ :sasl we sent on
+// this connection (saslRequested): the server cannot start one by ACKing a
+// capability nobody asked for. An announcement that arrives inside
+// reauthMinInterval is not lost — it may be the only one — but deferred and
+// answered when the interval has passed.
 //
 // One attempt per announcement, never a retry loop: the spec's own example
 // shows a server disconnecting a client for repeated failed re-auths. A
@@ -81,6 +88,50 @@ func (m *Manager) reauthAllowed() bool {
 		return false
 	}
 	return m.lastReauth.IsZero() || time.Since(m.lastReauth) >= reauthMinInterval
+}
+
+// deferReauth remembers a CAP NEW :sasl that arrived inside the re-auth
+// interval, with the mechanism list it advertised. Only the interval may
+// defer: without SASL configured or on a cleartext connection there is
+// nothing to come back to.
+func (m *Manager) deferReauth(mechs string) {
+	if m.cfg.SASL == nil || !m.liveSecure {
+		return
+	}
+	m.reauthDeferred = true
+	if mechs != "" {
+		m.pendingCapVals["sasl"] = strings.Clone(mechs)
+	} else {
+		delete(m.pendingCapVals, "sasl")
+	}
+}
+
+// retryDeferredReauth answers a deferred CAP NEW :sasl with the CAP REQ it
+// was owed, once the interval allows. It returns nothing while the interval
+// still runs, and drops the deferral if sasl got enabled or requested some
+// other way in the meantime.
+func (m *Manager) retryDeferredReauth() []*ircv4.Message {
+	if !m.reauthDeferred {
+		return nil
+	}
+	if m.CapEnabled("sasl") || m.saslRequested {
+		m.reauthDeferred = false
+		return nil
+	}
+	if !m.reauthAllowed() {
+		return nil
+	}
+	m.reauthDeferred = false
+	m.saslRequested = true
+	return []*ircv4.Message{newMsg("CAP", "REQ", "sasl")}
+}
+
+// forgetReauth drops every trace of a re-authentication: sasl was
+// withdrawn, so nothing is in flight, requested or deferred any more.
+func (m *Manager) forgetReauth() {
+	m.reauth = nil
+	m.saslRequested = false
+	m.reauthDeferred = false
 }
 
 // beginReauth starts the exchange once the server has ACKed sasl: it picks
