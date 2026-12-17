@@ -17,6 +17,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
 import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
+import { applyReactionLog, rememberReaction } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -293,7 +294,7 @@ function applyRedaction(m, key, d) {
 // mergeHistoryPage installs a fetched page, keeping events that streamed
 // in while the fetch was in flight (the page is authoritative for what
 // it covers).
-function mergeHistoryPage(m, key, page, tombstones) {
+function mergeHistoryPage(m, key, page, tombstones, reactionLog) {
 	const cur = m[key];
 	// An installed jump/search window is a non-tail slice (atTail === false).
 	// An initial tail load must not merge into it: that would splice the
@@ -303,7 +304,7 @@ function mergeHistoryPage(m, key, page, tombstones) {
 	// in-flight load early; this guards the re-dispatch race belt-and-braces.)
 	if (cur?.loaded && cur.atTail === false) return m;
 	const pageMsgs = page.messages || [];
-	const merged = applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones);
+	const merged = applyReactionLog(applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones), reactionLog);
 	// Enforce the byte/count budget here too: prev.list (≤ budget) plus a fresh
 	// page can exceed MAX_BUFFER_BYTES, and although a live append re-trims, a
 	// quiet buffer would sit oversized until then. This is a tail load, so
@@ -500,6 +501,10 @@ export function App() {
 	// buffer recreated under the same name must still tombstone), and the
 	// rememberRedaction bounds (128 buffers x 400 ids) already cap growth.
 	const redactedIds = useRef(new Map());
+	// Recent reaction pushes per buffer, replayed over every history page
+	// that arrives (see rememberReaction): a page snapshotted before a
+	// reaction but delivered after its push must not undo it.
+	const reactionLog = useRef(new Map());
 	// Nicks we ran /whois on, keyed network+"\n"+lowercased-nick, so ONLY a
 	// client-initiated whois opens and selects a query buffer. An unsolicited
 	// server-pushed 311/318 must not spawn a buffer per nick or steal focus.
@@ -1032,6 +1037,7 @@ export function App() {
 		});
 		on("_open", async () => {
 			failedHistory.current.clear(); // fresh connection: let loads retry
+			reactionLog.current.clear(); // pushes were missed while down: the log has a hole
 			setConnected(true);
 			s.request("get_prefs", null)
 				.then((d) => { if (live()) adoptPrefs(d); })
@@ -1366,6 +1372,7 @@ export function App() {
 		// Someone (possibly us, via the echo) added or withdrew a reaction.
 		on("reaction", (d) => {
 			const key = bufKey(d.network, d.buffer);
+			rememberReaction(reactionLog.current, key, d);
 			setMsgs((m) => {
 				const cur = m[key];
 				if (!cur) return m;
@@ -1569,7 +1576,7 @@ export function App() {
 				// the effect refetches once loadingHistory clears.
 				if ((historyGen.current[key] || 0) !== gen) return;
 				failedHistory.current.delete(key);
-				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key)));
+				setMsgs((m) => mergeHistoryPage(m, key, page, redactedIds.current.get(key), reactionLog.current.get(key)));
 			})
 			.catch(() => {
 				// Record the failure so the effect doesn't immediately refire;
@@ -2156,7 +2163,7 @@ export function App() {
 					(historyGen.current[key] || 0) !== gen) return;
 				setBuffers((b) => (b[key] ? b : { ...b, [key]: makeBuffer(ev.network, ev.buffer) }));
 				setMsgs((m) => {
-					const list = applyTombstones(page.messages || [], redactedIds.current.get(key));
+					const list = applyReactionLog(applyTombstones(page.messages || [], redactedIds.current.get(key)), reactionLog.current.get(key));
 					return {
 						...m,
 						[key]: { list, bytes: listBytes(list), loaded: true, reachedTop: false, atTail: false },
@@ -2223,7 +2230,7 @@ export function App() {
 					if ((historyGen.current[key] || 0) !== gen) return m;
 					const prev = m[key];
 					if (!prev) return m;
-					let list = applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key));
+					let list = applyReactionLog(applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key)), reactionLog.current.get(key));
 					// Bound memory on the paging-back path too: keep the
 					// oldest (we are scrolled up), dropping the newest tail —
 					// it reloads on scroll-down / new events. Enforce BOTH the

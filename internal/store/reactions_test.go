@@ -233,4 +233,48 @@ func TestReactionsRowBound(t *testing.T) {
 	if changed, _ := s.SetReaction(ctx, "libera", "#go", "m2", strings.Repeat("x", maxReactionSenderBytes+1), "👍", time.UnixMilli(1), true); changed {
 		t.Fatal("an over-long sender was accepted")
 	}
+	// At the row bound an event OLDER than every recorded withdrawal is
+	// dropped: replayed history must not evict the record of a more recent
+	// withdrawal (which is what keeps that reaction from being resurrected).
+	before := rows()
+	if changed, err := s.SetReaction(ctx, "libera", "#go", "m1", "ancient", "👍", time.UnixMilli(-5), true); err != nil || changed {
+		t.Fatalf("an event older than every tombstone at the row bound: changed=%v err=%v, want it dropped", changed, err)
+	}
+	if n := rows(); n != before {
+		t.Fatalf("rows = %d after the dropped event, want %d untouched", n, before)
+	}
+}
+
+// A withdrawn reaction coming back is a new live reaction: the live bound
+// applies to it as to a first-time one, or tombstones would be a way round.
+func TestReactionsLiveBoundOnRestore(t *testing.T) {
+	s, ctx := reactionStore(t)
+	nick := func(i int) string { return "n" + string(rune('a'+i%26)) + string(rune('a'+i/26)) }
+	// One reaction given and withdrawn, then the message fills up with live ones.
+	s.SetReaction(ctx, "libera", "#go", "m1", "early", "👍", time.UnixMilli(1), true)
+	s.SetReaction(ctx, "libera", "#go", "m1", "early", "👍", time.UnixMilli(2), false)
+	for i := 0; i < maxReactionsPerMessage; i++ {
+		if changed, err := s.SetReaction(ctx, "libera", "#go", "m1", nick(i), "👍", time.UnixMilli(int64(10+i)), true); err != nil || !changed {
+			t.Fatalf("filling: reaction %d changed=%v err=%v", i, changed, err)
+		}
+	}
+	if changed, err := s.SetReaction(ctx, "libera", "#go", "m1", "early", "👍", time.UnixMilli(5000), true); err != nil || changed {
+		t.Fatalf("restoring a withdrawn reaction at the live bound: changed=%v err=%v, want refused", changed, err)
+	}
+	got, err := s.ReactionsFor(ctx, "libera", "#go", []string{"m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := 0
+	for _, r := range got["m1"] {
+		live += len(r.Senders)
+	}
+	if live != maxReactionsPerMessage {
+		t.Fatalf("live reactions = %d, want the bound %d", live, maxReactionsPerMessage)
+	}
+	// With room again, the restore goes through.
+	s.SetReaction(ctx, "libera", "#go", "m1", nick(0), "👍", time.UnixMilli(6000), false)
+	if changed, err := s.SetReaction(ctx, "libera", "#go", "m1", "early", "👍", time.UnixMilli(7000), true); err != nil || !changed {
+		t.Fatalf("restoring with room: changed=%v err=%v", changed, err)
+	}
 }

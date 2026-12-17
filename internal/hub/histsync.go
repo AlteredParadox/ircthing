@@ -18,6 +18,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ import (
 
 	"ircthing/internal/irc"
 	"ircthing/internal/store"
+
+	ircv4 "gopkg.in/irc.v4"
 )
 
 // Chathistory request bookkeeping (draft/chathistory,
@@ -118,6 +121,13 @@ type targetsRound struct {
 	// fetching holds discoveries in flight: folded target -> its time.
 	fetching map[string]int64
 	started  int // discoveries started this round
+	// reopened lists purged conversations that were fetched again this
+	// round (something was said after the purge): their cutoffs are spent.
+	reopened []string
+	// purged is the snapshot of purge cutoffs taken when the round began:
+	// folded query name -> time of its last message when the user purged it
+	// (see notePurged).
+	purged map[string]int64
 }
 
 // histStateLocked returns the network's bookkeeping, creating it. Caller
@@ -277,15 +287,17 @@ func (h *Hub) raiseTargetsWatermark(ctx context.Context, network string, ms int6
 	}
 }
 
-// purgedWatermark returns the time of the newest stored message of a query
-// buffer about to be closed with purge (0 otherwise). After the purge the
-// TARGETS watermark is raised to it: the user has seen and dismissed that
-// conversation, so only something said AFTER it should bring it back.
-// Without this the next TARGETS reply would list it, find no buffer, and
-// re-open it on every reconnect. Raising is safe: everything up to a message
-// we received live was either delivered live too or dealt with by the
-// TARGETS round at registration.
-func (h *Hub) purgedWatermark(ctx context.Context, network, buffer string, purge bool, fold func(string) string) int64 {
+// purgedSettingKey is where a network's purge cutoffs are kept: a JSON
+// object of folded query name -> unix ms.
+func purgedSettingKey(network string) string { return "chathistory_purged:" + network }
+
+// maxPurgeCutoffs bounds the cutoffs kept per network; the oldest go first.
+const maxPurgeCutoffs = 256
+
+// purgeCutoff returns the time of the newest stored message of a query
+// buffer about to be closed with purge (0 otherwise: channels, the server
+// buffer, an archive).
+func (h *Hub) purgeCutoff(ctx context.Context, network, buffer string, purge bool, fold func(string) string) int64 {
 	if !purge || isServerBuffer(buffer) {
 		return 0
 	}
@@ -294,6 +306,84 @@ func (h *Hub) purgedWatermark(ctx context.Context, network, buffer string, purge
 	}
 	ts, _ := h.lastStored(ctx, network, h.store.CanonicalBuffer(ctx, network, buffer, fold))
 	return ts
+}
+
+func (h *Hub) loadPurged(ctx context.Context, network string) map[string]int64 {
+	out := make(map[string]int64)
+	if v, err := h.store.Setting(ctx, purgedSettingKey(network)); err == nil && v != "" {
+		_ = json.Unmarshal([]byte(v), &out)
+	}
+	return out
+}
+
+func (h *Hub) savePurged(ctx context.Context, network string, cutoffs map[string]int64) {
+	for len(cutoffs) > maxPurgeCutoffs {
+		oldest, at := "", int64(0)
+		for k, v := range cutoffs {
+			if oldest == "" || v < at {
+				oldest, at = k, v
+			}
+		}
+		delete(cutoffs, oldest)
+	}
+	raw, err := json.Marshal(cutoffs)
+	if err == nil {
+		err = h.store.SetSetting(ctx, purgedSettingKey(network), string(raw))
+	}
+	if err != nil {
+		log.Printf("irc[%s]: saving chathistory purge cutoffs: %v", network, err)
+	}
+}
+
+// notePurged records that the user purged a query whose last message was at
+// ms: the next TARGETS reply will still list that conversation — its buffer
+// is gone — and must not re-open it unless something was said AFTER ms.
+// This is a cutoff for that ONE conversation. It deliberately does not
+// touch the network-wide watermark: a message we received live says
+// nothing about conversations from an earlier offline period whose
+// discovery is still outstanding or failed.
+func (h *Hub) notePurged(ctx context.Context, network, folded string, ms int64) {
+	if ms <= 0 {
+		return
+	}
+	h.histSendMu.Lock()
+	defer h.histSendMu.Unlock()
+	cutoffs := h.loadPurged(ctx, network)
+	if ms > cutoffs[folded] {
+		cutoffs[folded] = ms
+		h.savePurged(ctx, network, cutoffs)
+	}
+	// A round already under way works from its own snapshot: keep it in step.
+	h.mu.Lock()
+	if hs := h.histSync[network]; hs != nil && hs.targets != nil {
+		hs.targets.purged[folded] = max(hs.targets.purged[folded], ms)
+	}
+	h.mu.Unlock()
+}
+
+// prunePurged drops cutoffs the watermark has passed: those conversations
+// lie outside every later window, so there is nothing left to guard, and
+// one that has new activity is no longer dismissed.
+func (h *Hub) prunePurged(ctx context.Context, network string, watermark int64, reopened []string) {
+	h.histSendMu.Lock()
+	defer h.histSendMu.Unlock()
+	cutoffs := h.loadPurged(ctx, network)
+	changed := false
+	for _, k := range reopened {
+		if _, ok := cutoffs[k]; ok {
+			delete(cutoffs, k)
+			changed = true
+		}
+	}
+	for k, v := range cutoffs {
+		if v <= watermark {
+			delete(cutoffs, k)
+			changed = true
+		}
+	}
+	if changed {
+		h.savePurged(ctx, network, cutoffs)
+	}
 }
 
 // requestTargets asks, once per registration, which targets have history
@@ -312,9 +402,10 @@ func (h *Hub) requestTargets(ctx context.Context, c Conn) {
 	}
 	h.histSendMu.Lock()
 	defer h.histSendMu.Unlock()
+	purged := h.loadPurged(ctx, c.Name())
 	h.mu.Lock()
 	hs := h.histStateLocked(c.Name())
-	hs.targets = &targetsRound{fetching: make(map[string]int64)}
+	hs.targets = &targetsRound{fetching: make(map[string]int64), purged: purged}
 	h.mu.Unlock()
 	if !c.RequestHistoryTargets(from, now.Add(serverTimeSkew).UnixMilli()) {
 		h.mu.Lock()
@@ -338,20 +429,26 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 	}
 	ms := t.UnixMilli()
 	name := clampDetach(ev.Msg.Param(1))
-	needsFetch := plainNick(name) && !c.IsChannel(name) && !isServerBuffer(name) && c.Fold(name) != c.Fold(c.Nick())
-	if needsFetch {
-		if _, known, ferr := h.store.FindBuffer(ctx, ev.Network, name, c.Fold); ferr != nil || known {
-			needsFetch = false
-		}
+	if !plainNick(name) || c.IsChannel(name) || isServerBuffer(name) || c.Fold(name) == c.Fold(c.Nick()) {
+		h.noteTarget(ev.Network, ms, true) // nothing to fetch for it
+		return
 	}
-	if !needsFetch {
-		h.noteTarget(ev.Network, ms, true)
+	_, known, ferr := h.store.FindBuffer(ctx, ev.Network, name, c.Fold)
+	if ferr != nil {
+		// We could not tell whether we hold it. That is not "dealt with":
+		// the watermark stays below it and the next round asks again.
+		h.noteTarget(ev.Network, ms, false)
+		return
+	}
+	if known {
+		h.noteTarget(ev.Network, ms, true) // resumed by backfill
 		return
 	}
 	folded := c.Fold(name)
 	h.mu.Lock()
 	round := h.histStateLocked(ev.Network).targets
-	room := round != nil && round.started < maxTargetDiscoveries
+	dismissed := round != nil && ms <= round.purged[folded]
+	room := round != nil && !dismissed && round.started < maxTargetDiscoveries
 	if room {
 		round.started++
 		round.fetching[folded] = ms
@@ -359,6 +456,11 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 	h.mu.Unlock()
 	if round == nil {
 		return // a targets batch we did not ask for
+	}
+	if dismissed {
+		// The user purged this conversation and nothing was said since.
+		h.noteTarget(ev.Network, ms, true)
+		return
 	}
 	if room && h.sendHistory(c, name, histDiscover, func() bool { return c.RequestHistoryLatest(name) }) {
 		return
@@ -395,10 +497,12 @@ func plainNick(name string) bool {
 	return name != "" && len(name) <= 64 && !strings.ContainsAny(name, " ,*?!@\r\n\x00")
 }
 
-// resolveDiscovery marks a discovery as arrived (its reply batch closed, or
-// the server refused it) and saves the watermark if that completes the
-// round.
-func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string) {
+// resolveDiscovery closes out one discovery. fetched says whether the
+// conversation is dealt with — its page arrived, or the server permanently
+// refused the target — as opposed to a retrieval error, after which it is
+// left OPEN so the watermark stays below it and a later round retries. It
+// saves the watermark if that completes the round.
+func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string, fetched bool) {
 	folded := c.Fold(target)
 	h.mu.Lock()
 	hs := h.histSync[c.Name()]
@@ -406,11 +510,23 @@ func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string) {
 		h.mu.Unlock()
 		return
 	}
-	if ms, ok := hs.targets.fetching[folded]; ok {
-		delete(hs.targets.fetching, folded)
-		hs.targets.maxDone = max(hs.targets.maxDone, ms)
+	round := hs.targets
+	if ms, ok := round.fetching[folded]; ok {
+		delete(round.fetching, folded)
+		if fetched {
+			round.maxDone = max(round.maxDone, ms)
+			round.reopened = append(round.reopened, folded)
+		} else if round.minOpen == 0 || ms < round.minOpen {
+			round.minOpen = ms
+		}
 	}
 	h.mu.Unlock()
+	if fetched && c.CapEnabled("draft/read-marker") {
+		// The buffer did not exist when backfill asked for the query
+		// markers; another client of the account may have read this
+		// conversation already. The reply flows through applyUpstreamMarker.
+		_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{target}})
+	}
 	h.finishTargetsRound(ctx, c)
 }
 
@@ -449,6 +565,7 @@ func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
 		until = round.minOpen - 1
 	}
 	h.raiseTargetsWatermark(ctx, c.Name(), until)
+	h.prunePurged(ctx, c.Name(), h.targetsWatermark(ctx, c.Name()), round.reopened)
 }
 
 // upstreamOlder reports, for a buffer whose LOCAL history is exhausted,
@@ -511,11 +628,11 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	}
 	hs.beforeBusy[key] = time.Now()
 	h.mu.Unlock()
-	if busy {
-		// The earlier request outlived beforeBusyTTL unanswered: stop
-		// waiting for its reply before asking again.
-		h.unexpectHistory(network, key, histBefore)
-	}
+	// If an earlier BEFORE outlived beforeBusyTTL unanswered, its place in
+	// the FIFO is KEPT: its reply may still come, and must then be taken for
+	// what it is rather than shift every later reply onto the wrong kind.
+	// Both entries are BEFOREs, so whichever reply arrives first is finished
+	// correctly either way; finishBefore clears whatever is left over.
 	if !h.sendHistory(c, buffer, histBefore, func() bool {
 		return c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID)
 	}) {
@@ -528,37 +645,64 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 }
 
 // finishBefore closes out a BEFORE: it tells clients how many older
-// messages arrived and whether asking again can yield more. An empty or
-// end-tagged page (or a FAIL) marks the target exhausted for the rest of
-// the connection.
-func (h *Hub) finishBefore(ctx context.Context, c Conn, target string, count int, end bool) {
+// messages arrived and whether asking again can yield more. exhausted — an
+// empty or end-tagged page, or the server permanently refusing the target —
+// marks the target as having nothing older for the rest of the connection;
+// a retrieval error is not that, and leaves the offer standing.
+func (h *Hub) finishBefore(ctx context.Context, c Conn, target string, count int, exhausted bool) {
 	key := c.Fold(target)
-	more := count > 0 && !end
 	h.mu.Lock()
 	hs := h.histStateLocked(c.Name())
 	delete(hs.beforeBusy, key)
-	if !more && len(hs.beforeDone) < maxBackfillTargets {
+	if exhausted && len(hs.beforeDone) < maxBackfillTargets {
 		hs.beforeDone[key] = true
+	}
+	// No BEFORE is awaited for this target now. An entry still queued is one
+	// whose request timed out (see fetchOlder) and was answered by this
+	// reply's twin; left in place it would claim the next unrelated reply.
+	if q := hs.pending[key]; len(q) > 0 {
+		kept := q[:0]
+		for _, k := range q {
+			if k != histBefore {
+				kept = append(kept, k)
+			}
+		}
+		if len(kept) == 0 {
+			delete(hs.pending, key)
+		} else {
+			hs.pending[key] = kept
+		}
 	}
 	h.mu.Unlock()
 	h.broadcast(envelope("history_older", 0, HistoryOlderData{
 		Network: c.Name(),
 		Buffer:  h.store.CanonicalBuffer(ctx, c.Name(), target, c.Fold),
 		Count:   count,
-		More:    more,
+		More:    !exhausted,
 	}))
 }
 
 // historyFailed pairs a FAIL CHATHISTORY with the request it answers. The
 // codes that concern one target carry it after the subcommand ("FAIL
 // CHATHISTORY INVALID_TARGET <subcommand> <target> :…"); the request is
-// popped like a reply batch would, a failed BEFORE ends the fetch, and a
-// failed discovery stops holding the TARGETS watermark back. A FAIL that
-// names no target cannot be attributed; a BEFORE it answers is recovered by
-// beforeBusyTTL.
+// popped like a reply batch would.
+//
+// What it means for the request depends on the code. INVALID_TARGET ("the
+// target does not exist or the client does not have permissions to query
+// it") is final: a BEFORE has nothing older to offer, and a discovery is
+// dealt with. MESSAGE_ERROR ("no message history can be returned due to an
+// error") and INVALID_MSGREFTYPE are not: the BEFORE may be tried again,
+// and the discovery stays open so the TARGETS watermark does not pass a
+// conversation that was never fetched.
+//
+// A FAIL that names no target cannot be attributed; a BEFORE it answers is
+// recovered by beforeBusyTTL.
 func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
+	final := false
 	switch ev.Msg.Param(1) {
-	case "INVALID_TARGET", "MESSAGE_ERROR", "INVALID_MSGREFTYPE":
+	case "INVALID_TARGET":
+		final = true
+	case "MESSAGE_ERROR", "INVALID_MSGREFTYPE":
 	default:
 		return
 	}
@@ -571,8 +715,8 @@ func (h *Hub) historyFailed(ctx context.Context, c Conn, ev irc.Event) {
 	}
 	switch h.claimHistory(ev.Network, c.Fold(target)) {
 	case histBefore:
-		h.finishBefore(ctx, c, target, 0, true)
+		h.finishBefore(ctx, c, target, 0, final)
 	case histDiscover:
-		h.resolveDiscovery(ctx, c, target)
+		h.resolveDiscovery(ctx, c, target, final)
 	}
 }
