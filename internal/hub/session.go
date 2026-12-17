@@ -1118,6 +1118,7 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 		if c := h.networks[name]; c != nil {
 			info.Nick = c.Nick()
 			info.ChanTypes = c.ChanTypes()
+			info.Casemapping = casemappingOf(c.Fold)
 		}
 		encoded, _ := json.Marshal(info)
 		extra := len(encoded)

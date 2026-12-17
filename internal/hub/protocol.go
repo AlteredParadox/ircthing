@@ -261,6 +261,10 @@ type NetworkInfo struct {
 	State     string `json:"state"`
 	Nick      string `json:"nick"`
 	ChanTypes string `json:"chantypes,omitempty"` // ISUPPORT CHANTYPES
+	// Casemapping is how this network compares nicks ("ascii", "rfc1459" or
+	// "rfc1459-strict"), for the browser's own comparisons — who gave a
+	// reaction, say. Empty means the rfc1459 default.
+	Casemapping string `json:"casemapping,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").

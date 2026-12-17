@@ -100,9 +100,12 @@ export function applyReactionPush(list, d) {
 	if (i === -1) return list;
 	const cur = list[i].reactions || [];
 	const at = cur.findIndex((r) => r.reaction === d.reaction);
-	// WHO reacted is the nick under IRC casemapping, not its spelling: after
-	// a case-only nick change "alice" withdraws what "Alice" gave, and giving
-	// it again does not count twice. The spelling shown is the latest.
+	// WHO reacted is the nick under the NETWORK's casemapping (d.fold, see
+	// foldFor), not its spelling: after a case-only nick change "alice"
+	// withdraws what "Alice" gave, and giving it again does not count twice
+	// — while "Nick[" and "Nick{" stay two people on an ascii network. The
+	// spelling shown is the latest.
+	const foldNick = d.fold || foldFor("");
 	const who = foldNick(d.nick);
 	const has = at !== -1 && cur[at].nicks.some((n) => foldNick(n) === who);
 	let next;
@@ -127,10 +130,23 @@ export function applyReactionPush(list, d) {
 // reactedBy reports whether nick is among those who gave a reaction, by the
 // same identity rule as applyReactionPush — it decides whether a click on a
 // chip gives the reaction or withdraws it.
-export function reactedBy(nicks, nick) {
+export function reactedBy(nicks, nick, fold = foldFor("")) {
 	if (!nick) return false;
-	const who = foldNick(nick);
-	return (nicks || []).some((n) => foldNick(n) === who);
+	const who = fold(nick);
+	return (nicks || []).some((n) => fold(n) === who);
+}
+
+// foldFor returns the nick-folding function of a network's casemapping, as
+// the hub names it: "ascii" folds letters only; "rfc1459-strict" also
+// []\ to {}|; "rfc1459" (and anything unknown, the protocol's default)
+// also ~ to ^.
+export function foldFor(casemapping) {
+	if (casemapping === "ascii") return (s) => String(s).toLowerCase();
+	if (casemapping === "rfc1459-strict") {
+		const m = { "[": "{", "]": "}", "\\": "|" };
+		return (s) => String(s).toLowerCase().replace(/[[\]\\]/g, (c) => m[c]);
+	}
+	return foldNick;
 }
 
 // Reaction pushes and history pages can cross. A page is a snapshot: a
@@ -173,7 +189,7 @@ export function rememberReaction(store, key, d) {
 	if (!open || !d?.msgid) return;
 	for (const cap of open) {
 		if (cap.length < MAX_REACTION_CAPTURE) {
-			cap.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
+			cap.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed, fold: d.fold });
 		} else {
 			// A capture that missed a push is not a complete record, and
 			// replaying an incomplete one can undo a later change it never
