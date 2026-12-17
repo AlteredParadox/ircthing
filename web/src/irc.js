@@ -213,6 +213,18 @@ function markPrivate(r, ev) {
 	return r;
 }
 
+// movedKey returns a Map with the entry under `from` moved to `to` — what a
+// buffer rename does to per-buffer state such as composer drafts. An entry
+// already under `to` is kept (the destination was in use), and the map is
+// returned as it is when there is nothing to move.
+export function movedKey(map, from, to) {
+	if (from === to || !map.has(from)) return map;
+	const next = new Map(map);
+	if (!next.has(to)) next.set(to, next.get(from));
+	next.delete(from);
+	return next;
+}
+
 // renderRename is the scrollback line of a channel rename
 // (draft/channel-rename): params are <old> <new> and a reason the server
 // always sends, possibly empty.

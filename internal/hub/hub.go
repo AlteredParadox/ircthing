@@ -203,6 +203,9 @@ type Hub struct {
 	// answer (accountreg.go). Guarded by mu.
 	regPending map[string]pendingRegistration
 	regSeq     uint64 // numbers the reservations (guarded by mu)
+	// regMu orders a registration request (claim, send, stamp, "ok")
+	// against the delivery of the server's answer. Taken before mu.
+	regMu sync.Mutex
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
