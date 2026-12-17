@@ -166,9 +166,13 @@ type Manager struct {
 	away awayTracker
 	// secure is whether the current connection runs over TLS (the real
 	// transport, as the handshake sees it — not the configured intent).
-	secure   atomic.Bool
-	namesReq map[string]bool
-	namesGen uint64
+	secure atomic.Bool
+	// connGen numbers the connection attempts (ConnGeneration);
+	// lastSecretGen is the generation SendSecret last queued on.
+	connGen       atomic.Uint64
+	lastSecretGen atomic.Uint64
+	namesReq      map[string]bool
+	namesGen      uint64
 
 	// whoxDone tracks channels already WHOX-queried this connection (see
 	// maybeWHOX). Only the read loop touches it.
@@ -1280,9 +1284,19 @@ var ErrInsecure = errors.New("irc: not sending a secret over an unencrypted conn
 // check is made under the lifecycle lock, together with the registered
 // check and the enqueue: a caller that looked at Secure() a moment ago may
 // have been looking at the previous connection.
-func (m *Manager) SendSecret(msg *ircv4.Message) error {
-	return m.sendAllChecked([]*ircv4.Message{msg}, true)
+//
+// It also reports the generation of the connection the command was queued
+// on (ConnGeneration), read under the same lock: the caller can tie what it
+// expects back to exactly that connection.
+func (m *Manager) SendSecret(msg *ircv4.Message) (uint64, error) {
+	err := m.sendAllChecked([]*ircv4.Message{msg}, true)
+	return m.lastSecretGen.Load(), err
 }
+
+// ConnGeneration numbers the connection attempts: it goes up by one before
+// each StateConnecting is announced. Something that was asked on
+// generation n will not be answered on a later one.
+func (m *Manager) ConnGeneration() uint64 { return m.connGen.Load() }
 
 func (m *Manager) sendAllChecked(msgs []*ircv4.Message, secret bool) error {
 	limit := m.lineLen()
@@ -1315,6 +1329,9 @@ func (m *Manager) sendAllChecked(msgs []*ircv4.Message, secret bool) error {
 	}
 	if secret && !m.secure.Load() {
 		return ErrInsecure
+	}
+	if secret {
+		m.lastSecretGen.Store(m.connGen.Load()) // under sendMu, with the enqueue
 	}
 	if cap(m.out)-len(m.out) < len(msgs) {
 		return ErrSendQueueFull
@@ -1372,6 +1389,10 @@ func (m *Manager) Run(ctx context.Context) error {
 			case <-time.After(stsBO.next()):
 			}
 		}
+		// A new connection generation, numbered BEFORE it is announced:
+		// whoever handles the announcement must already see the new number
+		// (see ConnGeneration).
+		m.connGen.Add(1)
 		m.emit(ctx, Event{Kind: EventState, State: StateConnecting})
 		err := m.runOnce(ctx, bo)
 		if ctx.Err() != nil {

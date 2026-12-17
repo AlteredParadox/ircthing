@@ -80,7 +80,11 @@ type Conn interface {
 	// SendSecret is Send for a command carrying a secret: it is refused
 	// (irc.ErrInsecure) unless the connection it would go out on is
 	// encrypted, checked at the moment of queueing.
-	SendSecret(*ircv4.Message) error
+	// It reports the connection generation the command was queued on.
+	SendSecret(*ircv4.Message) (uint64, error)
+	// ConnGeneration numbers the connection attempts; it has already gone
+	// up when the StateConnecting of a new attempt is delivered.
+	ConnGeneration() uint64
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
@@ -198,6 +202,7 @@ type Hub struct {
 	// regPending is, per network, the session awaiting a REGISTER/VERIFY
 	// answer (accountreg.go). Guarded by mu.
 	regPending map[string]pendingRegistration
+	regSeq     uint64 // numbers the reservations (guarded by mu)
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
@@ -363,7 +368,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					h.clearMOTD(ev.Network)
 					h.clearHistSync(ev.Network)
 					h.clearRedirects(ev.Network)
-					h.clearRegistration(ev.Network)
+					h.clearRegistration(ev.Network, c.ConnGeneration())
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:

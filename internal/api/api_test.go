@@ -787,11 +787,12 @@ func (f *fakeConn) InChannel(string, string) (member, known, joined bool) {
 func (f *fakeConn) SyncPresence()        {}
 func (f *fakeConn) ChanTypesKnown() bool { return false }
 
-func (f *fakeConn) CapEnabled(string) bool          { return false }
-func (f *fakeConn) CapValue(string) string          { return "" }
-func (f *fakeConn) Secure() bool                    { return false }
-func (f *fakeConn) SendSecret(*ircv4.Message) error { return nil }
-func (f *fakeConn) ClientTagAllowed(string) bool    { return true }
+func (f *fakeConn) CapEnabled(string) bool                    { return false }
+func (f *fakeConn) CapValue(string) string                    { return "" }
+func (f *fakeConn) Secure() bool                              { return false }
+func (f *fakeConn) SendSecret(*ircv4.Message) (uint64, error) { return 1, nil }
+func (f *fakeConn) ConnGeneration() uint64                    { return 1 }
+func (f *fakeConn) ClientTagAllowed(string) bool              { return true }
 
 func (f *fakeConn) IsChannel(t string) bool {
 	return t != "" && (t[0] == '#' || t[0] == '&')

@@ -174,42 +174,64 @@ type pendingRegistration struct {
 	s       *Session
 	step    string // "register" | "verify"
 	account string // as requested; "" when it was "*" (our nick)
+	id      uint64 // this reservation, among all ever made
+	gen     uint64 // the connection generation it was sent on; 0 until sent
 }
 
-// claimRegistration reserves a network's one registration slot. The
-// server's answers carry no hint of who asked, so only one REGISTER/VERIFY
-// may be outstanding per network, and its answer goes to that session
-// alone: two requests at once — from two browsers, or one dialog reopened —
-// would otherwise both take the first success as their own, and the second
-// would save a password the account does not have.
+// claimRegistration reserves a network's one registration slot and returns
+// the reservation's id (0: the slot is taken). The server's answers carry
+// no hint of who asked, so only one REGISTER/VERIFY may be outstanding per
+// network, and its answer goes to that session alone: two requests at once
+// — from two browsers, or one dialog reopened — would otherwise both take
+// the first success as their own, and the second would save a password the
+// account does not have.
 //
 // The slot has no time limit. It is released by the answer to THIS request
-// (relayRegistration) or by the connection ending (clearRegistration): an
-// answer that merely arrives late must not be taken for the answer to a
-// request made since.
-func (h *Hub) claimRegistration(network string, p pendingRegistration) bool {
+// (relayRegistration) or when the connection it was sent on is replaced
+// (clearRegistration): an answer that merely arrives late must not be
+// taken for the answer to a request made since.
+func (h *Hub) claimRegistration(network string, p pendingRegistration) uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, busy := h.regPending[network]; busy {
-		return false
+		return 0
 	}
+	h.regSeq++
+	p.id = h.regSeq
 	h.regPending[network] = p
-	return true
+	return p.id
 }
 
-func (h *Hub) releaseRegistration(network string, s *Session) {
+// sentRegistration records the connection generation a reservation's
+// command was queued on.
+func (h *Hub) sentRegistration(network string, id, gen uint64) {
 	h.mu.Lock()
-	if p, ok := h.regPending[network]; ok && p.s == s {
+	if p, ok := h.regPending[network]; ok && p.id == id {
+		p.gen = gen
+		h.regPending[network] = p
+	}
+	h.mu.Unlock()
+}
+
+// releaseRegistration frees the slot if reservation id still holds it.
+func (h *Hub) releaseRegistration(network string, id uint64) {
+	h.mu.Lock()
+	if p, ok := h.regPending[network]; ok && p.id == id {
 		delete(h.regPending, network)
 	}
 	h.mu.Unlock()
 }
 
-// clearRegistration frees a network's slot when its connection is replaced:
-// whatever was asked on the old one will not be answered on the new.
-func (h *Hub) clearRegistration(network string) {
+// clearRegistration frees a network's slot when a new connection attempt
+// (generation gen) is announced — but only a reservation sent on an EARLIER
+// generation: the announcement can reach the hub after the new connection
+// has registered and a fresh request has gone out on it, and that one must
+// keep its slot. A reservation not yet sent (gen 0) is left to its sender.
+func (h *Hub) clearRegistration(network string, gen uint64) {
 	h.mu.Lock()
-	delete(h.regPending, network)
+	if p, ok := h.regPending[network]; ok && p.gen != 0 && p.gen < gen {
+		delete(h.regPending, network)
+	}
 	h.mu.Unlock()
 }
 
@@ -220,15 +242,17 @@ func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
 	if account := msg.Param(0); account != "*" {
 		p.account = account
 	}
-	if !s.hub.claimRegistration(c.Name(), p) {
+	id := s.hub.claimRegistration(c.Name(), p)
+	if id == 0 {
 		s.push(errEnvelope(seq, "busy", "a registration on this network is still waiting for the server's answer; it is released when that arrives or the network reconnects"))
 		return
 	}
 	// SendSecret: the encryption check is repeated where the command is
 	// actually queued — the connection may have been replaced since
-	// registrationConn looked.
-	if err := c.SendSecret(msg); err != nil {
-		s.hub.releaseRegistration(c.Name(), s)
+	// registrationConn looked — and it says which connection that was.
+	gen, err := c.SendSecret(msg)
+	if err != nil {
+		s.hub.releaseRegistration(c.Name(), id)
 		if errors.Is(err, irc.ErrInsecure) {
 			s.push(errEnvelope(seq, "unavailable", "account registration needs an encrypted (TLS) connection: the password would be sent in the clear"))
 			return
@@ -236,6 +260,15 @@ func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
 		s.push(errEnvelope(seq, "send_failed", "could not send the request to the server; try again"))
 		return
 	}
+	if c.ConnGeneration() != gen {
+		// Queued on a connection that is already being replaced: its answer
+		// will not come, and the announcement that would clear the slot may
+		// have been handled before we could say which connection this was.
+		s.hub.releaseRegistration(c.Name(), id)
+		s.push(errEnvelope(seq, "send_failed", "the connection dropped as the request was sent; try again once it is back"))
+		return
+	}
+	s.hub.sentRegistration(c.Name(), id, gen)
 	s.push(envelope("ok", seq, nil))
 }
 

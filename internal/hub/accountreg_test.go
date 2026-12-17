@@ -90,7 +90,7 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 	h := s.hub
 	// Each request below stands for a separate exchange: its answer is
 	// taken as given, which frees the network's one slot.
-	answered := func() { h.releaseRegistration("libera", s) }
+	answered := func() { h.clearRegistration("libera", ^uint64(0)) }
 	s.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "correct horse battery"}))
 	recv(t, s, "ok")
 	answered()
@@ -160,7 +160,7 @@ func TestRegisterIsRefusedAtTheSendToo(t *testing.T) {
 		t.Fatal("REGISTER reached a plaintext connection")
 	}
 	// The refused request does not hold the slot.
-	if !s.hub.claimRegistration("libera", pendingRegistration{s: s, step: "register"}) {
+	if s.hub.claimRegistration("libera", pendingRegistration{s: s, step: "register"}) == 0 {
 		t.Fatal("a refused request kept the network's slot")
 	}
 }
@@ -169,8 +169,8 @@ func TestRegisterIsRefusedAtTheSendToo(t *testing.T) {
 // time the command is queued.
 type secureThenNot struct{ *fakeConn }
 
-func (c *secureThenNot) Secure() bool                    { return true }
-func (c *secureThenNot) SendSecret(*ircv4.Message) error { return irc.ErrInsecure }
+func (c *secureThenNot) Secure() bool                              { return true }
+func (c *secureThenNot) SendSecret(*ircv4.Message) (uint64, error) { return 1, irc.ErrInsecure }
 
 // REGISTER carries a password: over a plaintext connection it is neither
 // offered nor sent, whatever the capability says.
@@ -206,7 +206,7 @@ func TestRegisterNeedsTheCapability(t *testing.T) {
 // FAIL is still shown as a server-buffer line to everyone. Only one request
 // may be outstanding per network: the answers do not say who asked.
 func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
-	h, _, s, feed := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	h, conn, s, feed := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
 	other := h.NewSession()
 	defer other.Close()
 	ctx := context.Background()
@@ -301,8 +301,17 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 		t.Fatalf("an answer for another account freed the slot: %+v", e)
 	}
 	// The slot has no time limit, but a new connection frees it: what was
-	// asked on the old one will not be answered.
-	h.clearRegistration("libera")
+	// asked on the old one will not be answered. The announcement of a
+	// connection attempt clears only reservations sent on an EARLIER one —
+	// it can arrive after the new connection is up and a fresh request has
+	// already gone out on it.
+	h.clearRegistration("libera", conn.ConnGeneration()) // the announcement of THIS connection, arriving late
 	s.Handle(ctx, request(t, "register_account", 301, RegisterAccountReq{Network: "libera", Password: "x"}))
+	if e := decode[ErrorData](t, recv(t, s, "error", "server_info")); e.Code != "busy" {
+		t.Fatalf("a late announcement of the same connection freed its own reservation: %+v", e)
+	}
+	conn.connGen.Add(1) // the connection is replaced
+	h.clearRegistration("libera", conn.ConnGeneration())
+	s.Handle(ctx, request(t, "register_account", 302, RegisterAccountReq{Network: "libera", Password: "x"}))
 	recv(t, s, "ok", "server_info")
 }
