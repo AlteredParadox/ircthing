@@ -324,8 +324,12 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 		// saved and so replaced by a new manager — whose generations start
 		// over): whatever registration was pending on it will not be
 		// answered, and must not keep the slot from its successor.
+		lost, pending := h.regPending[name]
 		delete(h.regPending, name)
 		h.mu.Unlock()
+		if pending {
+			h.lostRegistration(name, lost) // its owner must not wait for it
+		}
 	}()
 
 	// Open chathistory batches on this connection: ref -> replay

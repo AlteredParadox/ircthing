@@ -144,3 +144,19 @@ test("lost acknowledgments keep the exchange; refusals change nothing", () => {
 	is(refused.cred, null);
 	is(refused.error, "needs TLS");
 });
+
+// The IRC connection is replaced while a registration is owed: the hub
+// reports the exchange as failed, and the dialog retires it — password
+// included — instead of holding it for an answer that cannot come.
+test("a lost connection ends the exchange and retires its credentials", () => {
+	let st = registrationTimeout(registrationSent(sending, "register", first, undefined));
+	st = registrationStep(st, { step: "register", result: "failed", code: "CONNECTION_LOST", message: "replaced" });
+	is(st.pending, "");
+	is(st.cred, null);
+	is(st.phase, "form");
+	// A later registration installs its own password.
+	const next = { account: "me", password: "second-pw" };
+	st = registrationSent({ ...st, phase: "sending" }, "register", next, undefined);
+	st = registrationStep(st, { step: "register", result: "success", message: "ok" });
+	is(st.cred.password, "second-pw");
+});

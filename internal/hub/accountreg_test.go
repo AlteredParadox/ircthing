@@ -90,7 +90,11 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 	h := s.hub
 	// Each request below stands for a separate exchange: its answer is
 	// taken as given, which frees the network's one slot.
-	answered := func() { h.clearRegistration("libera", ^uint64(0)) }
+	answered := func() {
+		h.mu.Lock()
+		delete(h.regPending, "libera")
+		h.mu.Unlock()
+	}
 	s.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "correct horse battery"}))
 	recv(t, s, "ok")
 	answered()
@@ -396,4 +400,25 @@ func (c *answersAtOnce) SendSecret(m *ircv4.Message) (uint64, error) {
 	gen, err := c.fakeConn.SendSecret(m)
 	c.answer()
 	return gen, err
+}
+
+// When the connection a request went out on is replaced, the hub drops the
+// reservation — and says so to the session that owned it. Otherwise the
+// dialog would keep the exchange, and the password it sent, as still owed.
+func TestLostRegistrationIsReportedToItsOwner(t *testing.T) {
+	h, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	s.Handle(context.Background(), request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Account: "wanted", Password: "hunter2"}))
+	recv(t, s, "ok")
+	conn.connGen.Add(1) // the IRC connection is replaced
+	h.clearRegistration("libera", conn.ConnGeneration())
+	got := decode[AccountRegistrationData](t, recv(t, s, "account_registration"))
+	if got.Step != "register" || got.Result != "failed" || got.Code != "CONNECTION_LOST" || got.Account != "wanted" {
+		t.Fatalf("notice to the owner = %+v", got)
+	}
+	// Nothing is said when nothing was pending, or for the current generation.
+	h.clearRegistration("libera", conn.ConnGeneration())
+	s.Handle(context.Background(), request(t, "verify_account", 2, VerifyAccountReq{Network: "libera", Code: "c0de"}))
+	recv(t, s, "ok")
+	h.clearRegistration("libera", conn.ConnGeneration())
+	expectSilence(t, s)
 }
