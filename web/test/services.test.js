@@ -22,7 +22,7 @@ test("servicesTarget recognises services bots, not channels or ordinary nicks", 
 	for (const t of ["NickServ", "chanserv", "AuthServ", "NickServ@services.libera.chat", "Q@CServe.quakenet.org", "x@channels.undernet.org"]) {
 		is(servicesTarget(t), true, t);
 	}
-	for (const t of ["Q", "x", "alice", "#nickserv", "observ", "", undefined, "q@"]) {
+	for (const t of ["Q", "x", "alice", "#nickserv", "observ", "Conserv", "preserv@host", "", undefined, "q@"]) {
 		is(servicesTarget(t), false, String(t));
 	}
 });
@@ -34,6 +34,10 @@ test("what is said to services is not kept for Up/Down recall", () => {
 	is(sensitiveInput("/notice Q@CServe.quakenet.org AUTH me pw", "#go"), true);
 	// Plain text typed in a services query.
 	is(sensitiveInput("IDENTIFY hunter2", "NickServ"), true);
+	// So is anything else that is sent to that query: an escaped slash, /me.
+	is(sensitiveInput("//identify hunter2", "NickServ"), true);
+	is(sensitiveInput("/me whispers hunter2", "NickServ"), true);
+	is(sensitiveInput("/me waves", "#go"), false);
 	// Everything else is recalled as before.
 	is(sensitiveInput("/msg alice hello", "*"), false);
 	is(sensitiveInput("hello", "#go"), false);
