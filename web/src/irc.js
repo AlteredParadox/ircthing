@@ -184,6 +184,12 @@ export function renderable(ev, statusHost) {
 				kind: "system", mark: "•", markClass: "mode",
 				text: `${ev.sender} set mode ${line.params.slice(1).join(" ")}`,
 			};
+		case "RENAME": // draft/channel-rename: <old> <new> :<reason, may be empty>
+			return {
+				kind: "system", mark: "•", markClass: "mode",
+				text: `${ev.sender} renamed the channel from ${line.params[0] || "?"} to ${line.params[1] || "?"}` +
+					(line.params[2] ? ` (${line.params[2]})` : ""),
+			};
 		case "TOPIC":
 			return { kind: "system", mark: "•", markClass: "mode", text: `${ev.sender} set the topic: ${last}` };
 		default:
@@ -685,6 +691,7 @@ const CMD_PARSERS = Object.assign(Object.create(null), {
 			? err("usage: /nick <newnick>")
 			: { type: "cmd", command: "NICK", params: [rest] },
 	topic: parseTopicCmd,
+	rename: parseRenameCmd,
 	whois: nickArgCmd("WHOIS"),
 	whowas: nickArgCmd("WHOWAS"),
 	who: nickArgCmd("WHO"),
@@ -723,6 +730,17 @@ function parseTopicCmd(rest, buffer, chantypes, err) {
 	if (!rest) return err("usage: /topic <text>, or /topic -delete to clear it");
 	if (rest === "-delete") return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
 	return { type: "cmd", command: "TOPIC", params: [buffer, rest] };
+}
+
+// parseRenameCmd: /rename <new-name> [reason] renames the current channel
+// (draft/channel-rename; the server decides whether we may).
+function parseRenameCmd(rest, buffer, chantypes, err) {
+	if (!isChannelName(buffer, chantypes)) return err("/rename: not in a channel");
+	const sp = rest.search(/\s/);
+	const to = sp === -1 ? rest : rest.slice(0, sp);
+	const reason = sp === -1 ? "" : rest.slice(sp + 1).trim();
+	if (!isChannelName(to, chantypes)) return err("usage: /rename <new-channel-name> [reason]");
+	return { type: "cmd", command: "RENAME", params: reason ? [buffer, to, reason] : [buffer, to] };
 }
 
 function parseNoticeCmd(rest, _buffer, _ct, err) {

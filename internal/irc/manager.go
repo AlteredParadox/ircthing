@@ -2136,10 +2136,54 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	}
 	m.noteOwnIdent(in)
 	m.roster.handle(m.Nick(), in)
+	if in.Command == "RENAME" {
+		m.renameJoinIntent(in.Param(0), strings.Clone(in.Param(1)))
+	}
 	if err := m.trackJoinIntent(in); err != nil {
 		return affected, err
 	}
 	return affected, nil
+}
+
+// renameJoinIntent carries a channel's per-connection bookkeeping over to
+// its new name after a RENAME (draft/channel-rename): the rejoin intent and
+// its key — so a reconnect rejoins the channel under the name it has now —
+// and the "already asked" marks for NAMES and WHOX. Anyone may have renamed
+// it; what matters is that we are in it. A new name we could not rejoin
+// (framing, length — see rememberJoinIntent) is dropped from the set rather
+// than stored. Read-loop only, like every other write to m.joined.
+func (m *Manager) renameJoinIntent(from, to string) {
+	if to == "" || !m.isup.IsChannel(to) {
+		return
+	}
+	fromKey, toKey := m.isup.Fold(from), m.isup.Fold(to)
+	for spelled, key := range m.joined {
+		if m.isup.Fold(spelled) != fromKey {
+			continue
+		}
+		delete(m.joined, spelled)
+		if m.rejoinable(to, key) {
+			m.joined[to] = key
+		} else if m.rejoinable(to, "") {
+			m.joined[to] = ""
+		}
+	}
+	m.keysMu.Lock()
+	if key, ok := m.joinKeys[fromKey]; ok {
+		delete(m.joinKeys, fromKey)
+		m.joinKeys[toKey] = key
+	}
+	m.keysMu.Unlock()
+	m.namesMu.Lock()
+	if asked, ok := m.namesReq[fromKey]; ok {
+		delete(m.namesReq, fromKey)
+		m.namesReq[toKey] = asked
+	}
+	m.namesMu.Unlock()
+	if done, ok := m.whoxDone[fromKey]; ok {
+		delete(m.whoxDone, fromKey)
+		m.whoxDone[toKey] = done
+	}
 }
 
 // autoReply sends the responses a live line can solicit: CTCP replies

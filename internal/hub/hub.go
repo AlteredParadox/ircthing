@@ -472,6 +472,9 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 			if ev.Msg.Param(0) == "CHATHISTORY" {
 				h.historyFailed(ctx, c, ev)
 			}
+			if ev.Msg.Param(0) == "JOIN" && ev.Msg.Param(1) == "CHANNEL_RENAMED" {
+				h.followRename(ctx, c, ev)
+			}
 		}
 		if txt := strings.TrimSpace(strings.Join(ev.Msg.Params, " ")); txt != "" {
 			h.broadcast(envelope("server_info", 0, ServerInfoData{
@@ -558,6 +561,11 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		h.applyReaction(ctx, c, ev, replay, batch)
 		if !replay {
 			h.relayTyping(ctx, ev, c)
+		}
+		return nil
+	case "RENAME": // draft/channel-rename: the buffer follows the channel
+		if !replay {
+			h.applyRename(ctx, c, ev)
 		}
 		return nil
 	case "MARKREAD": // marker state, never persisted

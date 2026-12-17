@@ -1,0 +1,135 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package hub
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"ircthing/internal/irc"
+	"ircthing/internal/store"
+
+	ircv4 "gopkg.in/irc.v4"
+)
+
+func renameHarness(t *testing.T) (*Hub, *fakeConn, *Session, context.Context, func(lines ...string)) {
+	t.Helper()
+	h := newTestHub(t)
+	// We are in #here (and nowhere else) as far as the connection knows.
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#here": {{Nick: "AlteredParadox"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for i, id := range []string{"a", "b"} {
+		if _, err := h.store.Append(ctx, "libera", "#boaring", store.Message{
+			Time: time.UnixMilli(int64(1000 * (i + 1))), MsgID: id, Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #boaring :" + id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	t.Cleanup(s.Close)
+	feed := func(lines ...string) {
+		for _, l := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(l), Time: time.Now()}
+		}
+	}
+	return h, conn, s, ctx, feed
+}
+
+// A RENAME moves the stored buffer to the channel's new name, tells clients
+// to re-key, and leaves a line in the scrollback saying so.
+func TestChannelRenameMovesTheBuffer(t *testing.T) {
+	h, _, s, ctx, feed := renameHarness(t)
+	feed(":op!u@h RENAME #BOARING #boring :Typo fix")
+
+	if got := decode[BufferRenamedData](t, recv(t, s, "buffer_renamed")); got != (BufferRenamedData{Network: "libera", From: "#boaring", To: "#boring"}) {
+		t.Fatalf("buffer_renamed = %+v", got)
+	}
+	ev := decode[EventData](t, recv(t, s, "event"))
+	if ev.Command != "RENAME" || ev.Buffer != "#boring" || ev.Sender != "op" {
+		t.Fatalf("scrollback line = %+v", ev)
+	}
+	msgs, err := h.store.Latest(ctx, "libera", "#boring", 10)
+	if err != nil || len(msgs) != 3 || msgs[0].MsgID != "a" || msgs[2].Command != "RENAME" {
+		t.Fatalf("#boring holds %+v (err %v), want a, b and the RENAME line", msgs, err)
+	}
+	if old, _ := h.store.Latest(ctx, "libera", "#boaring", 10); len(old) != 0 {
+		t.Fatalf("the old name still holds %+v", old)
+	}
+
+	// A case-only rename announces the respelling too.
+	feed(":op!u@h RENAME #boring #Boring :")
+	if got := decode[BufferRenamedData](t, recv(t, s, "buffer_renamed")); got.From != "#boring" || got.To != "#Boring" {
+		t.Fatalf("case-only buffer_renamed = %+v", got)
+	}
+	recv(t, s, "event")
+}
+
+// Ignored: a replayed RENAME (history, not a rename happening now), and
+// names that are not channels or could not be stored.
+func TestChannelRenameIgnored(t *testing.T) {
+	h, _, s, ctx, feed := renameHarness(t)
+	feed(
+		":srv BATCH +r1 chathistory #boaring",
+		"@batch=r1;time=2026-07-15T00:00:01.000Z :op!u@h RENAME #boaring #elsewhere :old news",
+		":srv BATCH -r1",
+	)
+	recv(t, s, "history_changed")
+	feed(
+		":op!u@h RENAME #boaring notachannel :x",
+		":op!u@h RENAME #boaring #a,#b :x",
+		":op!u@h RENAME #boaring",
+	)
+	expectSilence(t, s)
+	if msgs, _ := h.store.Latest(ctx, "libera", "#boaring", 10); len(msgs) != 2 {
+		t.Fatalf("#boaring holds %d rows, want the two seeded ones untouched", len(msgs))
+	}
+}
+
+// FAIL JOIN CHANNEL_RENAMED: the channel we asked for has a new name — join
+// that one, unless we are already in it.
+func TestChannelRenamedRedirectIsFollowed(t *testing.T) {
+	_, conn, s, _, feed := renameHarness(t)
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed")
+	recv(t, s, "server_info")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(conn.sentMsgs()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if sent := conn.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #bar" {
+		t.Fatalf("sent = %v, want JOIN #bar", sent)
+	}
+
+	// Already there: nothing more to send. Malformed ones are ignored.
+	feed(
+		":srv FAIL JOIN CHANNEL_RENAMED #old #here :The channel has been renamed",
+		":srv FAIL JOIN CHANNEL_RENAMED #same #SAME :loop",
+		":srv FAIL JOIN CHANNEL_RENAMED #foo notachannel :x",
+	)
+	for i := 0; i < 3; i++ {
+		recv(t, s, "server_info")
+	}
+	if sent := conn.sentMsgs(); len(sent) != 1 {
+		t.Fatalf("sent = %v, want nothing beyond the first JOIN", sent)
+	}
+}

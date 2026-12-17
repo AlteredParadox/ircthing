@@ -1192,6 +1192,26 @@ export function App() {
 			}
 		});
 
+		// A channel changed its name (draft/channel-rename) and the hub
+		// moved its buffer along. Whatever we hold is under the old key:
+		// drop it — history reloads under the new name — and follow the
+		// rename if that buffer was the one showing.
+		on("buffer_renamed", (d) => {
+			const wasActive = activeKeyRef.current === bufKey(d.network, d.from);
+			forgetBuffer(d.network, d.from);
+			if (wasActive) {
+				// forgetBuffer moved the selection to a neighbour; the
+				// selection that matters is the renamed buffer, made last.
+				setBuffers((b) => {
+					const key = bufKey(d.network, d.to);
+					return b[key] ? b : { ...b, [key]: makeBuffer(d.network, d.to) };
+				});
+				select(d.network, d.to);
+			}
+			clearTimeout(bufRefresh);
+			bufRefresh = setTimeout(refreshBuffers, 300);
+		});
+
 		// Another device closed a buffer; drop it here too.
 		on("buffer_closed", (d) => {
 			forgetBuffer(d.network, d.buffer);

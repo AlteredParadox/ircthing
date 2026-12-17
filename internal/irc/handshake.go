@@ -44,6 +44,9 @@ var wantedCaps = []string{
 	"draft/event-playback",
 	"draft/message-redaction",
 	"draft/no-implicit-names", // pre-ratification name, see Manager.noImplicitNames
+	// draft/channel-rename: the server tells us a channel changed its name
+	// (RENAME) instead of faking a PART and JOIN — see roster.renameChannel.
+	"draft/channel-rename",
 	// draft/extended-isupport: RPL_ISUPPORT before registration completes,
 	// see handleCapACK and Manager.register.
 	"draft/extended-isupport",
