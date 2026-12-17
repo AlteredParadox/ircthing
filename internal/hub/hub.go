@@ -1232,6 +1232,10 @@ var serverInfoNumerics = map[string]bool{
 	// WHOIS (server/signoff time, account, real host). Those reach here only
 	// when no WHOIS card is open for the nick — see accumulateWhois.
 	"314": true, "369": true, "312": true, "330": true, "338": true, "378": true,
+	// The remaining WHOIS detail lines. Normally fields of a card; shown as
+	// reply lines only when no card is open for the nick — the tail of a
+	// WHOIS that timed out, which must not be dropped without a trace.
+	"313": true, "317": true, "319": true, "335": true, "671": true, "276": true, "320": true, "379": true,
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
 	"221": true,                                        // our user modes ("/mode <ournick>")
@@ -1390,6 +1394,14 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 			w = nil // a real WHOIS for the same nick takes over
 		}
 		if w == nil {
+			// Only the identity line opens a card. A detail line with no
+			// card open belongs to nothing we are building — a straggler of
+			// a WHOIS that timed out, say — and opening one for it would let
+			// the terminator publish a partial card with no identity. It is
+			// left to serverInfo, like a WHOWAS detail line.
+			if m.Command != "311" {
+				return false
+			}
 			sweepWhois(whois, ev.Time)
 			if _, replacing := whois[key]; !replacing && len(whois) >= maxOpenWhois {
 				return true // consumed but not tracked: bound the map
