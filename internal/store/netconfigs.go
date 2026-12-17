@@ -360,9 +360,48 @@ func checkReplaceNetworkLimit(ctx context.Context, tx *sql.Tx, renamed bool, old
 	return nil
 }
 
+// Settings that belong to ONE network and share its lifecycle: the key is
+// the prefix followed by the network's name. They are removed with the
+// network and moved when it is renamed, in the same transaction (see
+// deleteNetworkSettings / moveNetworkSettings) — otherwise a network
+// re-created under an old name would inherit them: a chathistory discovery
+// watermark from history that no longer exists, say.
+const (
+	// ChatHistoryTargetsPrefix keys the CHATHISTORY TARGETS watermark.
+	ChatHistoryTargetsPrefix = "chathistory_targets:"
+	// ChatHistoryPurgedPrefix keys the purge cutoffs of closed queries.
+	ChatHistoryPurgedPrefix = "chathistory_purged:"
+)
+
+var networkSettingPrefixes = []string{ChatHistoryTargetsPrefix, ChatHistoryPurgedPrefix}
+
+// deleteNetworkSettings removes a network's own settings.
+func deleteNetworkSettings(ctx context.Context, tx *sql.Tx, name string) error {
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, prefix+name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// moveNetworkSettings carries a network's own settings over to its new
+// name, replacing whatever a previous network of that name left there.
+func moveNetworkSettings(ctx context.Context, tx *sql.Tx, oldName, name string) error {
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, prefix+name); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE settings SET key = ? WHERE key = ?`, prefix+name, prefix+oldName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // moveNetworkHistory retires oldName inside ReplaceNetworkConfig's
 // transaction: the networks row (and everything cascading from it) moves to
-// the new name and the old definition row goes.
+// the new name, its own settings with it, and the old definition row goes.
 func moveNetworkHistory(ctx context.Context, tx *sql.Tx, oldName, name string) error {
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE networks SET name = ? WHERE user_id = ? AND name = ?`,
@@ -375,6 +414,9 @@ func moveNetworkHistory(ctx context.Context, tx *sql.Tx, oldName, name string) e
 			defaultUserID, name); row.Scan(&taken) == nil {
 			return fmt.Errorf("network %q already has stored history", name)
 		}
+		return err
+	}
+	if err := moveNetworkSettings(ctx, tx, oldName, name); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
@@ -419,6 +461,9 @@ func (s *Store) DeleteNetworkWithSettings(ctx context.Context, name string, sett
 	}
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM networks WHERE user_id = ? AND name = ?`, defaultUserID, name); err != nil {
+		return err
+	}
+	if err := deleteNetworkSettings(ctx, tx, name); err != nil {
 		return err
 	}
 	for k, v := range settings {
@@ -479,6 +524,14 @@ func (s *Store) DeleteNetworkByPageID(ctx context.Context, id int64) error {
 		WHERE user_id = ? AND name =
 			(SELECT name FROM network_configs WHERE rowid = ?)`, defaultUserID, id); err != nil {
 		return err
+	}
+	// Its own settings too (see deleteNetworkSettings), still by SQL only.
+	for _, prefix := range networkSettingPrefixes {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM settings WHERE key = ? ||
+				(SELECT name FROM network_configs WHERE rowid = ?)`, prefix, id); err != nil {
+			return err
+		}
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM network_configs WHERE rowid = ?`, id)
 	if err != nil {

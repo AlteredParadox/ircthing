@@ -34,11 +34,13 @@ import (
 // a channel we are in, and (roster known) comes from a member of it.
 func TestChannelContextRouting(t *testing.T) {
 	inGo := map[string][]irc.Member{
-		"#go":    {{Nick: "AlteredParadox"}, {Nick: "Bot"}, {Nick: "alice"}},
-		"#lazy":  {{Nick: "AlteredParadox"}}, // roster not fetched yet
+		"#go": {{Nick: "AlteredParadox"}, {Nick: "Bot"}, {Nick: "alice"}},
+		// NAMES never fetched (no-implicit-names), but two people have joined
+		// since we did: a partial list, not proof of who is absent.
+		"#lazy":  {{Nick: "AlteredParadox"}, {Nick: "carol"}, {Nick: "dave"}},
 		"#other": {{Nick: "AlteredParadox"}, {Nick: "alice"}},
 	}
-	c := &fakeConn{name: "libera", nick: "AlteredParadox", chans: inGo}
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", chans: inGo, partialNames: map[string]bool{"#lazy": true}}
 	cases := []struct {
 		name, line string
 		want       string // "" = tag not honoured
@@ -46,7 +48,7 @@ func TestChannelContextRouting(t *testing.T) {
 		{"bot notice in context", "@+channel-context=#go :bot!b@h NOTICE AlteredParadox :I'm helping.", "#go"},
 		{"privmsg in context", "@+channel-context=#go :bot!b@h PRIVMSG AlteredParadox :hi", "#go"},
 		{"pre-ratification tag name", "@+draft/channel-context=#go :bot!b@h NOTICE AlteredParadox :hi", "#go"},
-		{"roster not fetched: accepted", "@+channel-context=#lazy :bot!b@h NOTICE AlteredParadox :hi", "#lazy"},
+		{"member list incomplete: accepted", "@+channel-context=#lazy :bot!b@h NOTICE AlteredParadox :hi", "#lazy"},
 		{"sender not in that channel", "@+channel-context=#other :bot!b@h NOTICE AlteredParadox :hi", ""},
 		{"channel we are not in", "@+channel-context=#elsewhere :bot!b@h NOTICE AlteredParadox :hi", ""},
 		{"value is not a channel", "@+channel-context=alice :bot!b@h NOTICE AlteredParadox :hi", ""},
@@ -269,14 +271,62 @@ func TestChannelContextReplayRefreshesTheChannel(t *testing.T) {
 	feed(
 		":srv BATCH +h1 chathistory bot",
 		"@batch=h1;time=2026-07-15T00:00:02.000Z :bot!b@h REDACT AlteredParadox ctx1 :oops",
+	)
+	// The deletion reaches clients as a tombstone at once — not only at the
+	// batch's close, which a dropped connection would never reach.
+	if red := decode[RedactData](t, recv(t, s, "redact")); red.Buffer != "#go" || red.MsgID != "ctx1" {
+		t.Fatalf("redact push during replay = %+v, want ctx1 in #go", red)
+	}
+	feed(
 		"@batch=h1;msgid=ctx2;time=2026-07-15T00:00:03.000Z;+channel-context=#go :bot!b@h NOTICE AlteredParadox :a second answer",
 		":srv BATCH -h1",
 	)
-	changed("replayed redaction and context message")
+	changed("replayed context message")
 	msgs, err := h.store.Latest(ctx, "libera", "#go", 10)
 	if err != nil || len(msgs) != 2 || !msgs[0].Redacted || msgs[1].MsgID != "ctx2" {
 		t.Fatalf("#go after the replay: %+v (err %v), want ctx1 scrubbed and ctx2 filed", msgs, err)
 	}
+}
+
+// The hub flags private-in-channel rows itself, with the network's own
+// channel types — the browser has neither those nor the status prefixes.
+func TestEventDataMarksPrivateRows(t *testing.T) {
+	h := newTestHub(t)
+	conn := &plusChannels{fakeConn: &fakeConn{ch: make(chan irc.Event, 1), name: "ircnet", nick: "AlteredParadox"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "ircnet")
+	row := func(buffer, raw string) store.Message {
+		return store.Message{Network: "ircnet", Target: buffer, Command: "NOTICE", Sender: "bot", Raw: raw}
+	}
+	for _, tc := range []struct {
+		name string
+		m    store.Message
+		want bool
+	}{
+		{"private notice filed in a + channel", row("+modeless", "@+channel-context=+modeless :bot!b@h NOTICE AlteredParadox :help"), true},
+		{"after that channel was renamed", row("+renamed", "@+channel-context=+modeless :bot!b@h NOTICE AlteredParadox :help"), true},
+		{"a message to the + channel itself", row("+modeless", "@+channel-context=+modeless :bot!b@h NOTICE +modeless :hi"), false},
+		{"the same line in the sender's query", row("bot", "@+channel-context=+modeless :bot!b@h NOTICE AlteredParadox :help"), false},
+		{"no tag", row("+modeless", ":bot!b@h NOTICE AlteredParadox :help"), false},
+	} {
+		if got := h.eventDataFor(tc.m).Private; got != tc.want {
+			t.Errorf("%s: private = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// A network with no connection object falls back to the usual types.
+	gone := store.Message{Network: "gone", Target: "#go", Command: "PRIVMSG", Raw: "@+channel-context=#go :bot!b@h PRIVMSG me :help"}
+	if !h.eventDataFor(gone).Private {
+		t.Error("a private row of a network without a connection is not flagged")
+	}
+}
+
+// plusChannels is a connection whose network also has "+" channels.
+type plusChannels struct{ *fakeConn }
+
+func (p *plusChannels) IsChannel(target string) bool {
+	return target != "" && strings.ContainsRune("#&+", rune(target[0]))
 }
 
 // A stored private-in-channel row is recognised by what it is — a private
@@ -334,4 +384,19 @@ func TestChannelContextReplayStaysWithTheLiveCopy(t *testing.T) {
 			t.Fatalf("%q holds %d rows after the replay, want %d", buffer, len(msgs), want)
 		}
 	}
+}
+
+// InChannel mirrors the manager's: the fake's rosters are complete unless a
+// test lists the channel in partialNames ("NAMES not received yet").
+func (f *fakeConn) InChannel(channel, nick string) (member, known, joined bool) {
+	ms, ok := f.chans[channel]
+	if !ok {
+		return false, false, false
+	}
+	for _, m := range ms {
+		if foldRFC1459(m.Nick) == foldRFC1459(nick) {
+			member = true
+		}
+	}
+	return member, !f.partialNames[channel], true
 }

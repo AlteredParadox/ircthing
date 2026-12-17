@@ -125,6 +125,11 @@ type channelState struct {
 	topic   string
 	members map[string]Member // folded nick -> member
 	pending map[string]Member // NAMES accumulation until 366
+	// named is set once a NAMES reply has completed for this channel: only
+	// then is absence from members proof that a nick is not in it. Before
+	// that the roster is just whoever we happened to see join (under
+	// no-implicit-names nothing is fetched until the channel is viewed).
+	named bool
 	// bytes is the running memberBytes sum over members + pending, plus the
 	// topic — this channel's share of the roster byte budget. Kept in step
 	// by put/del/setTopic; recomputed wholesale on the 366 swap.
@@ -216,6 +221,20 @@ func (r *roster) channelsWith(nick string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// inChannel answers one membership question without copying the roster:
+// whether we are in the channel at all (joined), whether its member list is
+// complete — a NAMES reply has finished (known) — and whether nick is on it.
+func (r *roster) inChannel(channel, nick string) (member, known, joined bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.chans[r.foldKey(channel)]
+	if st == nil {
+		return false, false, false
+	}
+	_, member = st.members[r.foldKey(nick)]
+	return member, st.named, true
 }
 
 // channel returns the topic and a nick-sorted member snapshot.
@@ -542,6 +561,7 @@ func (r *roster) namesEnd(m *ircv4.Message) {
 	}
 	st.members = st.pending
 	st.pending = nil
+	st.named = true
 	// One O(members) recompute per completed burst: the swap dropped the
 	// old members map and the merge rewrote pending values in place.
 	st.recomputeBytes()

@@ -502,6 +502,14 @@ func (m *Manager) Channel(name string) (topic string, members []Member, ok bool)
 	return m.roster.channel(name)
 }
 
+// InChannel reports whether we are in channel (joined), whether its member
+// list is complete — NAMES has been received; under no-implicit-names that
+// only happens once the channel is looked at (known) — and whether nick is
+// on the list.
+func (m *Manager) InChannel(channel, nick string) (member, known, joined bool) {
+	return m.roster.inChannel(channel, nick)
+}
+
 // ChannelPage is the transport-facing bounded roster snapshot: up to limit
 // members whose folded key sorts strictly after the `after` cursor ("" =
 // first page; see roster.channelPage for the paging contract). Channel stays
@@ -1968,7 +1976,14 @@ func (m *Manager) readMessage(lc *liveConn) (*ircv4.Message, error) {
 			return nil, fmt.Errorf("ping timeout: no traffic for %s after keepalive PING", m.cfg.PingTimeout)
 		}
 		pinged = true
-		if err := lc.send([]*ircv4.Message{newMsg("PING", "keepalive")}); err != nil {
+		// On the urgent lane, like a PONG: PingTimeout is already running, so
+		// the probe must not sit behind throttled traffic. After a large
+		// multiline batch the flood bucket can be minutes in debt (the batch
+		// is charged, not paced — see writeBatchBody), and a PING queued on
+		// the internal lane would still be waiting when the timeout declared
+		// a healthy connection dead.
+		lc.sendUrgent(newMsg("PING", "keepalive"))
+		if err := context.Cause(lc.cctx); err != nil {
 			return nil, err
 		}
 	}

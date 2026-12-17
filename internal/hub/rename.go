@@ -94,7 +94,7 @@ func (h *Hub) applyRename(ctx context.Context, c Conn, ev irc.Event) {
 		h.broadcast(envelope("buffer_renamed", 0, BufferRenamedData{Network: ev.Network, From: oldName, To: newName}))
 	}
 	if aerr == nil && stored.ID != 0 {
-		h.broadcast(envelope("event", 0, eventData(stored)))
+		h.broadcast(envelope("event", 0, h.eventDataFor(stored)))
 	}
 	h.bufferMutationMu.Unlock()
 
@@ -150,7 +150,7 @@ type renameRedirect struct {
 // neither saved. The redirect is remembered instead, and the old entry is
 // replaced by the new one when our own JOIN of the new name comes back
 // (takeRedirect, from persistAutojoin).
-func (h *Hub) followRename(_ context.Context, c Conn, ev irc.Event) {
+func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 	from, to := ev.Msg.Param(2), ev.Msg.Param(3)
 	if len(ev.Msg.Params) < 5 || !validRename(c, from, to) || c.Fold(from) == c.Fold(to) {
 		return
@@ -176,7 +176,7 @@ func (h *Hub) followRename(_ context.Context, c Conn, ev irc.Event) {
 	}
 	h.mu.Unlock()
 	params := []string{to}
-	if key := c.ChannelKey(from); key != "" && netconf.ValidChannelKey(key) {
+	if key := h.joinKeyFor(ctx, c, ev.Network, from); key != "" {
 		params = append(params, key)
 	}
 	if err := c.Send(&ircv4.Message{Command: "JOIN", Params: params}); err != nil {
@@ -185,6 +185,35 @@ func (h *Hub) followRename(_ context.Context, c Conn, ev irc.Event) {
 		delete(h.renameRedirects[ev.Network], folded)
 		h.mu.Unlock()
 	}
+}
+
+// joinKeyFor returns the key to join a channel with: the one used on this
+// connection if any, else the one saved with the network. The fallback is
+// what a redirect after a reconnect needs — the automatic rejoin sends the
+// saved key without the connection recording it, so a keyed channel renamed
+// while we were away would otherwise be re-joined without its key and
+// refused.
+func (h *Hub) joinKeyFor(ctx context.Context, c Conn, network, channel string) string {
+	if key := c.ChannelKey(channel); key != "" {
+		if netconf.ValidChannelKey(key) {
+			return key
+		}
+		return ""
+	}
+	stored, found, err := h.store.NetworkConfig(ctx, network)
+	if err != nil || !found || stored.Oversized {
+		return ""
+	}
+	nc, err := netconf.Parse([]byte(stored.Config))
+	if err != nil {
+		return ""
+	}
+	for ch, key := range nc.ChannelKeys {
+		if c.Fold(ch) == c.Fold(channel) && netconf.ValidChannelKey(key) {
+			return key
+		}
+	}
+	return ""
 }
 
 // takeRedirect returns (and forgets) the old channel name whose
