@@ -811,7 +811,7 @@ var commandSpec = map[string]struct{ min, max int }{
 	"JOIN":   {1, 2}, // channel [key]
 	"PART":   {1, 2}, // channel [reason]
 	"NICK":   {1, 1},
-	"TOPIC":  {1, 2}, // channel [new topic]
+	"TOPIC":  {1, 2}, // channel [new topic]; an empty topic clears it
 	"WHOIS":  {1, 2}, // [server] nick
 	"WHOWAS": {1, 2}, // nick [count]
 	"WHO":    {1, 2}, // mask [flags]
@@ -840,7 +840,16 @@ func (s *Session) handleCommand(ctx context.Context, env Envelope) {
 		s.push(errEnvelope(env.Seq, "bad_request", "wrong number of parameters"))
 		return
 	}
-	if !validCommandParams(d.Params) {
+	checked := d.Params
+	if cmd == "TOPIC" && len(checked) == 2 && checked[1] == "" {
+		// "TOPIC <channel> :" clears the topic (Modern IRC: "If <topic> is
+		// an empty string, the topic for the channel will be cleared") — the
+		// one place an empty parameter is meaningful. The channel is still
+		// validated as a NON-final parameter (no spaces, no leading ':'), so
+		// a stand-in takes the empty topic's place for the check.
+		checked = []string{checked[0], "-"}
+	}
+	if !validCommandParams(checked) {
 		s.push(errEnvelope(env.Seq, "bad_request", "invalid parameter"))
 		return
 	}
