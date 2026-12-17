@@ -2163,7 +2163,7 @@ const whoxToken = "152"
 // 2026-07-16; ISUPPORT WHOX gates it). Fields: t oken, n ick, f lags
 // (H/G away), a ccount. Members joining later are covered by
 // extended-join; changes by away-notify/account-notify. Once per channel
-// per connection.
+// per JOIN: a fresh self-JOIN re-arms it (see rememberJoinIntent).
 func (m *Manager) maybeWHOX(channel string) *ircv4.Message {
 	if channel == "" || len(channel) > maxChannelNameBytes {
 		return nil
@@ -2290,6 +2290,13 @@ func (m *Manager) rememberJoinIntent(ch string) error {
 	m.namesMu.Lock()
 	delete(m.namesReq, m.isup.Fold(ch))
 	m.namesMu.Unlock()
+	// The same goes for the WHOX done after NAMES: a self-PART or KICK
+	// dropped the channel's roster, so the members already present when we
+	// come back need their account and away state fetched again
+	// (account-notify: "When joining a channel, query the channel using
+	// WHO"; away-notify: "Execute WHO when joining a channel"). Without
+	// this they stayed blank until the next reconnect.
+	delete(m.whoxDone, m.isup.Fold(ch))
 	return nil
 }
 
