@@ -244,10 +244,28 @@ func (h *Hub) releaseRegistration(network string, id uint64) {
 // keep its slot. A reservation not yet sent (gen 0) is left to its sender.
 func (h *Hub) clearRegistration(network string, gen uint64) {
 	h.mu.Lock()
-	if p, ok := h.regPending[network]; ok && p.gen != 0 && p.gen < gen {
+	p, ok := h.regPending[network]
+	lost := ok && p.gen != 0 && p.gen < gen
+	if lost {
 		delete(h.regPending, network)
 	}
 	h.mu.Unlock()
+	if lost {
+		h.lostRegistration(network, p)
+	}
+}
+
+// lostRegistration tells the session whose request was pending that its
+// answer will not come: the connection it was sent on is gone. Without
+// this the dialog would go on holding the exchange — and the password it
+// sent — as still owed, and could later take another exchange's outcome
+// for it. It arrives as an ordinary failure of that step, so the dialog
+// ends the exchange exactly as it would on the server's own refusal.
+func (h *Hub) lostRegistration(network string, p pendingRegistration) {
+	p.s.push(envelope("account_registration", 0, AccountRegistrationData{
+		Network: network, Step: p.step, Result: "failed", Code: "CONNECTION_LOST", Account: p.account,
+		Message: "The connection to the network was replaced before the server answered. If the account was created all the same, registering again will say so.",
+	}))
 }
 
 // sendRegistration sends the command and acks the request. The error text

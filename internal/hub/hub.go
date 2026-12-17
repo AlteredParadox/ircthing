@@ -324,8 +324,12 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 		// saved and so replaced by a new manager — whose generations start
 		// over): whatever registration was pending on it will not be
 		// answered, and must not keep the slot from its successor.
+		lost, pending := h.regPending[name]
 		delete(h.regPending, name)
 		h.mu.Unlock()
+		if pending {
+			h.lostRegistration(name, lost) // its owner must not wait for it
+		}
 	}()
 
 	// Open chathistory batches on this connection: ref -> replay
@@ -810,6 +814,13 @@ func (h *Hub) liveControlConsumed(ctx context.Context, c Conn, ev irc.Event, who
 // have: members_changed refetch hints, surfacing INVITEs, and the
 // backfill request our own JOIN triggers.
 func (h *Hub) liveHints(ctx context.Context, c Conn, ev irc.Event) {
+	// First of all: a JOIN that confirms a CHANNEL_RENAMED redirect moves
+	// what is stored under the old name (confirmJoin). It has to happen
+	// before anything below looks at the new name's history — the backfill
+	// our own JOIN triggers resumes from the newest stored message, and
+	// with the old scrollback not yet moved it would find none, fetch only
+	// the latest page, and leave a gap where more than a page was missed.
+	h.confirmJoin(ctx, c, ev)
 	if hint, affected := membersHint(ev.Msg); affected {
 		// Canonical spelling: clients key buffers by it (see history_changed).
 		// An empty hint (the channel-spanning QUIT/NICK/AWAY/ACCOUNT/CHGHOST)
@@ -858,7 +869,6 @@ func (h *Hub) liveHints(ctx context.Context, c Conn, ev irc.Event) {
 			h.requestLatest(c, ev.Msg.Param(0))
 		}
 	}
-	h.confirmJoin(ctx, c, ev)
 }
 
 // maxPersistedChannelLen bounds a channel name written to the stored config —
