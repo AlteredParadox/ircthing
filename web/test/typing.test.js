@@ -27,16 +27,25 @@ import {
 	updateTypingState,
 } from "../src/irc.js";
 
-// harness: TypingSender with a manual clock, recording notifications.
+// harness: TypingSender with a manual clock and scheduler, recording
+// notifications. tick advances the clock and runs any timer that came due.
 function sender(startAt = 100000) {
 	const sent = [];
 	let now = startAt;
-	const s = new TypingSender((state) => sent.push({ state, at: now }), () => now);
+	let timers = [];
+	const s = new TypingSender(
+		(state) => sent.push({ state, at: now }),
+		() => now,
+		(fn, ms) => timers.push({ fn, at: now + ms }),
+	);
 	return {
 		s,
 		sent,
 		tick(ms) {
 			now += ms;
+			const due = timers.filter((t) => t.at <= now);
+			timers = timers.filter((t) => t.at > now);
+			for (const t of due) t.fn();
 		},
 	};
 }
@@ -69,10 +78,43 @@ test("paused fires once while text rests, active resumes after", () => {
 test("clearing the input sends done once", () => {
 	const h = sender();
 	h.s.input("hello");
-	h.tick(100);
+	h.tick(3100);
 	h.s.input("");
 	h.s.input("");
 	eq(h.sent.map((x) => x.state), ["active", "done"]);
+});
+
+// The 3s throttle covers every notification, "done" included (typing spec:
+// "any typing notification is not sent within 3 seconds of another one").
+test("a done inside the throttle window waits for the window to close", () => {
+	const h = sender();
+	h.s.input("h");
+	h.tick(100);
+	h.s.input(""); // typed one character, deleted it
+	eq(h.sent.map((x) => x.state), ["active"]);
+	h.tick(2800); // 2.9s after the active: still inside
+	eq(h.sent.map((x) => x.state), ["active"]);
+	h.tick(200);
+	eq(h.sent.map((x) => [x.state, x.at - h.sent[0].at]), [["active", 0], ["done", 3100]]);
+});
+
+test("typing again, or sending, drops a waiting done", () => {
+	const again = sender();
+	again.s.input("h");
+	again.tick(100);
+	again.s.input("");
+	again.tick(100);
+	again.s.input("hi"); // resumed inside the window
+	again.tick(5000);
+	eq(again.sent.map((x) => x.state), ["active"]);
+
+	const sentMsg = sender();
+	sentMsg.s.input("h");
+	sentMsg.tick(100);
+	sentMsg.s.input("");
+	sentMsg.s.messageSent();
+	sentMsg.tick(5000);
+	eq(sentMsg.sent.map((x) => x.state), ["active"]);
 });
 
 test("slash commands never trigger typing", () => {

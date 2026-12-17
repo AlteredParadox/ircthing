@@ -782,7 +782,8 @@ func (f *fakeConn) Channel(string) (string, []irc.Member, bool) {
 	return "", nil, false
 }
 
-func (f *fakeConn) CapEnabled(string) bool { return false }
+func (f *fakeConn) CapEnabled(string) bool       { return false }
+func (f *fakeConn) ClientTagAllowed(string) bool { return true }
 
 func (f *fakeConn) IsChannel(t string) bool {
 	return t != "" && (t[0] == '#' || t[0] == '&')

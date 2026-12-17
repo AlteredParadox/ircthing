@@ -475,6 +475,10 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ClientTagAllowed reports whether the server relays the client-only tag
+// name (without its "+"), per ISUPPORT CLIENTTAGDENY.
+func (m *Manager) ClientTagAllowed(name string) bool { return m.isup.ClientTagAllowed(name) }
+
 // StatusPrefixes returns the ISUPPORT STATUSMSG prefix set (e.g. "~&@%+"),
 // or "" when the server does not advertise it.
 func (m *Manager) StatusPrefixes() string {

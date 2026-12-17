@@ -66,6 +66,9 @@ type Conn interface {
 	SendAll([]*ircv4.Message) error
 	Channel(name string) (topic string, members []irc.Member, ok bool)
 	CapEnabled(name string) bool
+	// ClientTagAllowed reports whether the server relays the client-only
+	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
+	ClientTagAllowed(name string) bool
 	IsChannel(target string) bool // per the network's ISUPPORT CHANTYPES
 	ChanTypes() string
 	// StatusPrefixes is the ISUPPORT STATUSMSG set (e.g. "~&@%+"): a
