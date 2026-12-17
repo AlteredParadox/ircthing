@@ -102,6 +102,14 @@ test("overlapping requests each capture; a capture is bounded", () => {
 	for (let i = 0; i < 1000; i++) rememberReaction(store, "k", { msgid: "m" + i, nick: "bob", reaction: "x" });
 	rememberReaction(store, "k", { nick: "bob", reaction: "x" }); // no msgid: ignored
 	is(c.length, 256);
+	// A capture that overflowed is marked and never replayed: it may hold an
+	// addition whose later withdrawal it missed.
+	is(c.overflow, true);
+	const page = [{ id: 1, msgid: "m0", raw: "a" }];
+	is(applyReactionLog(page, c), page);
+	const small = captureReactions(store, "k2");
+	rememberReaction(store, "k2", { msgid: "m0", nick: "bob", reaction: "x" });
+	is(small.overflow, undefined);
 });
 
 test("reactions count towards a row's retained size", () => {

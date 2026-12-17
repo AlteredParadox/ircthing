@@ -501,6 +501,18 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 			onReact: canReply ? onReact : null,
 		};
 	}, [list, canReply, buf?.key, onReplyJump, onReact]);
+
+	// The composer's chip quotes the parent as it is NOW, not as it was when
+	// Reply was clicked: once the message has been deleted its text must not
+	// live on here. The deletion is also written back into the saved chip,
+	// so it stays scrubbed when the parent is no longer loaded.
+	const replyParent = replyTo ? replyCtl.byMsgid.get(replyTo.msgid) : null;
+	const replyExcerpt = replyParent ? excerptOf(replyParent) : replyTo?.text || "";
+	useEffect(() => {
+		if (replyTo && replyParent?.redacted && replyTo.text !== excerptOf(replyParent)) {
+			setReplyFor(activeDraftKey, { ...replyTo, text: excerptOf(replyParent) });
+		}
+	}, [replyTo, replyParent]);
 	// Hide ignored senders from view (they are still stored, so
 	// un-ignoring reveals them live). Zero cost when nobody is ignored.
 	const ignoreKey = (ignoredNicks || []).join("\n");
@@ -824,7 +836,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 				{error && <div class="cmd-error">{error}</div>}
 				{replyTo && (
 					<div class="reply-chip">
-						<span class="reply-chip-text">Replying to <b>{replyTo.nick}</b>{replyTo.text ? ": " + replyTo.text : ""}</span>
+						<span class="reply-chip-text">Replying to <b>{replyTo.nick}</b>{replyExcerpt ? ": " + replyExcerpt : ""}</span>
 						<button type="button" class="reply-chip-x" title="Cancel reply (Esc)" onClick={() => setReplyFor(activeDraftKey, null)}>✕</button>
 					</div>
 				)}

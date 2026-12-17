@@ -315,10 +315,32 @@ func TestEventDataMarksPrivateRows(t *testing.T) {
 			t.Errorf("%s: private = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	// A network with no connection object falls back to the usual types.
-	gone := store.Message{Network: "gone", Target: "#go", Command: "PRIVMSG", Raw: "@+channel-context=#go :bot!b@h PRIVMSG me :help"}
-	if !h.eventDataFor(gone).Private {
-		t.Error("a private row of a network without a connection is not flagged")
+	// Without the network's channel types — no connection object, or one
+	// whose ISUPPORT has not arrived yet — the mark fails closed: a private
+	// row in a "+" channel is still flagged, though the default types do not
+	// know "+" channels.
+	for _, tc := range []struct {
+		name string
+		m    store.Message
+		want bool
+	}{
+		{"default-type channel", store.Message{Network: "gone", Target: "#go", Command: "PRIVMSG", Raw: "@+channel-context=#go :bot!b@h PRIVMSG me :help"}, true},
+		{"+ channel, types unknown", store.Message{Network: "gone", Target: "+modeless", Command: "NOTICE", Raw: "@+channel-context=+modeless :bot!b@h NOTICE me :help"}, true},
+		{"the sender's query", store.Message{Network: "gone", Target: "bot", Command: "NOTICE", Raw: "@+channel-context=+modeless :bot!b@h NOTICE me :help"}, false},
+		{"our own message in the recipient's query", store.Message{Network: "gone", Target: "bot", Command: "PRIVMSG", Raw: "@+channel-context=#go :me!m@h PRIVMSG bot :hi"}, false},
+		{"the server buffer", store.Message{Network: "gone", Target: "*", Command: "NOTICE", Raw: "@+channel-context=+modeless :bot!b@h NOTICE me :help"}, false},
+		{"a channel message", store.Message{Network: "gone", Target: "#go", Command: "PRIVMSG", Raw: "@+channel-context=#go :bot!b@h PRIVMSG #go :hi"}, false},
+		{"no tag", store.Message{Network: "gone", Target: "+modeless", Command: "NOTICE", Raw: ":bot!b@h NOTICE me :help"}, false},
+	} {
+		if got := h.eventDataFor(tc.m).Private; got != tc.want {
+			t.Errorf("types unknown, %s: private = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// The same holds for a live connection before its ISUPPORT is in.
+	conn.typesUnknown = true
+	early := store.Message{Network: "ircnet", Target: "!safechan", Command: "NOTICE", Raw: "@+channel-context=!safechan :bot!b@h NOTICE AlteredParadox :help"}
+	if !h.eventDataFor(early).Private {
+		t.Error("before ISUPPORT: a private row in a ! channel is not flagged")
 	}
 }
 
