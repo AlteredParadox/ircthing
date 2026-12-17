@@ -70,9 +70,12 @@ func (m *Manager) wantsCap(name string) bool {
 	return wantedCapSet[name] || (name == "sasl" && m.cfg.SASL != nil)
 }
 
-// reauthAllowed gates requesting a newly announced sasl capability: only on
-// a TLS connection (credentials never go out in cleartext — registration
-// enforces the same), and not more often than reauthMinInterval.
+// reauthAllowed gates a re-authentication: only on a TLS connection
+// (credentials never go out in cleartext — registration enforces the same),
+// and not more often than reauthMinInterval. It is checked twice: before
+// requesting a newly announced sasl capability, and again in beginReauth —
+// the exchange starts on the server's ACK, and a server can send "CAP ACK
+// :sasl" without our having asked.
 func (m *Manager) reauthAllowed() bool {
 	if m.cfg.SASL == nil || !m.liveSecure {
 		return false
@@ -85,7 +88,7 @@ func (m *Manager) reauthAllowed() bool {
 // the opening AUTHENTICATE. An unusable mechanism (e.g. the configured one
 // is no longer offered) is logged and nothing is sent.
 func (m *Manager) beginReauth() []*ircv4.Message {
-	if m.cfg.SASL == nil || !m.liveSecure {
+	if !m.reauthAllowed() {
 		return nil
 	}
 	mech, err := newMech(m.cfg.SASL, m.CapValue("sasl"))
