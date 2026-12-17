@@ -774,6 +774,15 @@ func historyReplay(ev irc.Event, batches map[string]*histBatch) bool {
 // The anchor's time and msgid are always taken from the same line: a msgid
 // from one line with a timestamp from another would send the two selectors
 // to different places depending on which the server accepts.
+//
+// And the anchor never moves BACK in time within a batch. "The order of
+// returned messages within the batch is implementation-defined", while
+// AFTER means later in time: a line delivered last but older than one
+// already seen is not the newest message, and paging on from it would
+// fetch again what this batch just brought — stored a second time where
+// there are no msgids. Lines of equal time keep the old rule (the later
+// delivered one wins); inside a leap second, where every line shares one
+// stored time, the leap second's own milliseconds decide.
 func (b *histBatch) noteReplayed(ev irc.Event) {
 	if _, context := ev.Msg.Tags["draft/chathistory-context"]; context {
 		return
@@ -783,16 +792,34 @@ func (b *histBatch) noteReplayed(ev irc.Event) {
 	if !ok {
 		return
 	}
-	b.lastTS = t.UnixMilli()
+	// A line stamped inside a leap second is paged from by its own time,
+	// not the time it is stored under (see irc.HistoryAnchor).
+	pinned, milli, leap := leapSecond(ev.Msg.Tags["time"])
+	leap = leap && pinned.Equal(t)
+	if !leap {
+		milli = 0
+	}
+	ms := t.UnixMilli()
+	if ms < b.lastTS || (ms == b.lastTS && leapRank(leap, milli) < leapRank(b.lastLeap, b.lastLeapMilli)) {
+		return // older than the anchor we have: delivered out of order
+	}
+	b.lastTS = ms
 	// Clamp+detach: tag values are parser-detached but unbounded, so an
 	// oversized msgid retained across 256 open batches is real memory —
 	// and it would be interpolated into the next CHATHISTORY request,
 	// which the writer drops as over-length anyway.
 	b.lastID = clampDetach(ev.Msg.Tags["msgid"])
-	// A line stamped inside a leap second is paged from by its own time,
-	// not the time it is stored under (see irc.HistoryAnchor).
-	pinned, milli, leap := leapSecond(ev.Msg.Tags["time"])
-	b.lastLeap, b.lastLeapMilli = leap && pinned.Equal(t), milli
+	b.lastLeap, b.lastLeapMilli = leap, milli
+}
+
+// leapRank orders messages that share one stored millisecond: an ordinary
+// message of 23:59:59.999 comes before any from the leap second that
+// follows it, and those go by their milliseconds within it.
+func leapRank(leap bool, milli int) int {
+	if !leap {
+		return -1
+	}
+	return milli
 }
 
 // anchor is the batch's newest message as a point to page on from.

@@ -150,3 +150,53 @@ func TestJoinResumesFromAStoredLeapSecond(t *testing.T) {
 		}
 	}
 }
+
+// The order of lines within a batch is the server's choice. The point to
+// page on from is the newest message by time, not whichever line happened
+// to be delivered last — time and msgid still from that one line. Inside a
+// leap second the leap second's own milliseconds decide; equal times keep
+// the later-delivered line.
+func TestBatchAnchorIsTheNewestLine(t *testing.T) {
+	line := func(tags, text string) irc.Event {
+		return irc.Event{Kind: irc.EventMessage, Msg: ircv4.MustParseMessage("@" + tags + " :bob!u@h PRIVMSG #go :" + text), Time: time.Now()}
+	}
+	at := func(s string) int64 {
+		tm, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm.UnixMilli()
+	}
+	for _, tc := range []struct {
+		name  string
+		lines []irc.Event
+		want  irc.HistoryAnchor
+	}{
+		{"ascending, as servers send it", []irc.Event{
+			line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"), line("msgid=b;time=2026-07-15T12:00:02.000Z", "two"),
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z"), MsgID: "b"}},
+		{"newest delivered first", []irc.Event{
+			line("msgid=b;time=2026-07-15T12:00:02.000Z", "two"), line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"),
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z"), MsgID: "b"}},
+		{"equal times: the later line", []irc.Event{
+			line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"), line("msgid=b;time=2026-07-15T12:00:01.000Z", "two"),
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:01Z"), MsgID: "b"}},
+		{"leap second, larger fraction delivered first", []irc.Event{
+			line("time=2016-12-31T23:59:60.700Z", "two"), line("time=2016-12-31T23:59:60.100Z", "one"),
+		}, irc.HistoryAnchor{Ms: leapPinned.UnixMilli(), Leap: true, LeapMilli: 700}},
+		{"leap second after the ordinary last millisecond", []irc.Event{
+			line("time=2016-12-31T23:59:60.000Z", "leap"), line("time=2016-12-31T23:59:59.999Z", "ordinary"),
+		}, irc.HistoryAnchor{Ms: leapPinned.UnixMilli(), Leap: true, LeapMilli: 0}},
+		{"past the leap second", []irc.Event{
+			line("time=2016-12-31T23:59:60.700Z", "leap"), line("msgid=n;time=2017-01-01T00:00:00.000Z", "new year"),
+		}, irc.HistoryAnchor{Ms: at("2017-01-01T00:00:00Z"), MsgID: "n"}},
+	} {
+		b := &histBatch{}
+		for _, ev := range tc.lines {
+			b.noteReplayed(ev)
+		}
+		if got := b.anchor(); got != tc.want || b.count != len(tc.lines) {
+			t.Errorf("%s: anchor = %+v (count %d), want %+v", tc.name, got, b.count, tc.want)
+		}
+	}
+}
