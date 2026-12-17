@@ -356,3 +356,44 @@ func TestRegistrationReservationAndConnectionChanges(t *testing.T) {
 		t.Fatal("a stopped network's reservation outlived its connection")
 	}
 }
+
+// A fast server: its answer is already at the hub when the sender returns
+// from queueing the command. The answer must wait for the request to be
+// finalised and acknowledged — the requester sees "ok" and then the result,
+// never a send failure for a registration that succeeded, never the result
+// ahead of the acknowledgment.
+func TestRegistrationAnswerWaitsForTheAcknowledgment(t *testing.T) {
+	h, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	delivered := make(chan struct{})
+	c := &answersAtOnce{fakeConn: conn, answer: func() {
+		go func() {
+			h.relayRegistration(irc.Event{Network: "libera", Kind: irc.EventMessage,
+				Msg: ircv4.MustParseMessage(":srv REGISTER SUCCESS AlteredParadox :Account successfully registered")})
+			close(delivered)
+		}()
+		time.Sleep(30 * time.Millisecond) // the answer is at the hub before the sender carries on
+	}}
+	s.sendRegistration(1, c, &ircv4.Message{Command: "REGISTER", Params: []string{"*", "*", "hunter2"}})
+	<-delivered
+	recv(t, s, "ok") // fails on anything else arriving first
+	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration")); got.Result != "success" {
+		t.Fatalf("answer = %+v", got)
+	}
+	// And the slot is free again.
+	if h.claimRegistration("libera", pendingRegistration{s: s, step: "register"}) == 0 {
+		t.Fatal("the answered request still holds the slot")
+	}
+}
+
+// answersAtOnce is a connection whose server has answered by the time
+// SendSecret returns.
+type answersAtOnce struct {
+	*fakeConn
+	answer func()
+}
+
+func (c *answersAtOnce) SendSecret(m *ircv4.Message) (uint64, error) {
+	gen, err := c.fakeConn.SendSecret(m)
+	c.answer()
+	return gen, err
+}

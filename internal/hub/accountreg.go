@@ -253,6 +253,16 @@ func (h *Hub) clearRegistration(network string, gen uint64) {
 // sendRegistration sends the command and acks the request. The error text
 // never includes the message: it carries the password.
 func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
+	// regMu from the claim to the acknowledgment: the server's answer
+	// (relayRegistration takes the same lock) must not be handled in
+	// between. The writer can send the moment SendSecret has queued the
+	// command, and a fast server answers at once — before the reservation
+	// is stamped, the answer would consume it and this request would then
+	// report a failure for a registration that succeeded; before the "ok",
+	// the dialog would see the result ahead of the acknowledgment it
+	// records its credentials on.
+	s.hub.regMu.Lock()
+	defer s.hub.regMu.Unlock()
 	p := pendingRegistration{s: s, step: strings.ToLower(msg.Command)}
 	if account := msg.Param(0); account != "*" {
 		p.account = account
@@ -293,6 +303,13 @@ func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
 //
 // It reports whether the line was one of these.
 func (h *Hub) relayRegistration(ev irc.Event) bool {
+	if cmd := ev.Msg.Command; cmd != "REGISTER" && cmd != "VERIFY" && cmd != "FAIL" {
+		return false
+	}
+	// Behind any request still being sent and acknowledged: see
+	// sendRegistration.
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
 	m := ev.Msg
 	d := AccountRegistrationData{Network: ev.Network}
 	command, rest := m.Command, m.Params
