@@ -144,7 +144,7 @@ type Manager struct {
 	joinKeys map[string]string
 
 	// namesMu guards namesReq: channels for which we have already sent an
-	// explicit NAMES this connection (draft/no-implicit-names). Touched by
+	// explicit NAMES this connection (no-implicit-names). Touched by
 	// EnsureNames (hub goroutine) and reset on reconnect (run goroutine).
 	// namesGen bumps on every resetNames so a NAMES send that straddles a
 	// reconnect cannot stamp its request into the fresh connection's map.
@@ -489,16 +489,25 @@ func (m *Manager) ChannelPage(name string, limit int, after string) (topic strin
 	return m.roster.channelPage(name, limit, after)
 }
 
+// noImplicitNames reports whether the server will send no NAMES on JOIN.
+// The extension was ratified 2026-03-18 as "no-implicit-names", but Ergo,
+// UnrealIRCd and soju still advertise the earlier "draft/no-implicit-names"
+// (ircv3.net support tables, 2026-12). Both mean the same, so both are
+// requested and either one enables the lazy NAMES path.
+func (m *Manager) noImplicitNames() bool {
+	return m.CapEnabled("no-implicit-names") || m.CapEnabled("draft/no-implicit-names")
+}
+
 // EnsureNames requests the membership of a channel we have not fetched
-// this connection. Under draft/no-implicit-names
+// this connection. Under no-implicit-names
 // (https://ircv3.net/specs/extensions/no-implicit-names, fetched
-// 2026-07-15) the server sends no NAMES on JOIN, so member lists are
+// 2026-12-17) the server sends no NAMES on JOIN, so member lists are
 // fetched lazily — only for channels the user actually looks at — which
 // is the point of the capability. Without the cap this is a no-op: the
 // implicit NAMES already populated the roster. The reply (353/366)
 // populates the roster and raises a members_changed hint as usual.
 func (m *Manager) EnsureNames(channel string) {
-	if !m.CapEnabled("no-implicit-names") || !m.registered.Load() {
+	if !m.noImplicitNames() || !m.registered.Load() {
 		return
 	}
 	if len(channel) > maxChannelNameBytes {
@@ -938,7 +947,8 @@ func (m *Manager) setCaps(caps map[string]bool) {
 // send. sasl appearing in NEW is ignored — mid-session re-auth is out of
 // scope here. Values advertised by NEW (e.g. draft/multiline's
 // max-bytes/max-lines) are stashed and published once the capability is
-// ACKed — the ACK itself carries only names. Read-loop only, so
+// ACKed — the ACK itself carries only names; a NEW naming a capability that
+// is ALREADY enabled only updates its value. Read-loop only, so
 // pendingCapVals needs no locking.
 func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 	if len(in.Params) < 3 {
@@ -948,6 +958,7 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 	switch strings.ToUpper(in.Params[1]) {
 	case "NEW":
 		var req []string
+		var updated map[string]string // new values of already-enabled caps
 		seen := make(map[string]bool)
 		for _, tok := range strings.Fields(list) {
 			name, value, _ := strings.Cut(tok, "=")
@@ -957,10 +968,22 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 			// a multi-kilobyte CAP REQ that trips the writer's FATAL length
 			// guard (the internal path has no sendAll check), looping the
 			// connection.
-			if !wantedCapSet[name] || m.CapEnabled(name) || seen[name] {
+			if !wantedCapSet[name] || seen[name] {
 				continue
 			}
 			seen[name] = true
+			if m.CapEnabled(name) {
+				// "The NEW subcommand can also update the value of an
+				// existing capability" (capability-negotiation, clarified
+				// 2026-03-13): the cap stays enabled — no REQ, so no ACK will
+				// follow — and its value is replaced now. A NEW without a
+				// value clears it, as that is what the server now advertises.
+				if updated == nil {
+					updated = make(map[string]string)
+				}
+				updated[strings.Clone(name)] = strings.Clone(value)
+				continue
+			}
 			req = append(req, name)
 			if value != "" {
 				// Clone: name/value are substrings of the parsed CAP line, so
@@ -969,6 +992,7 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 				m.pendingCapVals[strings.Clone(name)] = strings.Clone(value)
 			}
 		}
+		m.updateCapValues(updated)
 		if len(req) == 0 {
 			return nil
 		}
@@ -985,6 +1009,28 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		m.applyCapChange(strings.ToUpper(in.Params[1]) == "ACK", list)
 	}
 	return nil
+}
+
+// updateCapValues replaces the values of already-enabled capabilities
+// (copy-on-write, like applyCapChange); an empty value clears the entry.
+// The names are wanted caps, so the map stays bounded by wantedCapSet.
+func (m *Manager) updateCapValues(updated map[string]string) {
+	if len(updated) == 0 {
+		return
+	}
+	oldVals, _ := m.capVals.Load().(map[string]string)
+	vals := make(map[string]string, len(oldVals)+len(updated))
+	for k, v := range oldVals {
+		vals[k] = v
+	}
+	for name, v := range updated {
+		if v == "" {
+			delete(vals, name)
+		} else {
+			vals[name] = v
+		}
+	}
+	m.capVals.Store(vals)
 }
 
 // applyCapChange updates the enabled-capability set and its values
