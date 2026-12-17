@@ -238,24 +238,32 @@ func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
 // has not been waiting too long to be believed) means a batch we did not
 // ask for (histUnasked).
 func (h *Hub) claimHistory(network, folded string) histKind {
+	kind, _ := h.claimHistoryAt(network, folded)
+	return kind
+}
+
+// claimHistoryAt is claimHistory, also reporting when the claimed request
+// was sent (now, for a batch nobody asked for).
+func (h *Hub) claimHistoryAt(network, folded string) (histKind, time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now()
 	hs := h.histSync[network]
 	if hs == nil {
-		return histUnasked
+		return histUnasked, now
 	}
-	q := dropLostRequests(hs.pending[folded], time.Now())
+	q := dropLostRequests(hs.pending[folded], now)
 	if len(q) == 0 {
 		delete(hs.pending, folded)
-		return histUnasked
+		return histUnasked, now
 	}
-	kind := q[0].kind
+	kind, at := q[0].kind, q[0].at
 	if len(q) == 1 {
 		delete(hs.pending, folded)
 	} else {
 		hs.pending[folded] = q[1:]
 	}
-	return kind
+	return kind, at
 }
 
 // claimHistoryOf pops the oldest outstanding request for a target whose

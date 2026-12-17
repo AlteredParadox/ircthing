@@ -260,3 +260,29 @@ func TestISupportCasemappingNegationLocked(t *testing.T) {
 		t.Fatal("-CASEMAPPING reset folding to the default (should stay locked to ascii)")
 	}
 }
+
+// RPL_ISUPPORT without the trailing prose, as the draft/extended-isupport
+// examples show it: every parameter after the nick is a token, the last one
+// included — and a reply carrying a single token is not dropped.
+func TestISupportWithoutTrailingProse(t *testing.T) {
+	s := newISupport()
+	for _, line := range []string{
+		":srv 005 * CHANTYPES=#!",                      // one token, no prose
+		":srv 005 * NETWORK=Example CASEMAPPING=ascii", // several, no prose
+		":srv 005 nick PREFIX=(ov)@+ :are supported by this server",
+	} {
+		s.handle(ircv4.MustParseMessage(line))
+	}
+	if got := s.ChanTypes(); got != "#!" {
+		t.Errorf("CHANTYPES = %q, want #! from the token-only reply", got)
+	}
+	if v, ok := s.Raw("CASEMAPPING"); !ok || v != "ascii" {
+		t.Errorf("CASEMAPPING = %q, %v: the last token of a prose-less reply was dropped", v, ok)
+	}
+	if _, ok := s.Raw("PREFIX"); !ok {
+		t.Error("PREFIX missing from the ordinary reply")
+	}
+	if _, ok := s.Raw("are supported by this server"); ok {
+		t.Error("the trailing prose was taken for a token")
+	}
+}
