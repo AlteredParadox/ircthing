@@ -427,8 +427,15 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	// be sent at all — starting a reply.
 	const canReply = connected && buf?.buffer !== SERVER_BUFFER;
 	const replyCtl = useMemo(() => {
+		// Ignored senders are left out: a reply to one of them must not
+		// quote their nick and words in its header just because the message
+		// is loaded — that is what ignoring them hides. (The header then
+		// reads as a reply to a message not shown; jumping to it still works.)
+		const hidden = new Set((ignoredNicks || []).map((n) => n.toLowerCase()));
 		const byMsgid = new Map();
-		for (const e of list) if (e.msgid) byMsgid.set(e.msgid, e);
+		for (const e of list) {
+			if (e.msgid && !(hidden.size && e.sender && hidden.has(e.sender.toLowerCase()))) byMsgid.set(e.msgid, e);
+		}
 		return {
 			byMsgid,
 			onJump: onReplyJump,
@@ -439,7 +446,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 				}
 				: null,
 		};
-	}, [list, canReply, buf?.key, onReplyJump]);
+	}, [list, canReply, buf?.key, onReplyJump, (ignoredNicks || []).join("\n")]);
 
 	// The composer's chip quotes the parent as it is NOW, not as it was when
 	// Reply was clicked: once the message has been deleted its text must not
