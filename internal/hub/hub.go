@@ -1181,6 +1181,12 @@ var serverInfoNumerics = map[string]bool{
 	"321": true, "322": true, "323": true, // LIST
 	"324": true, "329": true, "367": true, "368": true, // MODE queries
 	"341": true, // INVITE ack
+
+	// Account state: logged in/out, and the SASL result numerics, so a
+	// mid-session re-authentication (or its failure) is visible. 903 is
+	// left out — 900 already says it.
+	"900": true, "901": true,
+	"902": true, "904": true, "905": true, "906": true, "907": true, "908": true,
 }
 
 // serverInfo decides whether an event should be pushed as an ephemeral
@@ -1219,6 +1225,11 @@ func (h *Hub) serverInfo(ev irc.Event) (ServerInfoData, bool) {
 	params := ev.Msg.Params
 	if len(params) > 1 {
 		params = params[1:] // our own nick
+	}
+	if (cmd == "900" || cmd == "901") && len(params) > 1 {
+		// "<nick>!<ident>@<host> [<account>] :You are now logged in as
+		// <account>": the trailing sentence says it all.
+		params = params[len(params)-1:]
 	}
 	txt := strings.TrimSpace(strings.Join(params, " "))
 	if txt == "" {
