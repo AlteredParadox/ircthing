@@ -151,11 +151,8 @@ type renameRedirect struct {
 // replaced by the new one when our own JOIN of the new name comes back
 // (takeRedirect, from persistAutojoin).
 func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
-	from, to := ev.Msg.Param(2), ev.Msg.Param(3)
-	if len(ev.Msg.Params) < 5 || !validRename(c, from, to) || c.Fold(from) == c.Fold(to) {
-		return
-	}
-	if _, _, joined := c.Channel(to); joined {
+	from, to, ok := irc.RenameRedirect(ev.Msg, c.IsChannel, c.Fold)
+	if !ok {
 		return
 	}
 	folded := c.Fold(to)
@@ -171,10 +168,31 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 			delete(redirects, k)
 		}
 	}
-	if _, known := redirects[folded]; known || len(redirects) < maxRenameRedirects {
-		redirects[folded] = renameRedirect{from: strings.Clone(from), at: now}
+	// A chain: the name we were just redirected away from was itself the
+	// destination of a pending redirect (#old -> #middle, and now #middle ->
+	// #new, renamed again before our JOIN got there). The entry to replace
+	// in the saved list is the ORIGINAL one — #middle was never saved.
+	origin := from
+	if prev, chained := redirects[c.Fold(from)]; chained {
+		origin = prev.from
+		delete(redirects, c.Fold(from))
+	}
+	_, _, joined := c.Channel(to)
+	if !joined {
+		if _, known := redirects[folded]; known || len(redirects) < maxRenameRedirects {
+			redirects[folded] = renameRedirect{from: strings.Clone(origin), at: now}
+		}
 	}
 	h.mu.Unlock()
+	if joined {
+		// Already in the destination (both names were saved, and the new
+		// one was joined first): no JOIN is needed, and none will come back
+		// to confirm the redirect — so the saved list is corrected now. Left
+		// alone, the old entry would survive the user leaving the channel
+		// and reopen it at the next start.
+		h.swapAutojoin(ctx, c, ev.Network, origin, to)
+		return
+	}
 	params := []string{to}
 	// The key: the one the connection holds for the new name (the manager
 	// has moved the attempted JOIN's key there), else the one saved for the

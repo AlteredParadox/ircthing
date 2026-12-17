@@ -2213,7 +2213,7 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	if in.Command == "RENAME" {
 		m.renameJoinIntent(in.Param(0), strings.Clone(in.Param(1)))
 	}
-	if renamedAway(in) {
+	if from, to, ok := RenameRedirect(in, m.isup.IsChannel, m.isup.Fold); ok {
 		// "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the channel we asked
 		// for goes by another name now. Its bookkeeping moves to the new
 		// name, exactly as for a RENAME we witness: the rejoin intent (so a
@@ -2221,7 +2221,7 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 		// under its new name is not undone by a rejoin of the old one) and
 		// the key the JOIN was attempted with (so the hub's redirected JOIN
 		// can carry it — see hub.followRename).
-		m.renameJoinIntent(in.Param(2), strings.Clone(in.Param(3)))
+		m.renameJoinIntent(from, strings.Clone(to))
 	}
 	if err := m.trackJoinIntent(in); err != nil {
 		return affected, err
@@ -2229,10 +2229,37 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	return affected, nil
 }
 
-// renamedAway reports whether a line is draft/channel-rename's answer to a
-// JOIN of a channel that has been renamed.
-func renamedAway(in *ircv4.Message) bool {
-	return in.Command == "FAIL" && len(in.Params) >= 4 && in.Params[0] == "JOIN" && in.Params[1] == "CHANNEL_RENAMED"
+// MaxRedirectChannelLen bounds the channel names of a rename redirect we
+// act on: what the hub is willing to store in a network's autojoin list.
+const MaxRedirectChannelLen = 200
+
+// RenameRedirect reads draft/channel-rename's answer to a JOIN of a channel
+// that has been renamed —
+//
+//	FAIL JOIN CHANNEL_RENAMED <old> <new> :<description>
+//
+// — and reports the two names when the redirect is one to act on: all five
+// parameters present, both names channel names (per isChannel), bounded,
+// valid UTF-8, free of the bytes that would break a JOIN or the stored
+// autojoin list, and different under fold. The manager (which moves its
+// rejoin intent) and the hub (which joins the new name and rewrites the
+// saved list) both go by this one rule, so neither can act on a redirect
+// the other ignores.
+func RenameRedirect(in *ircv4.Message, isChannel func(string) bool, fold func(string) string) (from, to string, ok bool) {
+	if in.Command != "FAIL" || len(in.Params) < 5 || in.Params[0] != "JOIN" || in.Params[1] != "CHANNEL_RENAMED" {
+		return "", "", false
+	}
+	from, to = in.Params[2], in.Params[3]
+	for _, ch := range []string{from, to} {
+		if ch == "" || len(ch) > MaxRedirectChannelLen || !isChannel(ch) ||
+			strings.ContainsAny(ch, " ,\r\n\x00") || !utf8.ValidString(ch) {
+			return "", "", false
+		}
+	}
+	if fold(from) == fold(to) {
+		return "", "", false
+	}
+	return from, to, true
 }
 
 // renameJoinIntent carries a channel's per-connection bookkeeping over to
