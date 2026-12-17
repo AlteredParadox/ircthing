@@ -223,12 +223,15 @@ func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 		t.Fatalf("watermark = %q, want the newest target time %d", v, carolAt)
 	}
 
-	// The next registration's window starts exactly at the watermark.
+	// The next registration's window starts one millisecond below the
+	// watermark: the bounds are exclusive, and a target sharing the
+	// watermark's millisecond must not be skipped (see
+	// TestTargetsTieAcrossAPageBoundary).
 	sh.conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting}
 	sh.register()
 	got = sh.other(3, "second registration")
-	if f2 := strings.Fields(got[2]); f2[1] != strconv.FormatInt(carolAt, 10) {
-		t.Fatalf("second window starts at %s, want the watermark %d", f2[1], carolAt)
+	if f2 := strings.Fields(got[2]); f2[1] != strconv.FormatInt(carolAt-1, 10) {
+		t.Fatalf("second window starts at %s, want just below the watermark %d", f2[1], carolAt)
 	}
 }
 
@@ -918,4 +921,97 @@ func TestTargetsPagesAreFollowed(t *testing.T) {
 		":srv BATCH -t2",
 	)
 	sh2.other(2, "no progress: not asked a third time")
+}
+
+// Two targets can share a millisecond across a TARGETS page boundary. The
+// bounds are exclusive, so the next request starts one millisecond below
+// the watermark: the boundary is listed again and the second target found.
+func TestTargetsTieAcrossAPageBoundary(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.conn.pageSize = 2
+	sh.register()
+	sh.other(1, "registration")
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS #one 2026-07-15T00:00:01.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS #two 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t1",
+	)
+	got := sh.other(2, "a full page is followed")
+	boundary := time.Date(2026, 7, 15, 0, 0, 2, 0, time.UTC).UnixMilli()
+	if want := fmt.Sprintf("TARGETS %d ", boundary-1); !strings.HasPrefix(got[1], want) {
+		t.Fatalf("second request = %q, want it to start one millisecond below the boundary (%q…)", got[1], want)
+	}
+	// The stranger shares #two's millisecond and was cut off by the page.
+	sh.feed(
+		":srv BATCH +t2 draft/chathistory-targets",
+		"@batch=t2 :srv CHATHISTORY TARGETS #two 2026-07-15T00:00:02.000Z",
+		"@batch=t2 :srv CHATHISTORY TARGETS stranger 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t2",
+	)
+	if got := sh.other(3, "the tied target is fetched"); got[2] != "LATEST stranger" {
+		t.Fatalf("third request = %q, want LATEST stranger", got[2])
+	}
+	sh.feed(":srv BATCH +l1 chathistory stranger", ":srv BATCH -l1")
+	// A full page that moved nothing ends the round; the checkpoint stays.
+	sh.other(3, "no progress on a full page: not asked again")
+	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != strconv.FormatInt(boundary, 10) {
+		t.Fatalf("watermark = %q, want it kept at the boundary %d", v, boundary)
+	}
+}
+
+// A reopen that stores nothing — an empty page here — does not use the
+// purge cutoff up: the conversation is still gone, and the next time it is
+// listed it must again be fetched from the cutoff, not with LATEST.
+func TestEmptyReopenKeepsThePurgeCutoff(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.conn.pageSize = 100
+	lastAt := time.Date(2026, 7, 15, 0, 0, 30, 0, time.UTC)
+	sh.seed("Frank", "f1", lastAt.UnixMilli())
+	purge := true
+	sh.s.Handle(sh.ctx, request(t, "close_buffer", 1, BufferRef{Network: "libera", Buffer: "Frank", Purge: &purge}))
+	recv(t, sh.s, "ok", "buffer_closed")
+	sh.h.mu.Lock()
+	clear(sh.h.recentClose)
+	sh.h.mu.Unlock()
+	stamp := func(d time.Duration) string { return lastAt.Add(d).Format("2006-01-02T15:04:05.000Z") }
+	round := func(ref string, d time.Duration, n int) {
+		t.Helper()
+		sh.register()
+		sh.feed(
+			":srv BATCH +"+ref+" draft/chathistory-targets",
+			"@batch="+ref+" :srv CHATHISTORY TARGETS frank "+stamp(d),
+			":srv BATCH -"+ref,
+		)
+		want := fmt.Sprintf("frank@%d@", lastAt.UnixMilli())
+		deadline := time.Now().Add(5 * time.Second)
+		count := func() (c int) {
+			for _, r := range sh.conn.histReqs() {
+				if r == want {
+					c++
+				}
+			}
+			return c
+		}
+		for count() < n && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if count() != n {
+			t.Fatalf("round %s: AFTER-cutoff requests = %v, want %d of %q", ref, sh.conn.histReqs(), n, want)
+		}
+	}
+	round("t1", time.Minute, 1)
+	sh.feed(":srv BATCH +r1 chathistory frank", ":srv BATCH -r1") // the reopen comes back empty
+	recv(t, sh.s, "history_changed", "buffer_closed", "ok", "state", "server_info")
+	if v, _ := sh.h.store.Setting(sh.ctx, purgedSettingKey("libera")); !strings.Contains(v, "frank") {
+		t.Fatalf("purge cutoffs = %q after an empty reopen: the cutoff was spent though nothing came back", v)
+	}
+	// Listed again on the next connection: from the cutoff again, never LATEST.
+	sh.conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting}
+	round("t2", 2*time.Minute, 2)
+	for _, r := range sh.conn.histOtherReqs() {
+		if strings.HasPrefix(r, "LATEST frank") {
+			t.Fatalf("requests = %v: the purged conversation was fetched with LATEST", sh.conn.histOtherReqs())
+		}
+	}
 }

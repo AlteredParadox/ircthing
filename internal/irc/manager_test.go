@@ -2324,7 +2324,9 @@ func TestRedirectedJoinMovesIntentToTheNewName(t *testing.T) {
 	}
 	// Other failures touch nothing.
 	feed(":srv FAIL JOIN SOMETHING_ELSE #keep #x :no")
-	feed(":srv FAIL JOIN CHANNEL_RENAMED #keep") // malformed
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #keep")             // malformed
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #keep #elsewhere")  // four parameters: the hub would not follow it
+	feed(":srv FAIL JOIN CHANNEL_RENAMED #keep nochan :bad") // not a channel name
 	if got := rejoin(); !strings.Contains(got, "#keep") {
 		t.Fatalf("rejoin list = %q, want #keep untouched", got)
 	}
