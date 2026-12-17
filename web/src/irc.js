@@ -650,13 +650,6 @@ function parseClearTopicCmd(rest, buffer, chantypes, err) {
 	return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
 }
 
-// canModerate reports whether a member with this status prefix (the highest
-// one, as shown before the nick) may be offered moderation of other
-// people's messages: halfop and above. The server still decides.
-export function canModerate(prefix) {
-	return /[~&@%]/.test(prefix || "");
-}
-
 function parseNoticeCmd(rest, _buffer, _ct, err) {
 	const sp = rest.indexOf(" ");
 	if (sp === -1 || !rest.slice(sp + 1).trim()) return err("usage: /notice <target> <text>");

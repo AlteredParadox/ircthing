@@ -16,7 +16,8 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { canModerate, parseInput } from "../src/irc.js";
+import { parseInput } from "../src/irc.js";
+import { canModerate } from "../src/memberlist.js";
 
 test("/topic sets a topic literally; /cleartopic clears it", () => {
 	eq(parseInput("/topic new words", "#go"), { type: "cmd", command: "TOPIC", params: ["#go", "new words"] });
