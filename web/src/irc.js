@@ -728,15 +728,18 @@ export function groupMembers(members) {
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
-	constructor(send, now = () => Date.now()) {
+	constructor(send, now = () => Date.now(), later = (fn, ms) => setTimeout(fn, ms)) {
 		this.send = send;
 		this.now = now;
+		this.later = later;
 		this.lastSent = 0;
 		this.state = "none"; // none | active | paused
+		this.doneDue = false; // a "done" is waiting out the throttle window
 	}
 
 	notify(state) {
 		this.lastSent = this.now();
+		this.doneDue = false;
 		this.send(state);
 	}
 
@@ -748,6 +751,8 @@ export class TypingSender {
 			this.done();
 			return;
 		}
+		// Typing again supersedes a "done" still waiting out the window.
+		this.doneDue = false;
 		if (this.now() - this.lastSent >= 3000) {
 			this.state = "active";
 			this.notify("active");
@@ -762,18 +767,30 @@ export class TypingSender {
 		}
 	}
 
-	// done is called when the input clears without sending.
+	// done is called when the input clears without sending. The throttle
+	// covers it too — "any typing notification is not sent within 3 seconds
+	// of another one for a given target" — so a "done" that would land
+	// inside the window (type one character, delete it) waits for the window
+	// to close instead. Typing again or sending in the meantime drops it.
 	done() {
-		if (this.state !== "none") {
-			this.state = "none";
+		if (this.state === "none") return;
+		this.state = "none";
+		const wait = 3000 - (this.now() - this.lastSent);
+		if (wait <= 0) {
 			this.notify("done");
+			return;
 		}
+		this.doneDue = true;
+		this.later(() => {
+			if (this.doneDue && this.state === "none") this.notify("done");
+		}, wait);
 	}
 
 	// messageSent ends the session without a notification: the delivered
 	// message clears remote indicators by itself.
 	messageSent() {
 		this.state = "none";
+		this.doneDue = false;
 	}
 }
 
