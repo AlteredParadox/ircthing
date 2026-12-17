@@ -865,9 +865,13 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
 		// Our JOIN of a channel a CHANNEL_RENAMED redirect sent us to: the
 		// destination is confirmed, so the old entry is replaced by it in
 		// one write (see followRename).
-		if old := h.takeRedirect(ev.Network, c.Fold(chans[0])); old != "" {
-			if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
-				log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+		if olds := h.takeRedirect(ev.Network, c.Fold(chans[0])); len(olds) > 0 {
+			// Every saved name the redirect stood for goes; the new one is
+			// added by the first swap and merely confirmed by the rest.
+			for _, old := range olds {
+				if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
+					log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+				}
 			}
 			return
 		}

@@ -18,7 +18,9 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"log"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -98,6 +100,9 @@ func (h *Hub) applyRename(ctx context.Context, c Conn, ev irc.Event) {
 	}
 	h.bufferMutationMu.Unlock()
 
+	if renamed && oldName != newName {
+		h.renameMute(ctx, ev.Network, oldName, newName)
+	}
 	h.swapAutojoin(ctx, c, ev.Network, from, to)
 }
 
@@ -133,8 +138,24 @@ const (
 
 // renameRedirect is a CHANNEL_RENAMED redirect awaiting its JOIN.
 type renameRedirect struct {
-	from string
-	at   time.Time
+	// froms are the saved names this redirect stands for: usually one, but
+	// two saved names can redirect to the same channel, and a chain adds
+	// its intermediate name (which may be saved too). Bounded.
+	froms []string
+	at    time.Time
+}
+
+// maxRedirectSources bounds the names one pending redirect carries.
+const maxRedirectSources = 8
+
+// addSources appends names not yet present, within the bound.
+func addSources(froms []string, names ...string) []string {
+	for _, n := range names {
+		if len(froms) < maxRedirectSources && !slices.Contains(froms, n) {
+			froms = append(froms, strings.Clone(n))
+		}
+	}
+	return froms
 }
 
 // followRename handles "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the
@@ -168,29 +189,37 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 			delete(redirects, k)
 		}
 	}
-	// A chain: the name we were just redirected away from was itself the
-	// destination of a pending redirect (#old -> #middle, and now #middle ->
-	// #new, renamed again before our JOIN got there). The entry to replace
-	// in the saved list is the ORIGINAL one — #middle was never saved.
-	origin := from
+	// Every saved name this redirect stands for: the one we asked for, any
+	// already waiting on the same destination (two saved names redirecting
+	// to one channel), and — in a chain, where the name we were just
+	// redirected away from was itself a pending destination (#old ->
+	// #middle, now #middle -> #new) — the names behind that one too.
+	sources := addSources(nil, from)
 	if prev, chained := redirects[c.Fold(from)]; chained {
-		origin = prev.from
+		sources = addSources(prev.froms, from)
 		delete(redirects, c.Fold(from))
+	}
+	if cur, pending := redirects[folded]; pending {
+		sources = addSources(cur.froms, sources...)
 	}
 	_, _, joined := c.Channel(to)
 	if !joined {
 		if _, known := redirects[folded]; known || len(redirects) < maxRenameRedirects {
-			redirects[folded] = renameRedirect{from: strings.Clone(origin), at: now}
+			redirects[folded] = renameRedirect{froms: sources, at: now}
 		}
+	} else {
+		delete(redirects, folded)
 	}
 	h.mu.Unlock()
 	if joined {
 		// Already in the destination (both names were saved, and the new
 		// one was joined first): no JOIN is needed, and none will come back
 		// to confirm the redirect — so the saved list is corrected now. Left
-		// alone, the old entry would survive the user leaving the channel
+		// alone, an old entry would survive the user leaving the channel
 		// and reopen it at the next start.
-		h.swapAutojoin(ctx, c, ev.Network, origin, to)
+		for _, old := range sources {
+			h.swapAutojoin(ctx, c, ev.Network, old, to)
+		}
 		return
 	}
 	params := []string{to}
@@ -244,19 +273,58 @@ func (h *Hub) joinKeyFor(ctx context.Context, c Conn, network, channel string) s
 	return ""
 }
 
-// takeRedirect returns (and forgets) the old channel name whose
-// CHANNEL_RENAMED redirect led to our JOIN of channel, or "" — also when the
-// redirect is older than renameRedirectTTL: that JOIN was refused or lost,
-// and this one is somebody's ordinary join.
-func (h *Hub) takeRedirect(network, folded string) string {
+// takeRedirect returns (and forgets) the saved names whose CHANNEL_RENAMED
+// redirects led to our JOIN of channel — none when there was no redirect,
+// or it is older than renameRedirectTTL: that JOIN was refused or lost, and
+// this one is somebody's ordinary join.
+func (h *Hub) takeRedirect(network, folded string) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r, ok := h.renameRedirects[network][folded]
 	delete(h.renameRedirects[network], folded)
 	if !ok || time.Since(r.at) > renameRedirectTTL {
-		return ""
+		return nil
 	}
-	return r.from
+	return r.froms
+}
+
+// renameMute carries a buffer's mute over to its new name. Mutes are kept by
+// buffer key, in the synced filters the browsers and Web Push both go by;
+// left under the old name, a muted channel would start notifying again the
+// moment it was renamed.
+func (h *Hub) renameMute(ctx context.Context, network, from, to string) {
+	h.syncedSettingsMu.Lock()
+	defer h.syncedSettingsMu.Unlock()
+	v, present, err := h.store.SettingValue(ctx, filtersKey)
+	if err != nil || !present {
+		return
+	}
+	var d FiltersData
+	if !isJSONObject(v) || json.Unmarshal([]byte(v), &d) != nil {
+		return
+	}
+	oldKey, newKey := network+"\n"+from, network+"\n"+to
+	if !slices.Contains(d.Mutes, oldKey) {
+		return
+	}
+	kept := make([]string, 0, len(d.Mutes))
+	for _, m := range d.Mutes {
+		if m != oldKey && m != newKey {
+			kept = append(kept, m)
+		}
+	}
+	d.Mutes = append(kept, newKey)
+	blob, err := json.Marshal(d)
+	if err == nil {
+		err = h.store.SetSetting(ctx, filtersKey, string(blob))
+	}
+	if err != nil {
+		log.Printf("irc[%s]: moving the mute of %q to %q: %v", network, from, to, err)
+		return
+	}
+	d.Seeded = true
+	h.broadcast(envelope("filters", 0, d))
+	h.notifyPushConfigChanged()
 }
 
 func (h *Hub) clearRedirects(network string) {
