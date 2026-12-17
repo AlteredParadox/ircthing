@@ -24,9 +24,11 @@ import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
 import { applyStatusMode, customNickColor, firstURL, fmtTime, hasReply, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
+import { typingClock } from "./irc.js"; // own line: the long irc.js import above is edited by several open branches
 import { WhoisCard } from "./whois.jsx";
 import { estimateMsgHeight } from "./vmath.js";
 import { readTimestamp } from "./readts.js";
+import { canModerate as mayModerate } from "./memberlist.js";
 
 
 // MAX_BODY_NODES caps the DOM nodes ONE message may render across all passes
@@ -275,7 +277,9 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 			<span class="msg-time">{fmtTime(ev.time, timeFmt)}</span>
 			<RowNick sender={ev.sender} color={color} label={nickLabel} sep={sep} onNick={onNick} userhost={userhosts?.get(ev.sender?.toLowerCase())} prefix={modePrefix} />
 			<RowBody r={r} color={color} sender={ev.sender} onNick={onNick} nicks={nicks} colorOf={colorOf} />
-			{reply?.onReply && ev.msgid && (
+			{/* Not on a +channel-context row: it was sent to us privately, and a
+			    reply from here would go to the whole channel it is shown in. */}
+			{reply?.onReply && ev.msgid && !r.private && (
 				<button type="button" class={"msg-act" + (canRedact ? " second" : "")} title={`Reply to ${ev.sender}`} onClick={() => reply.onReply(ev)}>↩</button>
 			)}
 			{canRedact && (
@@ -360,7 +364,7 @@ function composerPlaceholder(connected, buffer) {
 export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump }) {
 	// We hold status (halfop or above) in this channel, so the server may
 	// let us delete other people's messages too — see MsgRow.canRedact.
-	const canModerate = /[~&@%]/.test(memberPrefixes?.get((selfNick || "").toLowerCase()) || "");
+	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
 	// caller has a special case (own messages use the accent), else the
@@ -474,6 +478,10 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 			if (name !== SERVER_BUFFER) onTypingRef.current(state, net, name);
 		});
 	}, [buf?.key]);
+	// One throttle clock per target, shared by every sender made for it (the
+	// memo above makes a new sender on each buffer switch). Idempotent: the
+	// same key always yields the same clock.
+	typing.shared = typingClock(buf?.key || "");
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
 		clearTimeout(pauseTimer.current);

@@ -1571,9 +1571,12 @@ func TestChatHistoryBackfillFlow(t *testing.T) {
 		t.Fatalf("live event = %+v", got)
 	}
 
-	// No further backfills beyond the query and joined channel.
-	if got := conn.histReqs(); len(got) != 2 {
-		t.Fatalf("backfill requests = %v", got)
+	// Beyond the query and the joined channel there is exactly one more
+	// request: the follow-up of #go's page, which was short but neither
+	// empty nor end-tagged, anchored at its last message.
+	wantNext := fmt.Sprintf("#go@%d@h2", time.Date(2026, 7, 15, 0, 0, 7, 0, time.UTC).UnixMilli())
+	if got := conn.histReqs(); len(got) != 3 || got[2] != wantNext {
+		t.Fatalf("backfill requests = %v, want a third %q", got, wantNext)
 	}
 }
 
@@ -2114,12 +2117,18 @@ func TestPaginatedBackfill(t *testing.T) {
 		t.Fatalf("follow-up = %q, want %q", got[0], want)
 	}
 
-	// A partial page ends pagination.
+	// A partial page is NOT the end (servers "MAY return more or fewer"
+	// messages than the limit): it is followed too. An empty page ends
+	// pagination.
 	conn.ch <- ev(":srv BATCH +r2 chathistory #go")
 	conn.ch <- ev("@batch=r2;msgid=r2a;time=2026-07-15T00:00:03.000Z :bob!u@h PRIVMSG #go :three")
 	conn.ch <- ev(":srv BATCH -r2")
 	recv(t, s, "history_changed", "event")
-	waitReqs(1, "after partial page")
+	waitReqs(2, "after partial page")
+	conn.ch <- ev(":srv BATCH +r3 chathistory #go")
+	conn.ch <- ev(":srv BATCH -r3")
+	recv(t, s, "history_changed", "event")
+	waitReqs(2, "after empty page")
 
 	// Follow-ups are bounded per target and connection.
 	for i := 0; i < 15; i++ {

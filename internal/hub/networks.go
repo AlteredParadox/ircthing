@@ -787,6 +787,9 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 	if c := s.hub.network(d.Network); c != nil {
 		fold = c.Fold
 	}
+	// The newest row of a conversation about to be purged, so the TARGETS
+	// watermark can be moved past it afterwards (see purgedWatermark).
+	purgedUpTo := s.hub.purgedWatermark(ctx, d.Network, d.Buffer, purge, fold)
 	if purge {
 		// The bulk of the history goes first, WITHOUT bufferMutationMu: every
 		// network's live appends hold that mutex, and the store releases its
@@ -825,6 +828,7 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 		return
 	}
 	d.Buffer = canonical
+	s.hub.raiseTargetsWatermark(ctx, d.Network, purgedUpTo)
 	s.push(envelope("ok", env.Seq, d))
 	s.hub.broadcast(envelope("buffer_closed", 0, d))
 	// A pending push for a buffer the user just closed (either mode)
