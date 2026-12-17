@@ -106,6 +106,47 @@ func (h *Hub) applyRename(ctx context.Context, c Conn, ev irc.Event) {
 	h.swapAutojoin(ctx, c, ev.Network, from, to)
 }
 
+// confirmJoin runs when a JOIN of ours comes back: the saved autojoin list
+// is brought up to date (persistAutojoin) and, when that JOIN confirms a
+// CHANNEL_RENAMED redirect, what is stored under the old name follows.
+//
+// A rename we witnessed moved the buffer when the RENAME arrived
+// (applyRename). One that happened while we were offline never sent us a
+// RENAME: the redirect is the first we hear of it, and without this the
+// channel's scrollback, read marker, reactions and mute would stay under
+// the old name while new messages filled a second buffer.
+func (h *Hub) confirmJoin(ctx context.Context, c Conn, ev irc.Event) {
+	olds, to := h.persistAutojoin(ctx, c, ev)
+	for _, old := range olds {
+		h.moveBuffer(ctx, c, ev.Network, old, to)
+	}
+}
+
+// moveBuffer renames (or merges) the stored buffer `from` to `to`, tells
+// clients, and carries the mute over — what applyRename does for a live
+// RENAME, without a RENAME line to record. Nothing stored under `from`:
+// nothing happens.
+func (h *Hub) moveBuffer(ctx context.Context, c Conn, network, from, to string) {
+	if !validRename(c, from, to) || c.Fold(from) == c.Fold(to) {
+		return
+	}
+	h.bufferMutationMu.Lock()
+	oldName := h.store.CanonicalBuffer(ctx, network, from, c.Fold)
+	renamed, err := h.store.RenameBuffer(ctx, network, from, to, c.Fold)
+	if err != nil {
+		h.errLog.persist.printf("irc[%s]: move buffer %q to %q: %v", network, from, to, err)
+	}
+	newName := h.store.CanonicalBuffer(ctx, network, to, c.Fold)
+	moved := renamed && oldName != newName
+	if moved {
+		h.broadcast(envelope("buffer_renamed", 0, BufferRenamedData{Network: network, From: oldName, To: newName}))
+	}
+	h.bufferMutationMu.Unlock()
+	if moved {
+		h.renameMute(ctx, network, oldName, newName)
+	}
+}
+
 // swapAutojoin replaces a channel by another in the stored autojoin list,
 // in ONE read-modify-write: a restart must rejoin the channel under the
 // name it has now, and a failed write must leave the old entry (and its
@@ -228,6 +269,7 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 		// and reopen it at the next start.
 		for _, old := range sources {
 			h.swapAutojoin(ctx, c, ev.Network, old, to)
+			h.moveBuffer(ctx, c, ev.Network, old, to)
 		}
 		return
 	}

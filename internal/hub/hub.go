@@ -788,7 +788,7 @@ func (h *Hub) liveHints(ctx context.Context, c Conn, ev irc.Event) {
 			h.requestLatest(c, ev.Msg.Param(0))
 		}
 	}
-	h.persistAutojoin(ctx, c, ev)
+	h.confirmJoin(ctx, c, ev)
 }
 
 // maxPersistedChannelLen bounds a channel name written to the stored config —
@@ -803,7 +803,7 @@ const maxPersistedChannelLen = 200
 // (matching the manager's `joined` set, which rejoins kicked channels).
 // Best-effort — a failure leaves the stored list stale but never drops the
 // event; editChannelList makes a repeat (initial rejoin echo) a no-op.
-func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
+func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) (redirected []string, to string) {
 	list, add := autojoinChange(c, ev)
 	if list == "" {
 		return
@@ -873,12 +873,13 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
 					log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
 				}
 			}
-			return
+			return olds, chans[0]
 		}
 	}
 	if err := h.updateAutojoinLocked(ctx, ev.Network, chans, keys, add, c.Fold); err != nil {
 		log.Printf("irc[%s]: persist autojoin %s %d chans: %v", ev.Network, ev.Msg.Command, len(chans), err)
 	}
+	return nil, ""
 }
 
 // autojoinChange maps one live event to the comma-list of channels whose

@@ -419,3 +419,64 @@ func TestChannelRenameAliasesAndMute(t *testing.T) {
 		t.Fatalf("mutes after the rename = %q, want #quiet's mute under #hush", got)
 	}
 }
+
+// A channel renamed while we were offline: no RENAME ever reached us, only
+// the redirect when we tried to rejoin. Once that JOIN is confirmed (or at
+// once, if we are already in the new channel) what is stored under the old
+// name must follow — scrollback, read marker, mute — as for a live rename.
+func TestOfflineRenameMovesTheStoredBuffer(t *testing.T) {
+	for _, alreadyJoined := range []bool{false, true} {
+		h := newTestHub(t)
+		ctx := context.Background()
+		raw, err := json.Marshal(netconf.Network{Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox", Channels: []string{"#old"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.Append(ctx, "libera", "#old", store.Message{
+			Time: time.UnixMilli(1000), MsgID: "m1", Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #old :before the rename",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.SetReadMarker(ctx, "libera", "#old", time.UnixMilli(1000)); err != nil {
+			t.Fatal(err)
+		}
+		blob, _ := json.Marshal(FiltersData{Ignores: map[string][]string{}, Mutes: []string{"libera\n#old"}})
+		if err := h.store.SetSetting(ctx, filtersKey, string(blob)); err != nil {
+			t.Fatal(err)
+		}
+		s := h.NewSession()
+		defer s.Close()
+		c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}}
+		if alreadyJoined {
+			c.chans = map[string][]irc.Member{"#new": {{Nick: "AlteredParadox"}}}
+		}
+		msg := func(line string) irc.Event {
+			return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+		h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #old #new :The channel has been renamed"))
+		if !alreadyJoined {
+			if msgs, _ := h.store.Latest(ctx, "libera", "#new", 10); len(msgs) != 0 {
+				t.Fatal("the buffer moved before the redirected JOIN was confirmed")
+			}
+			h.confirmJoin(ctx, c, msg(":AlteredParadox!u@h JOIN #new"))
+		}
+		moved := decode[BufferRenamedData](t, recv(t, s, "buffer_renamed", "filters"))
+		if moved.From != "#old" || moved.To != "#new" {
+			t.Fatalf("alreadyJoined=%v: buffer_renamed = %+v", alreadyJoined, moved)
+		}
+		msgs, err := h.store.Latest(ctx, "libera", "#new", 10)
+		if err != nil || len(msgs) != 1 || msgs[0].MsgID != "m1" {
+			t.Fatalf("alreadyJoined=%v: #new holds %+v (err %v), want the old scrollback", alreadyJoined, msgs, err)
+		}
+		if _, exists, _ := h.store.FindBuffer(ctx, "libera", "#old", strings.ToLower); exists {
+			t.Fatalf("alreadyJoined=%v: the old buffer is still there", alreadyJoined)
+		}
+		v, _ := h.store.Setting(ctx, filtersKey)
+		if !strings.Contains(v, "#new") || strings.Contains(v, "#old") {
+			t.Fatalf("alreadyJoined=%v: mutes = %s, want the mute under #new", alreadyJoined, v)
+		}
+	}
+}
