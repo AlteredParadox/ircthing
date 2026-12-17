@@ -144,6 +144,42 @@ func TestSyncPresenceFollowsAttendance(t *testing.T) {
 	}
 }
 
+// draft/pre-away announced after registration (CAP NEW) while nobody is
+// attached: the ACK is the first moment the status can be set, and nothing
+// else would set it until attendance next changes.
+func TestPreAwayEnabledAfterRegistrationReconciles(t *testing.T) {
+	var unattended atomic.Bool
+	unattended.Store(true)
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox", Unattended: unattended.Load})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setRegistered(true)
+	m.SyncPresence() // on registering: no capability, nothing to send
+	if len(m.out) != 0 {
+		t.Fatalf("sent %d commands without the capability", len(m.out))
+	}
+	parse := ircv4.MustParseMessage
+	if out := m.handleCapNotify(parse(":srv CAP AlteredParadox NEW :draft/pre-away")); len(out) != 1 || out[0].Param(1) != "draft/pre-away" {
+		t.Fatalf("CAP NEW: out = %v, want one CAP REQ :draft/pre-away", out)
+	}
+	if len(m.out) != 0 {
+		t.Fatal("AWAY was sent before the capability was acknowledged")
+	}
+	m.handleCapNotify(parse(":srv CAP AlteredParadox ACK :draft/pre-away"))
+	if len(m.out) != 1 {
+		t.Fatalf("after the ACK: %d commands queued, want one AWAY *", len(m.out))
+	}
+	if got := wireOf([]*ircv4.Message{<-m.out}); got != "AWAY *" {
+		t.Fatalf("after the ACK: sent %q, want AWAY *", got)
+	}
+	// An ACK of something else later does not repeat it.
+	m.handleCapNotify(parse(":srv CAP AlteredParadox ACK :away-notify"))
+	if len(m.out) != 0 {
+		t.Fatalf("an unrelated ACK queued %d commands", len(m.out))
+	}
+}
+
 // The server's answer to an AWAY we sent on our own is not shown; the answer
 // to the user's own command is.
 func TestAutoAwayRepliesAreNotShown(t *testing.T) {

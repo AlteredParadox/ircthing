@@ -1151,8 +1151,16 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 	case "ACK", "DEL":
 		isACK := strings.ToUpper(in.Params[1]) == "ACK"
 		hadSASL := m.CapEnabled("sasl")
+		hadPreAway := m.CapEnabled("draft/pre-away")
 		m.applyCapChange(isACK, list)
 		hasSASL := m.CapEnabled("sasl")
+		if !hadPreAway && m.CapEnabled("draft/pre-away") {
+			// draft/pre-away arrived after registration (CAP NEW). The
+			// reconciliation done on registering had no capability to work
+			// with, and nothing else would run one until attendance next
+			// changes: if nobody is attached, we would stay marked present.
+			m.SyncPresence()
+		}
 		switch {
 		case hasSASL && !hadSASL:
 			// The authentication layer is back and the server accepted our
