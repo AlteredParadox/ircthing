@@ -129,6 +129,28 @@ export function hasReply(raw) {
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
 
+// markPrivate flags a message the hub filed in a channel because of
+// +channel-context although it was sent to us PRIVATELY: the row must say
+// so — it must not pass for something the whole channel saw.
+function markPrivate(r, line, buffer) {
+	const ctx = tagValue(line.tags, CONTEXT_TAGS);
+	if (ctx && foldNick(ctx) === foldNick(buffer || "") && foldNick(line.params[0] || "") !== foldNick(ctx)) {
+		r.private = true;
+	}
+	return r;
+}
+
+// renderRename is the scrollback line of a channel rename
+// (draft/channel-rename): params are <old> <new> and a reason the server
+// always sends, possibly empty.
+function renderRename(sender, params) {
+	const reason = params[2] ? ` (${params[2]})` : "";
+	return {
+		kind: "system", mark: "•", markClass: "mode",
+		text: `${sender} renamed the channel from ${params[0] || "?"} to ${params[1] || "?"}${reason}`,
+	};
+}
+
 // renderable turns a protocol EventData into what a row displays:
 //   { kind: "msg" | "action" | "notice", text }
 //   { kind: "system", mark, markClass, text }
@@ -145,17 +167,8 @@ export function renderable(ev, statusHost) {
 	const who = statusHost && line.prefix?.mask ? `${ev.sender} (${line.prefix.mask})` : ev.sender;
 	switch (ev.command) {
 		case "PRIVMSG":
-		case "NOTICE": {
-			const r = renderMessage(ev.command, line, last);
-			// +channel-context: the hub filed a PRIVATE message in the
-			// channel it names. Say so on the row — it must not pass for
-			// something the whole channel saw.
-			const ctx = tagValue(line.tags, CONTEXT_TAGS);
-			if (ctx && foldNick(ctx) === foldNick(ev.buffer || "") && foldNick(line.params[0] || "") !== foldNick(ctx)) {
-				r.private = true;
-			}
-			return r;
-		}
+		case "NOTICE":
+			return markPrivate(renderMessage(ev.command, line, last), line, ev.buffer);
 		case "JOIN":
 			return { kind: "system", mark: "→", markClass: "join", text: `${who} has joined` };
 		case "PART":
@@ -184,12 +197,8 @@ export function renderable(ev, statusHost) {
 				kind: "system", mark: "•", markClass: "mode",
 				text: `${ev.sender} set mode ${line.params.slice(1).join(" ")}`,
 			};
-		case "RENAME": // draft/channel-rename: <old> <new> :<reason, may be empty>
-			return {
-				kind: "system", mark: "•", markClass: "mode",
-				text: `${ev.sender} renamed the channel from ${line.params[0] || "?"} to ${line.params[1] || "?"}` +
-					(line.params[2] ? ` (${line.params[2]})` : ""),
-			};
+		case "RENAME":
+			return renderRename(ev.sender, line.params);
 		case "TOPIC":
 			return { kind: "system", mark: "•", markClass: "mode", text: `${ev.sender} set the topic: ${last}` };
 		default:

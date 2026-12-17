@@ -460,6 +460,23 @@ func (h *Hub) onState(ctx context.Context, c Conn, ev irc.Event, reg *regSync) {
 // consumed, ephemeral kinds are relayed, everything else persists (and,
 // when live rather than replayed, broadcasts). The only error is a
 // canceled context surfacing through a failed persist.
+// onServerFailure logs a FAIL and runs the follow-ups a few of them have:
+// a failed CHATHISTORY request is paired with the request it answers, and
+// "JOIN CHANNEL_RENAMED" is followed to the channel's new name.
+func (h *Hub) onServerFailure(ctx context.Context, c Conn, ev irc.Event) {
+	// %q + clamp: the line is server-controlled — raw %s would let a
+	// hostile server drive terminal escape sequences and ~64 KiB lines
+	// into the log (the client-facing broadcast is already clamped; the
+	// log must be too).
+	log.Printf("irc[%s]: server failure: %q", ev.Network, clampServerInfo(ev.Msg.String()))
+	switch {
+	case ev.Msg.Param(0) == "CHATHISTORY":
+		h.historyFailed(ctx, c, ev)
+	case ev.Msg.Param(0) == "JOIN" && ev.Msg.Param(1) == "CHANNEL_RENAMED":
+		h.followRename(ctx, c, ev)
+	}
+}
+
 // handleControlNumeric handles the self-contained standard-reply
 // (FAIL/WARN/NOTE) and MONITOR numerics, returning true when it consumed
 // the message.
@@ -467,17 +484,7 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 	switch ev.Msg.Command {
 	case "FAIL", "WARN", "NOTE":
 		if ev.Msg.Command == "FAIL" {
-			// %q + clamp: the line is server-controlled — raw %s would let a
-			// hostile server drive terminal escape sequences and ~64 KiB lines
-			// into the log (the client-facing broadcast below is already
-			// clamped; the log must be too).
-			log.Printf("irc[%s]: server failure: %q", ev.Network, clampServerInfo(ev.Msg.String()))
-			if ev.Msg.Param(0) == "CHATHISTORY" {
-				h.historyFailed(ctx, c, ev)
-			}
-			if ev.Msg.Param(0) == "JOIN" && ev.Msg.Param(1) == "CHANNEL_RENAMED" {
-				h.followRename(ctx, c, ev)
-			}
+			h.onServerFailure(ctx, c, ev)
 		}
 		if txt := strings.TrimSpace(strings.Join(ev.Msg.Params, " ")); txt != "" {
 			h.broadcast(envelope("server_info", 0, ServerInfoData{
@@ -555,42 +562,53 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 	} else if h.liveControlConsumed(ctx, c, ev, whois) {
 		return nil
 	}
+	if h.handledWithoutPersist(ctx, c, ev, replay, batch) {
+		return nil
+	}
+	return h.persistEvent(ctx, c, ev, replay, batch)
+}
+
+// handledWithoutPersist runs the per-command handling that comes before —
+// or instead of — storing a message as a line of scrollback, and reports
+// whether the message is thereby dealt with. Commands it returns false for
+// (PRIVMSG, NOTICE, MODE, and everything it does not name) go on to
+// persistEvent.
+func (h *Hub) handledWithoutPersist(ctx context.Context, c Conn, ev irc.Event, replay bool, batch *histBatch) bool {
 	switch ev.Msg.Command {
 	case "PRIVMSG", "NOTICE":
 		// A reaction may also ride on a message with a body; the message
-		// itself is persisted as usual below.
+		// itself is persisted as usual.
 		h.applyReaction(ctx, c, ev, replay, batch)
+		return false
+	case "MODE":
+		if !replay {
+			h.announceOwnUserMode(c, ev)
+		}
+		return false
 	case "TAGMSG": // never persisted: a reaction is state, typing is ephemeral
 		h.applyReaction(ctx, c, ev, replay, batch)
 		if !replay {
 			h.relayTyping(ctx, ev, c)
 		}
-		return nil
 	case "RENAME": // draft/channel-rename: the buffer follows the channel
 		if !replay {
 			h.applyRename(ctx, c, ev)
 		}
-		return nil
 	case "MARKREAD": // marker state, never persisted
 		if !replay {
 			h.applyUpstreamMarker(ctx, c, ev)
 		}
-		return nil
 	case "REDACT": // updates an existing row, not a new one
 		h.applyRedaction(ctx, ev, c, replay, batch)
-		return nil
 	case "QUIT", "NICK": // fan out per shared channel
 		if !replay && ev.Msg.Command == "NICK" {
 			h.announceOwnNick(c, ev)
 		}
 		h.persistMembership(ctx, c, ev, replay, batch)
-		return nil
-	case "MODE":
-		if !replay {
-			h.announceOwnUserMode(c, ev)
-		}
+	default:
+		return false
 	}
-	return h.persistEvent(ctx, c, ev, replay, batch)
+	return true
 }
 
 // announceOwnUserMode shows a live MODE on our own nick ("/mode <nick> +i",

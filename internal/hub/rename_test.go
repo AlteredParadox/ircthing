@@ -18,10 +18,13 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"ircthing/internal/irc"
+	"ircthing/internal/netconf"
 	"ircthing/internal/store"
 
 	ircv4 "gopkg.in/irc.v4"
@@ -131,5 +134,56 @@ func TestChannelRenamedRedirectIsFollowed(t *testing.T) {
 	}
 	if sent := conn.sentMsgs(); len(sent) != 1 {
 		t.Fatalf("sent = %v, want nothing beyond the first JOIN", sent)
+	}
+}
+
+// The stored autojoin list follows a rename — a restart must rejoin the
+// channel under the name it has now — and carries the channel's key along.
+// A CHANNEL_RENAMED redirect drops the old name (the JOIN echo of the new
+// one adds that later, like any join).
+func TestChannelRenameUpdatesAutojoin(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{
+		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox", Channels: []string{"#boaring", "#other", "#foo"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	// The connection knows the key under the channel's new name (the
+	// manager moved it there when it applied the RENAME).
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{"#boring": "sesame"}}
+	stored := func() netconf.Network {
+		got, ok, err := h.store.NetworkConfig(ctx, "libera")
+		if err != nil || !ok {
+			t.Fatalf("read config: ok=%v err=%v", ok, err)
+		}
+		var parsed netconf.Network
+		if err := json.Unmarshal([]byte(got.Config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+
+	h.applyRename(ctx, c, irc.Event{Network: "libera", Kind: irc.EventMessage,
+		Msg: ircv4.MustParseMessage(":op!u@h RENAME #BOARING #boring :Typo fix"), Time: time.Now()})
+	nc := stored()
+	if got := strings.Join(nc.Channels, ","); got != "#other,#foo,#boring" {
+		t.Fatalf("autojoin after RENAME = %q, want #other,#foo,#boring", got)
+	}
+	if nc.ChannelKeys["#boring"] != "sesame" {
+		t.Fatalf("channel keys after RENAME = %v, want the key under #boring", nc.ChannelKeys)
+	}
+
+	h.followRename(ctx, c, irc.Event{Network: "libera", Kind: irc.EventMessage,
+		Msg: ircv4.MustParseMessage(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed")})
+	if got := strings.Join(stored().Channels, ","); got != "#other,#boring" {
+		t.Fatalf("autojoin after the redirect = %q, want #foo dropped", got)
+	}
+	if sent := c.sentMsgs(); len(sent) != 1 || sent[0].String() != "JOIN #bar" {
+		t.Fatalf("sent = %v, want JOIN #bar", sent)
 	}
 }
