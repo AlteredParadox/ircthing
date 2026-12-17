@@ -629,13 +629,14 @@ func TestStoreMessage(t *testing.T) {
 }
 
 type fakeConn struct {
-	ch     chan irc.Event
-	name   string
-	nick   string
-	topic  string
-	chans  map[string][]irc.Member
-	caps   map[string]bool
-	extban string // AccountExtban answer
+	ch       chan irc.Event
+	name     string
+	nick     string
+	topic    string
+	chans    map[string][]irc.Member
+	caps     map[string]bool
+	extban   string            // AccountExtban answer
+	isupport map[string]string // ISupport answers
 	// denyTags are client-only tags the server blocks (CLIENTTAGDENY).
 	denyTags map[string]bool
 	// pageSize is HistoryPageSize; 0 means the default 100.
@@ -672,6 +673,7 @@ func (f *fakeConn) IsChannel(target string) bool { return defaultIsChannel(targe
 func (f *fakeConn) ChanTypesKnown() bool         { return !f.typesUnknown }
 func (f *fakeConn) ChanTypes() string            { return "#&" }
 func (f *fakeConn) AccountExtban() string        { return f.extban }
+func (f *fakeConn) ISupport(name string) string  { return f.isupport[name] }
 func (f *fakeConn) StatusPrefixes() string       { return "~&@%+" }
 func (f *fakeConn) Fold(name string) string      { return foldRFC1459(name) }
 func (f *fakeConn) ChannelKey(ch string) string  { return f.keys[ch] }

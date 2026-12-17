@@ -898,7 +898,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", casemapping: n.casemapping || "" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "", casemapping: n.casemapping || "" };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -1130,10 +1130,17 @@ export function App() {
 		});
 
 		on("state", (d) => {
-			// `nick` rides along only when our own nick just changed.
+			// `nick` rides along only when our own nick just changed. The
+			// icon belongs to one connection's ISUPPORT: it is discarded when
+			// that connection is gone, so it cannot reappear (or be fetched)
+			// before the next registration's buffer list supplies a fresh one.
 			setNetworks((n) => ({
 				...n,
-				[d.network]: { ...n[d.network], state: d.state, ...(d.nick ? { nick: d.nick } : {}) },
+				[d.network]: {
+					...n[d.network], state: d.state,
+					...(d.nick ? { nick: d.nick } : {}),
+					...(d.state === "registered" ? {} : { icon: "" }),
+				},
 			}));
 			// A (re)registered network's ISUPPORT (chantypes, nick) lands
 			// just after 001; refresh the buffer list once it settles.
@@ -2554,7 +2561,7 @@ export function App() {
 				<Sidebar
 					networks={networks} buffers={buffers} activeKey={activeKey}
 					monitors={monitors} truncated={buffersTruncated}
-					memRSS={rssBytes}
+					memRSS={rssBytes} previews={previews}
 					mutedSet={mutedSet} onSelect={select}
 					onSettings={() => setSettingsOpen(true)}
 					onBufferMenu={openBufferMenu} onNetworkMenu={openNetworkMenu}

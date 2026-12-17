@@ -78,6 +78,9 @@ type Conn interface {
 	// connection; until then IsChannel goes by the defaults.
 	ChanTypesKnown() bool
 	ChanTypes() string
+	// ISupport is the raw value of an ISUPPORT token ("" when absent), for
+	// the tokens the hub only passes along (draft/ICON).
+	ISupport(name string) string
 	// AccountExtban is the ban-mask prefix matching a services account
 	// (ISUPPORT ACCOUNTEXTBAN + EXTBAN, e.g. "$R:"); "" when unadvertised.
 	AccountExtban() string

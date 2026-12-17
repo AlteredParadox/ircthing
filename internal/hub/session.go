@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -1109,6 +1110,31 @@ func (h *Hub) orderedNetworkNamesLocked(infos []store.BufferInfo) []string {
 	return ordered
 }
 
+// networkIconSize is the pixel size asked for where the icon URL takes one:
+// twice the sidebar's 16px slot, for high-density screens.
+const networkIconSize = "32"
+
+// networkIcon turns the server's draft/ICON ISUPPORT value into the URL the
+// client may show as the network's icon, or "" (network-icon,
+// https://ircv3.net/specs/extensions/network-icon, work in progress,
+// fetched 2026-12-17; only the draft token name, as the spec requires).
+// "The value MUST be a URL to an image … The URL SHOULD use the https
+// scheme"; it "MAY contain the {size} template variable that clients MAY
+// replace with an integer to request a specific image size in pixels". The
+// value is server-controlled, so anything that is not a plain absolute
+// http(s) URL is dropped here, and the fetch itself only ever happens
+// server-side through the media proxy and its address checks.
+func networkIcon(raw string) string {
+	if raw == "" || len(raw) > maxServerInfoBytes {
+		return ""
+	}
+	u, err := url.Parse(strings.ReplaceAll(raw, "{size}", networkIconSize))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	return u.String()
+}
+
 // fillBufferNetworksLocked appends per-network info rows under the encoded
 // payload cap, returning the set of networks actually included and the
 // updated byte tally. Caller holds h.mu.
@@ -1121,6 +1147,7 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 			info.ChanTypes = c.ChanTypes()
 			info.Casemapping = casemappingOf(c.Fold)
 			info.AccountExtban = clampServerInfo(c.AccountExtban())
+			info.Icon = networkIcon(c.ISupport("draft/ICON"))
 		}
 		encoded, _ := json.Marshal(info)
 		extra := len(encoded)

@@ -481,6 +481,13 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ISupport returns the raw value of an ISUPPORT token, or "" when the server
+// does not advertise it (or advertises it without a value).
+func (m *Manager) ISupport(name string) string {
+	v, _ := m.isup.Raw(name)
+	return v
+}
+
 // ChanTypesKnown reports whether the server has advertised CHANTYPES on
 // this connection. Until it has, ChanTypes is only the default — after a
 // reconnect, for instance, before the new connection's ISUPPORT arrives.

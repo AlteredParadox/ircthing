@@ -275,6 +275,10 @@ type NetworkInfo struct {
 	// on this network ("$R:", "~account:"); the client appends the account
 	// name to offer "ban account". Empty when the server advertises none.
 	AccountExtban string `json:"account_extban,omitempty"`
+	// Icon is the network's icon URL (ISUPPORT draft/ICON, {size} filled
+	// in). The browser never fetches it directly: it goes through the
+	// thumbnail proxy like any other remote image.
+	Icon string `json:"icon,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").

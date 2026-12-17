@@ -307,6 +307,15 @@ input::placeholder {
 
 /* The network header IS the server buffer: it selects, highlights when
    active, and carries an unread badge like a channel row. */
+/* Network icon (draft/ICON) in the network header. */
+.net-icon {
+	flex: 0 0 auto;
+	width: 16px;
+	height: 16px;
+	border-radius: 3px;
+	object-fit: cover;
+}
+
 .net-name {
 	flex: 1;
 	white-space: nowrap;
