@@ -647,6 +647,7 @@ type fakeConn struct {
 	sent         []*ircv4.Message
 	sendErr      error
 	partialNames map[string]bool // channels whose NAMES has not come in (see InChannel)
+	typesUnknown bool            // ChanTypesKnown reports false (ISUPPORT not in yet)
 	hist         []string        // RequestChatHistory calls as "target@sinceMs"
 	histOther    []string        // BEFORE / LATEST / TARGETS requests
 	histWire     []string        // every queued request as "<SUB> <target>", in send order
@@ -668,6 +669,7 @@ func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
 
 func (f *fakeConn) IsChannel(target string) bool { return defaultIsChannel(target) }
+func (f *fakeConn) ChanTypesKnown() bool         { return !f.typesUnknown }
 func (f *fakeConn) ChanTypes() string            { return "#&" }
 func (f *fakeConn) AccountExtban() string        { return f.extban }
 func (f *fakeConn) StatusPrefixes() string       { return "~&@%+" }

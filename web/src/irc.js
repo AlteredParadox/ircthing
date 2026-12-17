@@ -141,7 +141,8 @@ export function applyReactionPush(list, d) {
 // Replaying a captured push the snapshot already includes changes nothing
 // (each push sets one message/nick/reaction to present or absent).
 //
-// store is a Map<bufKey, Set<capture>>; a capture is an array, bounded.
+// store is a Map<bufKey, Set<capture>>; a capture is an array, bounded —
+// one that overflowed is marked (capture.overflow) and must not be replayed.
 const MAX_REACTION_CAPTURE = 256;
 export function captureReactions(store, key) {
 	const cap = [];
@@ -160,6 +161,11 @@ export function rememberReaction(store, key, d) {
 	for (const cap of open) {
 		if (cap.length < MAX_REACTION_CAPTURE) {
 			cap.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
+		} else {
+			// A capture that missed a push is not a complete record, and
+			// replaying an incomplete one can undo a later change it never
+			// saw. Say so: the page is then fetched again instead.
+			cap.overflow = true;
 		}
 	}
 }
@@ -172,7 +178,7 @@ export function releaseReactions(store, key, cap) {
 }
 
 export function applyReactionLog(list, cap) {
-	if (!cap) return list;
+	if (!cap || cap.overflow) return list;
 	for (const d of cap) list = applyReactionPush(list, d);
 	return list;
 }
