@@ -155,3 +155,17 @@ func (s *Session) handleReact(ctx context.Context, env Envelope) {
 	}
 	s.push(envelope("ok", env.Seq, nil))
 }
+
+// casemappingOf names a connection's casemapping from how it folds: the
+// three mappings differ exactly in whether "[" folds to "{" (not in ascii)
+// and whether "~" folds to "^" (not in rfc1459-strict). The browser is told
+// the name so that it compares nicks as the network does.
+func casemappingOf(fold func(string) string) string {
+	switch {
+	case fold("[") != "{":
+		return "ascii"
+	case fold("~") != "^":
+		return "rfc1459-strict"
+	}
+	return "rfc1459"
+}
