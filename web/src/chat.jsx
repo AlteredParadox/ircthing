@@ -16,6 +16,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { movedComposer } from "./irc.js";
+import { reactedBy } from "./irc.js";
 import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
@@ -241,7 +242,7 @@ function Reactions({ ev, selfNick, onReact }) {
 	return (
 		<div class="msg-reactions">
 			{ev.reactions.map((r) => {
-				const mine = !!selfNick && r.nicks.includes(selfNick);
+				const mine = reactedBy(r.nicks, selfNick);
 				return (
 					<button
 						type="button" key={r.reaction} class={"react-chip" + (mine ? " mine" : "")}

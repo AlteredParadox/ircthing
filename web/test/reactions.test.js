@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { applyReactionLog, applyReactionPush, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
+import { applyReactionLog, applyReactionPush, captureReactions, reactedBy, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
 
 const list = () => [
 	{ id: 1, msgid: "m1", raw: "a" },
@@ -116,4 +116,23 @@ test("reactions count towards a row's retained size", () => {
 	is(reactionBytes({ raw: "x" }), 0);
 	const ev = { reactions: [{ reaction: "👍", nicks: ["alice", "bob"] }, { reaction: "🎉", nicks: ["carol"] }] };
 	is(reactionBytes(ev), ("👍".length + 16) + (5 + 8) + (3 + 8) + ("🎉".length + 16) + (5 + 8));
+});
+
+// Identity is the nick under IRC casemapping. After a case-only nick change
+// a withdrawal removes the original, a repeat does not count twice, and the
+// chip's toggle knows the reaction is ours.
+test("a case-only nick change is the same person for reactions", () => {
+	const l = [{ id: 1, msgid: "m1", raw: "a", reactions: [{ reaction: "👍", nicks: ["Alice", "bob"] }] }];
+	const again = applyReactionPush(l, { msgid: "m1", nick: "alice", reaction: "👍" });
+	eq(again[0].reactions, [{ reaction: "👍", nicks: ["alice", "bob"] }], "one person, shown as now spelled");
+	is(applyReactionPush(again, { msgid: "m1", nick: "alice", reaction: "👍" }), again);
+	const gone = applyReactionPush(l, { msgid: "m1", nick: "ALICE", reaction: "👍", removed: true });
+	eq(gone[0].reactions, [{ reaction: "👍", nicks: ["bob"] }]);
+	// rfc1459 casemapping: [ ] \ ~ fold to { } | ^.
+	const odd = [{ id: 1, msgid: "m1", raw: "a", reactions: [{ reaction: "x", nicks: ["nick[away]"] }] }];
+	eq(applyReactionPush(odd, { msgid: "m1", nick: "NICK{AWAY}", reaction: "x", removed: true })[0].reactions, []);
+	is(reactedBy(["Alice", "bob"], "alice"), true);
+	is(reactedBy(["Alice", "bob"], "carol"), false);
+	is(reactedBy(["Alice"], ""), false);
+	is(reactedBy(undefined, "alice"), false);
 });
