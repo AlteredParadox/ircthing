@@ -19,6 +19,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // A network's own settings (the chathistory discovery watermark and purge
@@ -100,8 +101,17 @@ func TestPurgeBufferMessagesLeavesLaterRows(t *testing.T) {
 	add("b")
 	// Stand in for "appended while the purge ran": bound the purge to what
 	// exists, then add a row, and check a second bounded purge takes it.
-	if err := s.PurgeBufferMessages(ctx, "libera", "frank", nil); err != nil {
+	// The time it reports is that of the newest row within the bound it
+	// deleted up to — taken in the same read as the bound.
+	if _, err := s.Append(ctx, "libera", "frank", Message{Time: time.UnixMilli(777000), MsgID: "c", Sender: "frank", Command: "PRIVMSG", Raw: ":frank PRIVMSG me :c"}); err != nil {
 		t.Fatal(err)
+	}
+	newest, err := s.PurgeBufferMessages(ctx, "libera", "frank", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newest < 777000 {
+		t.Fatalf("newest deleted = %d, want at least the time of the newest row (777000)", newest)
 	}
 	if msgs, _ := s.Latest(ctx, "libera", "frank", 10); len(msgs) != 0 {
 		t.Fatalf("%d rows left after the purge, want none", len(msgs))
@@ -111,10 +121,10 @@ func TestPurgeBufferMessagesLeavesLaterRows(t *testing.T) {
 		t.Fatalf("after a later append: %+v, want the one new row", msgs)
 	}
 	// An empty buffer and an unknown one are no-ops.
-	if err := s.PurgeBufferMessages(ctx, "libera", "frank", nil); err != nil {
+	if _, err := s.PurgeBufferMessages(ctx, "libera", "frank", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PurgeBufferMessages(ctx, "libera", "nobody", nil); err != nil {
-		t.Fatal(err)
+	if n, err := s.PurgeBufferMessages(ctx, "libera", "nobody", nil); err != nil || n != 0 {
+		t.Fatalf("unknown buffer: %d, %v", n, err)
 	}
 }
