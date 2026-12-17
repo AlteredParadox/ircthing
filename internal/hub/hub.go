@@ -154,6 +154,12 @@ type Hub struct {
 	// fault would otherwise emit one log line per message (see logLimiter).
 	errLog storeErrLogs
 
+	// histSendMu makes "record the kind of a CHATHISTORY request, then
+	// enqueue it" one step across goroutines (the hub loop and sessions both
+	// issue them), so the per-target FIFO of kinds is in wire order. Taken
+	// before mu, never the other way round. See histsync.go.
+	histSendMu sync.Mutex
+
 	mu                sync.Mutex
 	networks          map[string]Conn
 	states            map[string]string          // last known connection state per network
@@ -536,7 +542,7 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		// <name> <time>" lines. Anything else in it is not history of any
 		// buffer and is dropped rather than filed under an empty target.
 		if ev.Msg.Command == "CHATHISTORY" {
-			h.onHistoryTarget(ctx, c, ev, batch)
+			h.onHistoryTarget(ctx, c, ev)
 		}
 		return nil
 	}
@@ -1279,6 +1285,28 @@ type histBatch struct {
 	starTouched bool
 }
 
+// moreHistory decides whether a finished replay batch may be followed by
+// more history. The spec (2026-05): servers "MAY return more or fewer
+// [messages than the limit] due to implementation constraints. The
+// draft/chathistory-end tag indicates whether more messages are available."
+//
+//   - The batch carried the tag: no.
+//   - It was empty: no — there is nothing to anchor a next request on, and
+//     nothing came back.
+//   - Otherwise yes, whatever its size. A short page is not the end: a
+//     server that sends the tag sends it on the LAST page only, so the
+//     absence of the tag on a short page is the one signal we get that more
+//     follows — and a server that never sends the tag at all may still cut a
+//     page short. Stopping on a short page leaves a gap nothing ever
+//     revisits (later resumes anchor on newer rows).
+//
+// The price is one extra request, answered by an empty batch, per target
+// that had anything new, on servers that do not send the tag. Paging stays
+// bounded by maxBackfillPages either way.
+func moreHistory(b *histBatch) bool {
+	return !b.end && b.count > 0
+}
+
 // maxBackfillPages bounds paginated backfill per target per connection:
 // at the default 100-message pages a reconnect catches up on 1000
 // messages, the hot-scrollback scale. Older remainders stay reachable by
@@ -1713,9 +1741,6 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "chathistory":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
 			b.kind = h.claimHistory(ev.Network, c.Fold(b.target))
-			if b.end {
-				h.noteHistEndTag(ev.Network)
-			}
 		}
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "draft/chathistory-targets":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
@@ -1759,7 +1784,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	delete(batches, id)
 	switch b.kind {
 	case histTargets:
-		h.finishTargets(ctx, c, b)
+		h.finishTargets(ctx, c)
 		return
 	case histBefore:
 		// Strictly older rows: nothing a client has loaded is invalidated,
@@ -1770,6 +1795,11 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
 		h.markJoinHistoryRead(ctx, c, b)
 	}
+	if b.kind == histDiscover {
+		// The conversation TARGETS pointed at is stored now (or the server
+		// had nothing after all): it no longer holds the watermark back.
+		h.resolveDiscovery(ctx, c, b.target)
+	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
 	// target: a hostile server can close a chathistory batch for an
@@ -1778,7 +1808,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if b.kind == histAfter && h.moreHistory(ev.Network, b, c.HistoryPageSize()) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if b.kind == histAfter && moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
 		// Only a resume (AFTER) page is followed forward. A LATEST page is
 		// already the newest there is; what lies before it is fetched on
 		// request (see fetchOlder).
