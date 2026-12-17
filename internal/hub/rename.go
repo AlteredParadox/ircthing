@@ -383,56 +383,71 @@ func (h *Hub) renameMute(ctx context.Context, network, from, to string) {
 func (h *Hub) clearRedirects(network string) {
 	h.mu.Lock()
 	delete(h.renameRedirects, network)
-	delete(h.renamedTo, network)
+	delete(h.renamed, network)
 	h.mu.Unlock()
 }
 
-// maxRenamedTo bounds the renames remembered per connection.
-const maxRenamedTo = 64
+// renameMove is one change of a channel's name: from (folded) to its new
+// name.
+type renameMove struct{ from, to string }
 
-// renamedName is where a channel name went, and when.
-type renamedName struct {
-	to string
-	at time.Time
-}
+// maxRenamesPerMessage bounds h.renamed. It is emptied before every
+// message, and one message moves at most maxRedirectSources channels.
+const maxRenamesPerMessage = 2 * maxRedirectSources
 
-// noteRenamed remembers that a channel changed its name on this connection,
-// for the history requests still in flight under the old one.
-func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	m := h.renamedTo[network]
-	if m == nil {
-		m = make(map[string]renamedName)
-		h.renamedTo[network] = m
-	}
-	if _, known := m[c.Fold(from)]; known || len(m) < maxRenamedTo {
-		m[c.Fold(from)] = renamedName{to: strings.Clone(to), at: time.Now()}
-	}
-}
-
-// renamedTarget returns the name a history batch's target goes by now.
-// asOf is when the batch was asked for. A CHATHISTORY reply that was
-// already open, or requested, when the channel was renamed still names the
-// OLD channel; filing its lines there would recreate the buffer the rename
-// just moved and split the conversation again, and the follow-up request
-// would ask for the old name.
+// noteRenamed points the history still in flight for a renamed channel at
+// its new name. A CHATHISTORY reply that was requested, or already open,
+// when the channel was renamed still names the OLD channel; filed there,
+// its lines would recreate the buffer the rename just moved and split the
+// conversation again, and the request for the next page would ask for a
+// name the channel no longer has.
 //
-// Only a rename LATER than asOf applies. The old name is free once the
-// channel has left it, and may be taken by a different channel: history
-// requested for THAT one — after the rename — is about the new holder of
-// the name and stays where it is. Followed through a few renames in a row;
-// a name never renamed is returned as is.
-func (h *Hub) renamedTarget(network string, c Conn, target string, asOf time.Time) string {
+// The destination is kept ON what is outstanding — each unanswered request
+// (here) and each open batch (retargetBatches) — not as a standing alias
+// for the name. So it follows the channel and not the spelling: a request
+// made after the rename is a new entry that knows nothing of it (the old
+// name is free, and may by then belong to a different channel), and renames
+// apply in the order they happen, each only to what holds that name at
+// that moment.
+func (h *Hub) noteRenamed(network string, c Conn, from, to string) {
+	folded := c.Fold(from)
+	if folded == c.Fold(to) {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	m := h.renamedTo[network]
-	for hops := 0; hops < 4 && len(m) > 0; hops++ {
-		next, ok := m[c.Fold(target)]
-		if !ok || !asOf.Before(next.at) {
-			break
+	if hs := h.histSync[network]; hs != nil {
+		for key, q := range hs.pending {
+			for i := range q {
+				current := key // requests are filed under the folded name they were sent with
+				if q[i].to != "" {
+					current = c.Fold(q[i].to)
+				}
+				if current == folded {
+					q[i].to = strings.Clone(to)
+				}
+			}
 		}
-		target = next.to
 	}
-	return target
+	if len(h.renamed[network]) < maxRenamesPerMessage {
+		h.renamed[network] = append(h.renamed[network], renameMove{from: folded, to: strings.Clone(to)})
+	}
+}
+
+// retargetBatches applies the renames noted since the last message to the
+// connection's open history batches, in the order they happened. It runs
+// on the network's own goroutine, which owns the batches, before each
+// message is handled.
+func (h *Hub) retargetBatches(network string, c Conn, batches map[string]*histBatch) {
+	h.mu.Lock()
+	moves := h.renamed[network]
+	delete(h.renamed, network)
+	h.mu.Unlock()
+	for _, mv := range moves {
+		for _, b := range batches {
+			if b.target != "" && c.Fold(b.target) == mv.from {
+				b.target = mv.to
+			}
+		}
+	}
 }
