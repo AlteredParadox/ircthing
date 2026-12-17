@@ -885,9 +885,13 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
 		// Our JOIN of a channel a CHANNEL_RENAMED redirect sent us to: the
 		// destination is confirmed, so the old entry is replaced by it in
 		// one write (see followRename).
-		if old := h.takeRedirect(ev.Network, c.Fold(chans[0])); old != "" {
-			if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
-				log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+		if olds := h.takeRedirect(ev.Network, c.Fold(chans[0])); len(olds) > 0 {
+			// Every saved name the redirect stood for goes; the new one is
+			// added by the first swap and merely confirmed by the rest.
+			for _, old := range olds {
+				if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
+					log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+				}
 			}
 			return
 		}
@@ -944,7 +948,10 @@ func (h *Hub) adoptReplayedOwn(ctx context.Context, c Conn, ev irc.Event, target
 	sender := ev.Msg.Prefix.Name
 	own := store.OwnMsg{
 		Network: ev.Network, Target: target, Sender: sender,
-		Text: searchText(ev.Msg), MsgID: mid, SinceMs: since,
+		// The text as STORED: what was said to services is kept as a
+		// placeholder (services.go), by our own send and by this replay
+		// alike, and the match below is exact.
+		Text: searchText(scrubServices(ev.Msg)), MsgID: mid, SinceMs: since,
 	}
 	if _, aerr := h.store.AdoptOwnMsgID(ctx, own, c.Fold); aerr != nil {
 		h.errLog.adopt.printf("irc[%s]: own-message dedup for %q: %v", ev.Network, target, aerr)
@@ -1962,7 +1969,16 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover || b.kind == histReopen {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target, true)
+		// "Fetched" means retained, not merely received: a page that had
+		// messages but left no buffer behind — the network is at its
+		// buffer limit, the store failed — was not stored, and the
+		// conversation must stay below the watermark so that a later
+		// connection asks for it again.
+		retained := b.count == 0
+		if !retained {
+			_, retained, _ = h.store.FindBuffer(ctx, c.Name(), b.target, c.Fold)
+		}
+		h.resolveDiscovery(ctx, c, b.target, retained)
 		h.fetchDiscoveredMarker(ctx, c, b.target)
 	}
 	key := c.Fold(b.target)
