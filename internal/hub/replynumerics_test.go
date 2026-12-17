@@ -18,6 +18,7 @@ package hub
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,79 @@ func numericsHarness(t *testing.T) (*fakeConn, *Session, func(lines ...string)) 
 		}
 	}
 	return conn, s, feed
+}
+
+// A WHOWAS entry is 314 followed by numerics it shares with WHOIS (312
+// server + signoff time, 330, 338, 378) and ends with 369, never 318. They
+// are reply lines — they must not open a WHOIS card that nothing closes,
+// which used to strand the card, shadow a later real WHOIS of that nick,
+// and after 64 of them swallow every WHOIS until reconnect.
+func TestWhowasRepliesAreNotAWhoisCard(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	feed(
+		":srv 314 AlteredParadox bob ~b old.host * :Bob",
+		":srv 312 AlteredParadox bob irc.example :Thu Dec 17 2026",
+		":srv 330 AlteredParadox bob bobacct :was logged in as",
+		":srv 369 AlteredParadox bob :End of WHOWAS",
+	)
+	want := []string{"bob ~b old.host * Bob", "bob irc.example Thu Dec 17 2026", "bob bobacct was logged in as", "bob End of WHOWAS"}
+	for _, w := range want {
+		if got := decode[ServerInfoData](t, recv(t, s, "server_info")).Text; got != w {
+			t.Fatalf("WHOWAS line = %q, want %q", got, w)
+		}
+	}
+
+	// A real WHOIS of the same nick afterwards builds a clean card: nothing
+	// left over from the WHOWAS, and its own 312 is a card field again.
+	feed(
+		":srv 311 AlteredParadox bob ~b new.host * :Bob",
+		":srv 312 AlteredParadox bob irc.example :Example server",
+		":srv 318 AlteredParadox bob :End of /WHOIS list",
+	)
+	card := decode[WhoisData](t, recv(t, s, "whois"))
+	if card.Host != "new.host" || card.Server != "irc.example" || card.Account != "" {
+		t.Fatalf("card after WHOWAS = %+v", card)
+	}
+	expectSilence(t, s)
+}
+
+// 276 (certificate fingerprint), 320 ("special") and 379 (user modes) are
+// part of the WHOIS reply and appear on the card instead of vanishing.
+func TestWhoisFreeTextLines(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	feed(
+		":srv 311 AlteredParadox bob ~b host * :Bob",
+		":srv 276 AlteredParadox bob :has client certificate fingerprint abc123",
+		":srv 320 AlteredParadox bob :is identified for this nick",
+		":srv 379 AlteredParadox bob :is using modes +ix",
+		":srv 318 AlteredParadox bob :End of /WHOIS list",
+	)
+	card := decode[WhoisData](t, recv(t, s, "whois"))
+	got := strings.Join(card.Info, " | ")
+	if got != "has client certificate fingerprint abc123 | is identified for this nick | is using modes +ix" {
+		t.Fatalf("card info = %q", got)
+	}
+}
+
+// An accumulation whose terminator never comes is dropped after
+// whoisTimeout, so withheld 318s cannot fill the 64-card bound for good.
+func TestWhoisAccumulationTimesOut(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{name: "libera", nick: "AlteredParadox"}
+	whois := make(map[string]*WhoisData)
+	at := func(ts time.Time, line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: ts}
+	}
+	start := time.Now()
+	h.accumulateWhois(conn, at(start, ":srv 311 AlteredParadox stuck u h * :never finishes"), whois)
+	h.accumulateWhois(conn, at(start, ":srv 314 AlteredParadox gone u h * :never finishes either"), whois)
+	if len(whois) != 2 {
+		t.Fatalf("open accumulations = %d, want 2", len(whois))
+	}
+	h.accumulateWhois(conn, at(start.Add(whoisTimeout+time.Second), ":srv 311 AlteredParadox fresh u h * :new"), whois)
+	if len(whois) != 1 || whois["fresh"] == nil {
+		t.Fatalf("after the timeout: %d accumulations, want only the fresh one", len(whois))
+	}
 }
 
 // Invite-exception and ban-exception list replies ("/mode #chan I", "e")

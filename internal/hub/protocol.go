@@ -16,7 +16,10 @@
 
 package hub
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Client sync protocol (browser <-> server WebSocket): JSON messages in a
 // versioned envelope.
@@ -328,6 +331,14 @@ type WhoisData struct {
 	Secure   bool   `json:"secure,omitempty"`
 	Bot      bool   `json:"bot,omitempty"`
 	Operator bool   `json:"operator,omitempty"`
+	// Info holds the reply's free-text lines (276 certificate fingerprint,
+	// 320 "special", 379 user modes), shown verbatim.
+	Info []string `json:"info,omitempty"`
+
+	// whowas marks a placeholder for a WHOWAS entry in progress (not a
+	// card); opened is when the accumulation began (see whoisTimeout).
+	whowas bool
+	opened time.Time
 }
 
 // PrefsData carries the client preferences blob ("prefs" pushes and

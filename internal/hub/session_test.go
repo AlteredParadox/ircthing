@@ -2487,7 +2487,7 @@ func TestWhoisAccumulation(t *testing.T) {
 		Channels: "@#go +#rust", Away: "gone fishing", Actual: "203.0.113.5",
 		Idle: 42, Signon: 1700000000, Secure: true,
 	}
-	if w != want {
+	if !reflect.DeepEqual(w, want) {
 		t.Fatalf("whois card = %+v\n         want %+v", w, want)
 	}
 
