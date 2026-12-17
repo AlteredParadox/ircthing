@@ -21,7 +21,7 @@ import { menuTrigger } from "./menu.jsx";
 import { applyFormat, BOLD, ITALIC, UNDERLINE } from "./format.js";
 import { FormatPanel } from "./formatpanel.jsx";
 import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
-import { applyStatusMode, customNickColor, firstURL, fmtTime, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
+import { applyStatusMode, customNickColor, firstURL, fmtTime, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingClock, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
 import { WhoisCard } from "./whois.jsx";
@@ -376,7 +376,8 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// the active buffer has advanced, so it must carry the buffer it
 		// was created for, not whatever is active when it runs.
 		const net = buf?.network, name = buf?.buffer;
-		return new TypingSender((state) => onTypingRef.current(state, net, name));
+		// One throttle clock per target, shared by every sender made for it.
+		return new TypingSender((state) => onTypingRef.current(state, net, name), undefined, typingClock(net + "\n" + name));
 	}, [buf?.key]);
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
