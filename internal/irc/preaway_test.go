@@ -178,3 +178,48 @@ func TestAutoAwayRepliesAreNotShown(t *testing.T) {
 		t.Fatal("an expectation survived the reconnect")
 	}
 }
+
+// Reconciliations run concurrently — the grace timer firing while a browser
+// attaches — and against the user's own /away. Whatever the interleaving,
+// the last word on the wire must match the final attendance, and a manual
+// away message must never be followed by an automatic one.
+func TestSyncPresenceIsSerialized(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		var unattended atomic.Bool
+		m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox", Unattended: unattended.Load})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.caps.Store(map[string]bool{"draft/pre-away": true})
+		m.setRegistered(true)
+
+		// The timer says "nobody here" just as a browser attaches.
+		unattended.Store(true)
+		done := make(chan struct{}, 2)
+		go func() { m.SyncPresence(); done <- struct{}{} }()
+		go func() { unattended.Store(false); m.SyncPresence(); done <- struct{}{} }()
+		<-done
+		<-done
+		last := ""
+		for len(m.out) > 0 {
+			last = (<-m.out).String()
+		}
+		if last == "AWAY *" {
+			t.Fatalf("round %d: the connection was left AWAY * with a browser attached", round)
+		}
+
+		// The user's own /away racing a reconciliation.
+		unattended.Store(true)
+		go func() { m.SyncPresence(); done <- struct{}{} }()
+		go func() { _ = m.Send(newMsg("AWAY", "gone fishing")); done <- struct{}{} }()
+		<-done
+		<-done
+		var sent []string
+		for len(m.out) > 0 {
+			sent = append(sent, (<-m.out).String())
+		}
+		if n := len(sent); n > 0 && sent[n-1] != "AWAY :gone fishing" {
+			t.Fatalf("round %d: sent %v — the user's away message was overwritten", round, sent)
+		}
+	}
+}

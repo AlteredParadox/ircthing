@@ -162,6 +162,7 @@ func (sh *syncHarness) register() {
 // the SERVER's time of the newest target dealt with.
 func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 	sh := newSyncHarness(t)
+	sh.conn.pageSize = 100 // these replies are short pages: no further TARGETS (see TestTargetsPagesAreFollowed)
 	sh.seed("bob", "pm", 4000)
 	before := time.Now().UnixMilli()
 	sh.register()
@@ -246,6 +247,7 @@ func TestTargetsWatermarkWaitsForUnfetchedConversations(t *testing.T) {
 
 	// LATEST for dave cannot be queued (order in the reply does not matter).
 	sh := newSyncHarness(t)
+	sh.conn.pageSize = 100 // these replies are short pages: no further TARGETS (see TestTargetsPagesAreFollowed)
 	sh.register()
 	sh.other(1, "registration")
 	sh.conn.mu.Lock()
@@ -306,6 +308,7 @@ func TestTargetsWatermarkWaitsForUnfetchedConversations(t *testing.T) {
 // would skip unrelated conversations still waiting to be fetched.
 func TestPurgedQueryIsNotRediscovered(t *testing.T) {
 	sh := newSyncHarness(t)
+	sh.conn.pageSize = 100 // these replies are short pages: no further TARGETS (see TestTargetsPagesAreFollowed)
 	lastAt := time.Date(2026, 7, 15, 0, 0, 30, 0, time.UTC)
 	sh.seed("Frank", "f1", lastAt.UnixMilli())
 	purge := true
@@ -859,4 +862,60 @@ func TestOlderHistoryPageInvalidatesTheLobby(t *testing.T) {
 	if got := decode[HistoryChangedData](t, recv(t, sh.s, "history_changed", "history_older")).Buffer; got != serverBufferTarget {
 		t.Fatalf("history_changed for %q, want the server buffer whose row an older page scrubbed", got)
 	}
+}
+
+// One TARGETS page is often not the whole window: channels and known
+// conversations count toward its limit. A full page is followed by another
+// request from the new watermark, so the stranger listed after a page of
+// busy channels is still found on this connection — within a bound, and
+// never when the watermark did not move.
+func TestTargetsPagesAreFollowed(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.conn.pageSize = 2
+	sh.register()
+	sh.other(1, "registration")
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS #one 2026-07-15T00:00:01.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS #two 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t1",
+	)
+	got := sh.other(2, "a full page is followed")
+	if !strings.HasPrefix(got[1], "TARGETS ") {
+		t.Fatalf("second request = %q, want another TARGETS", got[1])
+	}
+	// The next page holds the stranger; it is short, so paging ends there.
+	sh.feed(
+		":srv BATCH +t2 draft/chathistory-targets",
+		"@batch=t2 :srv CHATHISTORY TARGETS stranger 2026-07-15T00:00:03.000Z",
+		":srv BATCH -t2",
+	)
+	if got := sh.other(3, "the stranger on page two is fetched"); got[2] != "LATEST stranger" {
+		t.Fatalf("third request = %q, want LATEST stranger", got[2])
+	}
+	sh.feed(":srv BATCH +l1 chathistory stranger", ":srv BATCH -l1")
+	sh.other(3, "a short page ends the paging")
+
+	// A full page that cannot move the watermark is not asked for again.
+	sh2 := newSyncHarness(t)
+	sh2.conn.pageSize = 2
+	sh2.conn.mu.Lock()
+	sh2.conn.histRefuse = false
+	sh2.conn.mu.Unlock()
+	sh2.register()
+	sh2.other(1, "registration")
+	sh2.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS #one 2026-07-15T00:00:01.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS #two 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t1",
+	)
+	sh2.other(2, "first full page followed")
+	sh2.feed( // the server returns the very same page again
+		":srv BATCH +t2 draft/chathistory-targets",
+		"@batch=t2 :srv CHATHISTORY TARGETS #one 2026-07-15T00:00:01.000Z",
+		"@batch=t2 :srv CHATHISTORY TARGETS #two 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t2",
+	)
+	sh2.other(2, "no progress: not asked a third time")
 }

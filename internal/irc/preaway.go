@@ -143,7 +143,16 @@ func (m *Manager) autoAwayReply(in *ircv4.Message) bool {
 // nothing without the capability, while disconnected, when the status is
 // already right, or while the user's own away message stands. Best-effort:
 // a command that cannot be queued is made up for by the next call.
+//
+// Everything happens under sendMu — reading attendance, checking the
+// status we hold, queueing the command and recording it — the lock every
+// other enqueue takes too. So two reconciliations cannot interleave (a
+// stale "nobody here" queued after the browser that came back was
+// processed), and the user's own AWAY cannot slip in between the check and
+// our command and then be overwritten by it.
 func (m *Manager) SyncPresence() {
+	m.sendMu.Lock()
+	defer m.sendMu.Unlock()
 	if !m.registered.Load() || !m.CapEnabled("draft/pre-away") {
 		return
 	}
@@ -151,12 +160,13 @@ func (m *Manager) SyncPresence() {
 	m.away.mu.Lock()
 	skip := m.away.st.manual || m.away.st.auto == want
 	m.away.mu.Unlock()
-	if skip {
+	if skip || len(m.out) == cap(m.out) {
 		return
 	}
 	msg := newMsg("AWAY")
 	if want {
 		msg = newMsg("AWAY", "*")
 	}
-	_ = m.sendAllAs([]*ircv4.Message{msg}, true)
+	m.out <- msg
+	m.noteAway(msg, true)
 }
