@@ -74,7 +74,6 @@ function renderMessage(command, line, last) {
 // Client-only tags, ratified name first. Software that predates a tag's
 // ratification still sends the draft name, so both are read.
 const REPLY_TAGS = ["+reply", "+draft/reply"];
-const CONTEXT_TAGS = ["+channel-context", "+draft/channel-context"];
 
 // tagValue returns the first non-empty value among the named tags,
 // unescaped per message-tags (\: is ";", \s a space, \\ a backslash, \r
@@ -117,41 +116,73 @@ export function applyReactionPush(list, d) {
 	return out;
 }
 
-// rememberReaction keeps a reaction push in a short per-buffer log
-// (Map<bufKey, push[]>, both dimensions bounded, oldest out first), and
-// applyReactionLog replays such a log over a list. They close a race the
-// server cannot: a history page is a snapshot, and a reaction published
-// after the snapshot was taken but before the page was queued reaches us
-// BEFORE the page — to be dropped (message not loaded yet) or overwritten
-// (incoming history rows win in mergeById). Replaying the log over every
-// page that arrives puts those changes back.
+// Reaction pushes and history pages can cross. A page is a snapshot: a
+// reaction published after the snapshot was taken but before the page was
+// queued reaches us BEFORE the page — to be dropped (message not loaded
+// yet) or overwritten (incoming history rows win in mergeById).
 //
-// Replaying is safe however old the entries are, because each push sets one
-// (message, nick, reaction) to present or absent and the log is an unbroken
-// run of the most recent ones: the last entry for a key is its true current
-// state. That holds only while no change was missed, so the log is emptied
-// whenever the connection is re-established, and a buffer's log is dropped
-// when the server announces its history changed: reactions replayed from
-// history are stored without a push (a withdrawal among them would
-// otherwise be undone here by the older "add" still in the log).
-const MAX_REACTION_LOG = 64;
-const MAX_REACTION_LOG_BUFFERS = 64;
-export function rememberReaction(store, key, d) {
-	if (!d?.msgid) return;
-	let log = store.get(key);
-	if (!log) {
-		log = [];
-		store.set(key, log);
-		if (store.size > MAX_REACTION_LOG_BUFFERS) store.delete(store.keys().next().value);
+// So while a history request for a buffer is in flight, the pushes that
+// arrive for it are captured, and replayed over the page when it lands:
+//
+//	const cap = captureReactions(store, key)   // before sending the request
+//	rememberReaction(store, key, push)         // on every "reaction" push
+//	releaseReactions(store, key, cap)          // when the request settles
+//	list = applyReactionLog(list, cap)         // over the page's rows
+//
+// Only pushes from the request's own lifetime are replayed. The snapshot is
+// taken after the request was sent, so it already reflects everything
+// earlier — and an older push must NOT be replayed over it: reactions
+// recovered through IRC history replay are stored without a push, so a
+// retained "add" could undo a withdrawal the fresh page correctly shows.
+// Replaying a captured push the snapshot already includes changes nothing
+// (each push sets one message/nick/reaction to present or absent).
+//
+// store is a Map<bufKey, Set<capture>>; a capture is an array, bounded.
+const MAX_REACTION_CAPTURE = 256;
+export function captureReactions(store, key) {
+	const cap = [];
+	let open = store.get(key);
+	if (!open) {
+		open = new Set();
+		store.set(key, open);
 	}
-	log.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
-	if (log.length > MAX_REACTION_LOG) log.shift();
+	open.add(cap);
+	return cap;
 }
 
-export function applyReactionLog(list, log) {
-	if (!log) return list;
-	for (const d of log) list = applyReactionPush(list, d);
+export function rememberReaction(store, key, d) {
+	const open = store.get(key);
+	if (!open || !d?.msgid) return;
+	for (const cap of open) {
+		if (cap.length < MAX_REACTION_CAPTURE) {
+			cap.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
+		}
+	}
+}
+
+export function releaseReactions(store, key, cap) {
+	const open = store.get(key);
+	if (!open) return;
+	open.delete(cap);
+	if (open.size === 0) store.delete(key);
+}
+
+export function applyReactionLog(list, cap) {
+	if (!cap) return list;
+	for (const d of cap) list = applyReactionPush(list, d);
 	return list;
+}
+
+// reactionBytes estimates what a message's reactions retain, for the
+// browser's per-buffer byte budget.
+export function reactionBytes(ev) {
+	if (!ev.reactions) return 0;
+	let t = 0;
+	for (const r of ev.reactions) {
+		t += r.reaction.length + 16;
+		for (const n of r.nicks) t += n.length + 8;
+	}
+	return t;
 }
 
 // hasReply is the cheap test the row-height estimator uses: does this raw
@@ -160,21 +191,6 @@ export function hasReply(raw) {
 	if (!raw || raw[0] !== "@") return false;
 	const tags = raw.slice(0, raw.indexOf(" "));
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
-}
-
-// privateInChannel reports whether a message with this wire target, shown
-// in this buffer, is a private one filed in a channel: the buffer is a
-// channel and the message was not addressed to a channel. That is the only
-// way a private message gets into a channel buffer (+channel-context), and
-// it deliberately does not compare the tag's value with the buffer's name —
-// the channel may have been renamed since the message was stored. Channel
-// names are recognised by the common CHANTYPES; a STATUSMSG target
-// ("@#chan") is a channel message.
-function privateInChannel(wireTarget, buffer) {
-	if (!isChannelName(buffer)) return false;
-	let t = wireTarget;
-	while (t.length > 1 && "~&@%+".includes(t[0]) && isChannelName(t.slice(1))) t = t.slice(1);
-	return !isChannelName(t);
 }
 
 // renderable turns a protocol EventData into what a row displays:
@@ -195,12 +211,11 @@ export function renderable(ev, statusHost) {
 		case "PRIVMSG":
 		case "NOTICE": {
 			const r = renderMessage(ev.command, line, last);
-			// +channel-context: the hub filed a PRIVATE message in the
-			// channel it names. Say so on the row — it must not pass for
-			// something the whole channel saw.
-			if (tagValue(line.tags, CONTEXT_TAGS) && privateInChannel(line.params[0] || "", ev.buffer || "")) {
-				r.private = true;
-			}
+			// +channel-context: the hub filed a PRIVATE message in a channel
+			// and says so (ev.private) — deciding it takes the network's
+			// channel types, which the hub has. The row must show it: this
+			// must not pass for something the whole channel saw.
+			if (ev.private) r.private = true;
 			return r;
 		}
 		case "JOIN":

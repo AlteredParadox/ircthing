@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { applyReactionLog, applyReactionPush, rememberReaction } from "../src/irc.js";
+import { applyReactionLog, applyReactionPush, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
 
 const list = () => [
 	{ id: 1, msgid: "m1", raw: "a" },
@@ -54,46 +54,58 @@ test("a push that changes nothing returns the same list", () => {
 
 // A history page is a snapshot. A reaction published after the snapshot but
 // before the page was queued reaches the client first — and is then
-// overwritten by the page's stale rows unless the log is replayed over it.
-test("the reaction log puts back changes a stale history page would undo", () => {
-	const log = new Map();
-	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" });
-	rememberReaction(log, "net\n#go", { msgid: "m3", nick: "alice", reaction: "👍", removed: true });
+// overwritten by the page's stale rows unless what was captured during the
+// request is replayed over it.
+test("pushes captured during a history request are put back over its page", () => {
+	const store = new Map();
+	const cap = captureReactions(store, "net\n#go");
+	rememberReaction(store, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" });
+	rememberReaction(store, "net\n#go", { msgid: "m3", nick: "alice", reaction: "👍", removed: true });
+	rememberReaction(store, "net\n#other", { msgid: "m1", nick: "eve", reaction: "x" }); // no request there
+	releaseReactions(store, "net\n#go", cap);
+	is(store.size, 0, "nothing is kept once the request has settled");
 	// The page was cut before either push: no 🎉 on m1, alice's 👍 still on m3.
-	const page = applyReactionLog(list(), log.get("net\n#go"));
+	const page = applyReactionLog(list(), cap);
 	eq(page[0].reactions, [{ reaction: "🎉", nicks: ["bob"] }]);
 	eq(page[2].reactions, []);
 	// Replaying over a page that already reflects them changes nothing.
-	is(applyReactionLog(page, log.get("net\n#go")), page);
-	// The last entry for a key is its state: add then withdraw leaves none.
-	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉", removed: true });
-	eq(applyReactionLog(list(), log.get("net\n#go"))[0].reactions, []);
-	// No log for the buffer: the list is returned as it is.
-	const l = list();
-	is(applyReactionLog(l, log.get("net\n#other")), l);
+	is(applyReactionLog(page, cap), page);
 });
 
-test("the reaction log is bounded per buffer and across buffers", () => {
-	const log = new Map();
-	for (let i = 0; i < 200; i++) rememberReaction(log, "net\n#go", { msgid: "m" + i, nick: "bob", reaction: "x" });
-	is(log.get("net\n#go").length, 64);
-	is(log.get("net\n#go").at(-1).msgid, "m199", "the newest entries are the ones kept");
-	for (let i = 0; i < 200; i++) rememberReaction(log, "net\nbuf" + i, { msgid: "m", nick: "bob", reaction: "x" });
-	is(log.size, 64);
-	rememberReaction(log, "net\n#x", { nick: "bob", reaction: "x" }); // no msgid: ignored
-	is(log.has("net\n#x"), false);
+// Only pushes from the request's own lifetime are replayed. An older "add"
+// must not be put back over a fresh page: the withdrawal that followed may
+// have come through IRC history replay, which is stored without a push.
+test("a push from before the request is not replayed over its page", () => {
+	const store = new Map();
+	rememberReaction(store, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" }); // live, no request open
+	// ...bob's withdrawal is recovered by replay (no push); the browser refetches:
+	const cap = captureReactions(store, "net\n#go");
+	releaseReactions(store, "net\n#go", cap);
+	const fresh = list(); // the authoritative page: no 🎉 on m1
+	is(applyReactionLog(fresh, cap), fresh);
+	is(applyReactionLog(fresh, undefined), fresh);
 });
 
-// Reactions that arrive in replayed history are stored without a push, so
-// after a history_changed the log may be missing a withdrawal. The app drops
-// the buffer's log then; with it gone the refetched page stands as it is,
-// instead of having the logged "add" put back over it.
-test("a dropped reaction log leaves the refetched page alone", () => {
-	const log = new Map();
-	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" });
-	// Kept, the log would resurrect bob's 🎉 on a page that no longer has it.
-	eq(applyReactionLog(list(), log.get("net\n#go"))[0].reactions, [{ reaction: "🎉", nicks: ["bob"] }]);
-	log.delete("net\n#go"); // what the history_changed handler does
-	const page = list();
-	is(applyReactionLog(page, log.get("net\n#go")), page);
+test("overlapping requests each capture; a capture is bounded", () => {
+	const store = new Map();
+	const a = captureReactions(store, "net\n#go");
+	rememberReaction(store, "net\n#go", { msgid: "m1", nick: "bob", reaction: "1" });
+	const b = captureReactions(store, "net\n#go");
+	rememberReaction(store, "net\n#go", { msgid: "m1", nick: "bob", reaction: "2" });
+	releaseReactions(store, "net\n#go", a);
+	rememberReaction(store, "net\n#go", { msgid: "m1", nick: "bob", reaction: "3" });
+	releaseReactions(store, "net\n#go", b);
+	eq(a.map((d) => d.reaction), ["1", "2"]);
+	eq(b.map((d) => d.reaction), ["2", "3"]);
+	is(store.size, 0);
+	const c = captureReactions(store, "k");
+	for (let i = 0; i < 1000; i++) rememberReaction(store, "k", { msgid: "m" + i, nick: "bob", reaction: "x" });
+	rememberReaction(store, "k", { nick: "bob", reaction: "x" }); // no msgid: ignored
+	is(c.length, 256);
+});
+
+test("reactions count towards a row's retained size", () => {
+	is(reactionBytes({ raw: "x" }), 0);
+	const ev = { reactions: [{ reaction: "👍", nicks: ["alice", "bob"] }, { reaction: "🎉", nicks: ["carol"] }] };
+	is(reactionBytes(ev), ("👍".length + 16) + (5 + 8) + (3 + 8) + ("🎉".length + 16) + (5 + 8));
 });

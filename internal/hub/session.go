@@ -545,7 +545,7 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	if stored.ID == 0 {
 		return
 	}
-	s.hub.broadcast(envelope("event", 0, eventData(stored)))
+	s.hub.broadcast(envelope("event", 0, s.hub.eventDataFor(stored)))
 }
 
 // handleTyping relays our typing state as a TAGMSG with the +typing
@@ -1235,6 +1235,12 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 	// so their bytes count towards it (see historyPageBuilder).
 	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around,
 		s.hub.reactionsFor(ctx, d.Network, d.Buffer, msgs))
+	// Private-in-channel rows are flagged after the page is cut: the flag
+	// is a dozen bytes on a rare row, not worth threading the hub through
+	// the size accounting.
+	for i := range page.Messages {
+		s.hub.markPrivate(&page.Messages[i])
+	}
 	if direction == historyBackward && !page.HasMore {
 		// The local store ends here; the server may not (see fetch_older).
 		page.UpstreamMore, page.UpstreamPending = s.hub.upstreamOlder(d.Network, d.Buffer)
@@ -1462,7 +1468,7 @@ func (s *Session) handleSearch(ctx context.Context, env Envelope) {
 	base, _ := json.Marshal(out)
 	used := len(base)
 	for _, m := range msgs {
-		ev := eventData(m)
+		ev := s.hub.eventDataFor(m)
 		encoded, _ := json.Marshal(ev)
 		extra := len(encoded)
 		if len(out.Messages) > 0 {

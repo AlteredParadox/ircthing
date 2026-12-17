@@ -642,19 +642,20 @@ type fakeConn struct {
 
 	keys map[string]string // ChannelKey answers, by exact channel spelling
 
-	mu          sync.Mutex
-	sent        []*ircv4.Message
-	sendErr     error
-	hist        []string      // RequestChatHistory calls as "target@sinceMs"
-	histOther   []string      // BEFORE / LATEST / TARGETS requests
-	histWire    []string      // every queued request as "<SUB> <target>", in send order
-	afterDelay  time.Duration // RequestChatHistory dawdles this long before sending
-	histRefuse  bool          // CHATHISTORY requests report "not queued"
-	names       []string      // EnsureNames calls
-	multiline   []string      // SendMultiline calls
-	mlTags      []ircv4.Tags  // their tags, in step with multiline
-	monitored   []string      // last ReconcileMonitored desired list
-	monRejected []string      // MonitorRejected
+	mu           sync.Mutex
+	sent         []*ircv4.Message
+	sendErr      error
+	partialNames map[string]bool // channels whose NAMES has not come in (see InChannel)
+	hist         []string        // RequestChatHistory calls as "target@sinceMs"
+	histOther    []string        // BEFORE / LATEST / TARGETS requests
+	histWire     []string        // every queued request as "<SUB> <target>", in send order
+	afterDelay   time.Duration   // RequestChatHistory dawdles this long before sending
+	histRefuse   bool            // CHATHISTORY requests report "not queued"
+	names        []string        // EnsureNames calls
+	multiline    []string        // SendMultiline calls
+	mlTags       []ircv4.Tags    // their tags, in step with multiline
+	monitored    []string        // last ReconcileMonitored desired list
+	monRejected  []string        // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
