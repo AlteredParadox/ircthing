@@ -40,17 +40,24 @@ import (
 // servicesPlaceholder stands in for the body of a message to services.
 const servicesPlaceholder = "[message to network services — not stored]"
 
-// servicesTarget reports whether a message target names a services bot:
-// NickServ, ChanServ, AuthServ and the rest of the "…Serv" family, with or
-// without "@server", and the "Q@…" / "X@…" forms QuakeNet and Undernet use
-// for authentication. A bare "Q" or "X" is not taken for one: it is also an
-// ordinary nick.
+// servicesNames are the services bots recognised, lower-case: the names the
+// common services packages (Anope, Atheme, X3/srvx, Ergo, …) use. An
+// explicit list, not "anything ending in serv" — that would also swallow a
+// conversation with an ordinary user who happens to be called Observ. A
+// network with a differently named bot is not covered until it is listed.
+var servicesNames = map[string]bool{
+	"nickserv": true, "chanserv": true, "authserv": true, "userserv": true,
+	"saslserv": true, "operserv": true, "memoserv": true, "hostserv": true,
+	"botserv": true, "groupserv": true, "helpserv": true, "infoserv": true,
+}
+
+// servicesTarget reports whether a message target names a services bot: one
+// of servicesNames, with or without "@server", or the "Q@…" / "X@…" forms
+// QuakeNet and Undernet use for authentication. A bare "Q" or "X" is not
+// taken for one: it is also an ordinary nick.
 func servicesTarget(target string) bool {
 	name, server, addressed := strings.Cut(strings.ToLower(target), "@")
-	if name == "" || name[0] < 'a' || name[0] > 'z' {
-		return false // a channel ("#nickserv"), a STATUSMSG target, nothing
-	}
-	if len(name) >= 7 && strings.HasSuffix(name, "serv") {
+	if servicesNames[name] {
 		return true
 	}
 	return addressed && server != "" && (name == "q" || name == "x")
