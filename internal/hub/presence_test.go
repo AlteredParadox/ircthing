@@ -109,3 +109,44 @@ func TestPresenceFollowsSessions(t *testing.T) {
 		t.Fatal("attended with the setting on and nobody there")
 	}
 }
+
+// A grace timer that was stopped too late — its callback had already begun
+// — must not end a LATER grace period: the browser came back and left
+// again, and the full grace applies from that second departure.
+func TestStaleGraceTimerDoesNotCutANewGraceShort(t *testing.T) {
+	saved := awayGrace
+	awayGrace = time.Hour // only the callbacks invoked by hand below run
+	defer func() { awayGrace = saved }()
+	h := newTestHub(t)
+
+	a := h.NewSession()
+	a.Close() // grace period 1 is armed
+	h.mu.Lock()
+	stale := h.awayGen
+	h.mu.Unlock()
+
+	b := h.NewSession()    // the browser is back: period 1 is void
+	b.Close()              // gone again: period 2 begins
+	h.awayGraceOver(stale) // period 1's callback arrives late
+	if h.unattended() {
+		t.Fatal("a stale grace timer ended the new grace period")
+	}
+	// The current period's own callback does end it.
+	h.mu.Lock()
+	current := h.awayGen
+	h.mu.Unlock()
+	h.awayGraceOver(current)
+	if !h.unattended() {
+		t.Fatal("the current grace period's timer did not take effect")
+	}
+	// ...but not while somebody is attached.
+	c := h.NewSession()
+	defer c.Close()
+	h.mu.Lock()
+	current = h.awayGen
+	h.mu.Unlock()
+	h.awayGraceOver(current)
+	if h.unattended() {
+		t.Fatal("unattended with a session attached")
+	}
+}

@@ -272,3 +272,68 @@ func TestChannelRenameRedirectDoesNotOutliveItsJoin(t *testing.T) {
 		t.Fatalf("autojoin = %q: a join after an expired redirect must not replace #qux", got)
 	}
 }
+
+// Two more ways a redirect must still fix the saved autojoin list: the
+// destination is already joined (so no JOIN will come back to confirm it),
+// and a chain of redirects (the entry to replace is the original one, not
+// the middle name that was never saved).
+func TestChannelRenameRedirectEdgeCases(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{
+		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox",
+		Channels: []string{"#old", "#new", "#first"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	channels := func() string {
+		got, _, err := h.store.NetworkConfig(ctx, "libera")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed netconf.Network
+		if err := json.Unmarshal([]byte(got.Config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(parsed.Channels, ",")
+	}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+
+	// #new is already joined when #old's redirect arrives.
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{},
+		chans: map[string][]irc.Member{"#new": {{Nick: "AlteredParadox"}}}}
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #old #new :The channel has been renamed"))
+	if sent := c.sentMsgs(); len(sent) != 0 {
+		t.Fatalf("sent %v for a destination we are already in", sent)
+	}
+	if got := channels(); got != "#new,#first" {
+		t.Fatalf("autojoin = %q, want #old gone at once (no JOIN will confirm it)", got)
+	}
+
+	// #first -> #middle -> #last before any JOIN succeeds.
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #first #middle :renamed"))
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #middle #last :renamed again"))
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #last"))
+	if got := channels(); got != "#new,#last" {
+		t.Fatalf("autojoin after a chained redirect = %q, want #first replaced by #last", got)
+	}
+
+	// A malformed redirect moves nothing, here as in the manager.
+	before := channels()
+	for _, line := range []string{
+		":srv FAIL JOIN CHANNEL_RENAMED #new #x", // no description: four parameters
+		":srv FAIL JOIN CHANNEL_RENAMED #new notachannel :x",
+		":srv FAIL JOIN CHANNEL_RENAMED #new #NEW :same channel",
+	} {
+		h.followRename(ctx, c, msg(line))
+	}
+	if got := channels(); got != before || len(c.sentMsgs()) != 2 {
+		t.Fatalf("malformed redirects changed something: autojoin %q, sent %v", got, c.sentMsgs())
+	}
+}

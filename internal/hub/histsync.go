@@ -477,6 +477,14 @@ func (h *Hub) requestTargets(ctx context.Context, c Conn) {
 	from := h.targetsWatermark(ctx, c.Name())
 	if from == 0 || from > now.Add(serverTimeSkew).UnixMilli() {
 		from = now.Add(-targetsLookback).UnixMilli()
+	} else {
+		// One millisecond back: the TARGETS bounds are exclusive, and the
+		// watermark is the time of the last target dealt with. Another
+		// target sharing that millisecond — cut off by a page boundary —
+		// would be skipped by this request and every later one. Asking from
+		// just below lists the boundary again; what was dealt with is known
+		// by now and costs nothing.
+		from--
 	}
 	h.histSendMu.Lock()
 	defer h.histSendMu.Unlock()
@@ -602,6 +610,14 @@ func plainNick(name string) bool {
 // saves the watermark if that completes the round.
 func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string, fetched bool) {
 	folded := c.Fold(target)
+	// A purge cutoff is spent only when the conversation really is back —
+	// its buffer exists again. A reopen that stored nothing (an empty page,
+	// a refused target) leaves the cutoff standing: without it the next
+	// discovery would fetch LATEST and restore what was purged.
+	recreated := false
+	if fetched {
+		_, recreated, _ = h.store.FindBuffer(ctx, c.Name(), target, c.Fold)
+	}
 	h.mu.Lock()
 	hs := h.histSync[c.Name()]
 	if hs == nil || hs.targets == nil {
@@ -613,7 +629,9 @@ func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string, fetch
 		delete(round.fetching, folded)
 		if fetched {
 			round.maxDone = max(round.maxDone, ms)
-			round.reopened = append(round.reopened, folded)
+			if recreated {
+				round.reopened = append(round.reopened, folded)
+			}
 		} else if round.minOpen == 0 || ms < round.minOpen {
 			round.minOpen = ms
 		}
@@ -680,9 +698,17 @@ func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
 	// A full page: the window may hold more targets. Ask again from the new
 	// watermark — but only if this round moved it (else the same page would
 	// come back) and within the bound.
-	if round.seen >= c.HistoryPageSize() && rounds < maxTargetsRounds && h.targetsWatermark(ctx, c.Name()) > before {
-		h.requestTargets(ctx, c)
+	if round.seen < c.HistoryPageSize() || rounds >= maxTargetsRounds {
+		return
 	}
+	if h.targetsWatermark(ctx, c.Name()) > before {
+		h.requestTargets(ctx, c)
+		return
+	}
+	// A full page that moved nothing: more targets share one millisecond
+	// than a page holds, or the server repeats itself. The checkpoint stays
+	// where it is, so nothing is skipped — but this round did not finish.
+	log.Printf("irc[%s]: chathistory TARGETS: a full page made no progress; discovery is incomplete until the next connection", c.Name())
 }
 
 // upstreamOlder reports, for a buffer whose LOCAL history is exhausted,

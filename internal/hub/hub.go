@@ -199,6 +199,7 @@ type Hub struct {
 	// loaded once.
 	absent            atomic.Bool
 	awayTimer         *time.Timer
+	awayGen           uint64 // numbers the grace periods (guarded by mu; see presence.go)
 	awayOnce          sync.Once
 	awayOn            atomic.Bool
 	queuedBytes       atomic.Int64
@@ -2757,13 +2758,16 @@ func storeMessage(ev irc.Event) store.Message {
 	if ev.Msg.Prefix != nil {
 		sender = ev.Msg.Prefix.Name
 	}
+	// What we said to services is not kept (services.go): this covers the
+	// server's echo of it and its replay from history.
+	msg := scrubServices(ev.Msg)
 	return store.Message{
 		Time:    messageTime(ev),
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     ev.Msg.String(),
-		Text:    searchText(ev.Msg),
+		Raw:     msg.String(),
+		Text:    searchText(msg),
 	}
 }
 
