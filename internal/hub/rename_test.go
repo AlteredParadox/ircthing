@@ -511,3 +511,55 @@ func TestOfflineRenameResumesHistoryFromTheOldScrollback(t *testing.T) {
 		t.Fatalf("history requests = %v (other: %v), want a resume after the old scrollback's last message", got, c.histOtherReqs())
 	}
 }
+
+// A RENAME arrives while a CHATHISTORY batch for the old name is open. The
+// rest of that batch belongs under the new name — filed under the old one
+// it would recreate the buffer the rename just moved — and so does the
+// request for the next page.
+func TestRenameDuringAnOpenHistoryBatch(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox", pageSize: 2,
+		chans: map[string][]irc.Member{"#old": {{Nick: "AlteredParadox"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	h.expectHistory("libera", "#old", histAfter)
+	feed := func(lines ...string) {
+		for _, line := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+	}
+	feed(
+		":srv BATCH +h1 chathistory #old",
+		"@batch=h1;msgid=a;time=2026-07-15T00:00:01.000Z :bob!u@h PRIVMSG #old :one",
+		":op!u@h RENAME #old #new :moved", // live, in the middle of the batch
+		"@batch=h1;msgid=b;time=2026-07-15T00:00:02.000Z :bob!u@h PRIVMSG #old :two",
+		":srv BATCH -h1",
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(conn.histReqs()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := conn.histReqs(); len(got) != 1 || !strings.HasPrefix(got[0], "#new@") {
+		t.Fatalf("follow-up history request = %v, want it for #new", got)
+	}
+	if _, exists, _ := h.store.FindBuffer(ctx, "libera", "#old", strings.ToLower); exists {
+		t.Fatal("the rest of the batch recreated the old buffer")
+	}
+	msgs, err := h.store.Latest(ctx, "libera", "#new", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := ""
+	for _, m := range msgs {
+		ids += m.MsgID + ","
+	}
+	if !strings.Contains(ids, "a,") || !strings.Contains(ids, "b,") {
+		t.Fatalf("#new holds %q, want both replayed messages", ids)
+	}
+}
