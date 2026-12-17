@@ -100,6 +100,12 @@ const (
 	// the limit one lost reply would shift every later reply for the target
 	// onto the wrong request for the rest of the connection.
 	histReplyTTL = 2 * time.Minute
+	// maxTargetsRounds bounds the TARGETS pages fetched per registration.
+	// One page is often not the whole window: channels and conversations we
+	// already hold count toward its limit, so someone in many busy channels
+	// would otherwise never get past them to the stranger who wrote while
+	// we were away.
+	maxTargetsRounds = 10
 	// beforeBusyTTL is how long a BEFORE may stay "in flight" without a
 	// reply before another may be sent. Without it a request the server
 	// never answers (or fails without naming the target) would leave "load
@@ -123,8 +129,10 @@ type histSync struct {
 	// (an empty or end-tagged reply, or a FAIL naming it).
 	beforeBusy map[string]time.Time
 	beforeDone map[string]bool
-	// targets is the TARGETS round in progress, nil when there is none.
-	targets *targetsRound
+	// targets is the TARGETS round in progress, nil when there is none;
+	// targetsRounds counts the rounds run on this connection.
+	targets       *targetsRound
+	targetsRounds int
 }
 
 // targetsRound tracks one CHATHISTORY TARGETS request until its watermark
@@ -145,6 +153,9 @@ type targetsRound struct {
 	// fetching holds discoveries in flight: folded target -> its time.
 	fetching map[string]int64
 	started  int // discoveries started this round
+	// seen counts the targets the reply listed: a full page means the
+	// window may hold more (see finishTargetsRound).
+	seen int
 	// reopened lists purged conversations that were fetched again this
 	// round (something was said after the purge): their cutoffs are spent.
 	reopened []string
@@ -495,6 +506,11 @@ func (h *Hub) onHistoryTarget(ctx context.Context, c Conn, ev irc.Event) {
 		return // no usable time: it can neither be fetched for nor counted
 	}
 	ms := t.UnixMilli()
+	h.mu.Lock()
+	if hs := h.histSync[ev.Network]; hs != nil && hs.targets != nil {
+		hs.targets.seen++
+	}
+	h.mu.Unlock()
 	name := clampDetach(ev.Msg.Param(1))
 	if !plainNick(name) || c.IsChannel(name) || isServerBuffer(name) || c.Fold(name) == c.Fold(c.Nick()) {
 		h.noteTarget(ev.Network, ms, true) // nothing to fetch for it
@@ -651,13 +667,22 @@ func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
 	}
 	round := hs.targets
 	hs.targets = nil
+	hs.targetsRounds++
+	rounds := hs.targetsRounds
 	h.mu.Unlock()
 	until := round.maxDone
 	if round.minOpen > 0 && round.minOpen-1 < until {
 		until = round.minOpen - 1
 	}
+	before := h.targetsWatermark(ctx, c.Name())
 	h.raiseTargetsWatermark(ctx, c.Name(), until)
 	h.prunePurged(ctx, c.Name(), round.reopened)
+	// A full page: the window may hold more targets. Ask again from the new
+	// watermark — but only if this round moved it (else the same page would
+	// come back) and within the bound.
+	if round.seen >= c.HistoryPageSize() && rounds < maxTargetsRounds && h.targetsWatermark(ctx, c.Name()) > before {
+		h.requestTargets(ctx, c)
+	}
 }
 
 // upstreamOlder reports, for a buffer whose LOCAL history is exhausted,
