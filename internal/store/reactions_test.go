@@ -278,3 +278,55 @@ func TestReactionsLiveBoundOnRestore(t *testing.T) {
 		t.Fatalf("restoring with room: changed=%v err=%v", changed, err)
 	}
 }
+
+// WHO reacted is the nick under the network's casemapping, not its
+// spelling. After a case-only nick change the same person withdraws the
+// same reaction (it does not stay behind under the old spelling), and
+// giving it again does not count them twice. The spelling shown is the
+// latest.
+func TestReactionsSenderIdentityIsCasemapped(t *testing.T) {
+	s, ctx := reactionStore(t)
+	fold := strings.ToLower
+	set := func(nick string, ms int64, add bool) bool {
+		t.Helper()
+		changed, err := s.SetReactionFolded(ctx, "libera", "#go", "m1", nick, "👍", time.UnixMilli(ms), add, fold)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	senders := func() []string {
+		t.Helper()
+		got, err := s.ReactionsFor(ctx, "libera", "#go", []string{"m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got["m1"]) == 0 {
+			return nil
+		}
+		return got["m1"][0].Senders
+	}
+	if !set("Alice", 10, true) {
+		t.Fatal("first reaction not recorded")
+	}
+	// Given again under the new spelling: still one person; shown as now spelled.
+	if set("alice", 20, true) {
+		t.Fatal("the same person's reaction under a new spelling was announced as a change")
+	}
+	if got := senders(); len(got) != 1 || got[0] != "alice" {
+		t.Fatalf("senders = %v, want the one person, as last spelled", got)
+	}
+	// Withdrawn under yet another spelling: it is gone, not left behind.
+	if !set("ALICE", 30, false) {
+		t.Fatal("the withdrawal did not change anything")
+	}
+	if got := senders(); len(got) != 0 {
+		t.Fatalf("senders after the withdrawal = %v, want none", got)
+	}
+	// Someone else is someone else.
+	set("bob", 40, true)
+	set("Alice", 50, true)
+	if got := senders(); len(got) != 2 {
+		t.Fatalf("senders = %v, want bob and Alice", got)
+	}
+}
