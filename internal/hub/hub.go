@@ -1445,6 +1445,16 @@ func clampBatchRef(s string) string {
 // state is per connection (reset on registration in Run).
 func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData) bool {
 	m := ev.Msg
+	// An accumulation for THIS nick that outlived whoisTimeout is dropped
+	// before anything looks it up — otherwise a WHOIS whose 318 never came
+	// would be reused by the next reply for the same nick: its account,
+	// flags and extra lines would leak into the new card, a WHOWAS would be
+	// swallowed by it, and a late 318 would flush stale data. (sweepWhois
+	// covers the other nicks, but only when a new slot is being opened.)
+	switch m.Command {
+	case "311", "312", "313", "314", "317", "318", "319", "330", "335", "338", "369", "378", "671", "276", "320", "379", "301":
+		expireWhois(whois, c.Fold(clampServerInfo(m.Param(1))), ev.Time)
+	}
 	switch m.Command {
 	case "314": // RPL_WHOWASUSER: a WHOWAS entry for this nick begins
 		// A WHOWAS entry is 314 "optionally followed by other numerics
@@ -1517,6 +1527,14 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 // replies that never end (maxOpenWhois) would silently swallow every later
 // WHOIS until the next reconnect.
 const whoisTimeout = time.Minute
+
+// expireWhois drops the accumulation under key if it is older than
+// whoisTimeout.
+func expireWhois(whois map[string]*WhoisData, key string, now time.Time) {
+	if w := whois[key]; w != nil && !now.IsZero() && !w.opened.IsZero() && now.Sub(w.opened) > whoisTimeout {
+		delete(whois, key)
+	}
+}
 
 // sweepWhois drops accumulations older than whoisTimeout. It runs when a
 // new one is about to open, which is the only time the bound matters.
