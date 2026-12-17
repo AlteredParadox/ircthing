@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { heldCredentials, REGISTRATION_WAIT_MS, registrationProblem, registrationStep, registrationTimeout } from "./accountreg.js";
+import { heldCredentials, REGISTRATION_WAIT_MS, registrationProblem, registrationSendFailed, registrationStep, registrationTimeout, requestOutcome } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
 // draft/account-registration (REGISTER, then VERIFY if the server asks for a
@@ -66,18 +66,9 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	}, [phase]);
 
 	const problem = registrationProblem(info, { account, email, password });
-	// The request was not accepted (busy, not sent): nothing is owed for it —
-	// unless an earlier exchange is still pending, which this must not erase.
-	const fail = (e) => setState((st) => {
-		const waiting = st.phase === "sending" || st.phase === "verifying";
-		const busy = e?.code === "busy";
-		return {
-			...st,
-			phase: waiting ? (st.phase === "verifying" ? "verify" : "form") : st.phase,
-			error: e?.message || "The request could not be sent.",
-			pending: busy ? st.pending : "",
-		};
-	});
+	// A request that was not acknowledged: refused outright, or — no answer
+	// in time — possibly sent all the same (see registrationSendFailed).
+	const fail = (e) => setState((st) => registrationSendFailed(st, e));
 
 	function submit(e) {
 		e.preventDefault();
@@ -96,8 +87,11 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 				email: email.trim(),
 				password,
 			}).then(() => {
-				submitted.current = heldCredentials(submitted.current, attempt, true);
-			}, fail);
+				submitted.current = heldCredentials(submitted.current, attempt, "accepted");
+			}, (e) => {
+				submitted.current = heldCredentials(submitted.current, attempt, requestOutcome(e));
+				fail(e);
+			});
 		} else if (phase === "verify" && code.trim()) {
 			setState((st) => ({ ...st, phase: "verifying", error: "", pending: "verify" }));
 			request("verify_account", { network, account: registered || submitted.current.account || name, code: code.trim() }).catch(fail);

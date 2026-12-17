@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { movedKey } from "./irc.js";
+import { movedComposer } from "./irc.js";
 import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
@@ -467,9 +467,11 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	// for a buffer that is not the active one.
 	useEffect(() => {
 		if (!renamed || renamed.from === renamed.to) return;
-		const move = (old) => movedKey(old, renamed.from, renamed.to);
-		setDrafts(move);
-		setReplies(move);
+		// As one unit (see movedComposer): the draft and its reply target
+		// are never mixed between the two buffers.
+		const [d, r] = movedComposer(drafts, replies, renamed.from, renamed.to);
+		if (d !== drafts) setDrafts(d);
+		if (r !== replies) setReplies(r);
 	}, [renamed]);
 	const replyTo = replies.get(activeDraftKey) || null;
 	const setReplyFor = (key, value) => setReplies((old) => {

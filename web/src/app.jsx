@@ -1214,6 +1214,11 @@ export function App() {
 			// Composer state kept by buffer key (draft, selected reply) moves
 			// with the buffer — see Chat.
 			setRenamed({ from: bufKey(d.network, d.from), to: bufKey(d.network, d.to) });
+			// The destination's channel state changes too — it is a joined
+			// channel now, with the renamed channel's topic and members. If
+			// it is the buffer on screen, nothing else would refetch it (the
+			// active key does not change, and RENAME raises no members hint).
+			setChanTick((t) => t + 1);
 			forgetBuffer(d.network, d.from);
 			// The destination may already be loaded here (a buffer of that
 			// name existed and the two were merged): its cached history is
