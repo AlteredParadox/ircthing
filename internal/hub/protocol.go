@@ -110,6 +110,9 @@ type StateData struct {
 	Network string `json:"network"`
 	State   string `json:"state"`
 	Error   string `json:"error,omitempty"`
+	// Nick is set when the push announces our own nick changing (see
+	// announceOwnNick); State then repeats the current connection state.
+	Nick string `json:"nick,omitempty"`
 }
 
 // Cursor is a history position, matching store.Cursor.

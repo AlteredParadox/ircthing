@@ -534,10 +534,41 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		h.applyRedaction(ctx, ev, c, replay, batch)
 		return nil
 	case "QUIT", "NICK": // fan out per shared channel
+		if !replay && ev.Msg.Command == "NICK" {
+			h.announceOwnNick(c, ev)
+		}
 		h.persistMembership(ctx, c, ev, replay, batch)
 		return nil
 	}
 	return h.persistEvent(ctx, c, ev, replay, batch)
+}
+
+// announceOwnNick tells every session when a live NICK renamed US. The
+// QUIT/NICK fan-out only reaches shared channels, so on a network with no
+// joined channel — exactly where /nick is typed into the server buffer —
+// nothing else would tell the browser its nick changed: the composer prompt
+// and own-message detection stayed on the old nick until the next reload.
+//
+// "Us" is decided by the NEW name: the manager has already applied the
+// rename by the time the hub sees the event, and a nick is unique on a
+// network, so a NICK to the name we now hold can only be ours. It announces
+// c.Nick() (not the line's parameter), so two back-to-back renames settle on
+// the final name. Also covers a rename forced by services.
+func (h *Hub) announceOwnNick(c Conn, ev irc.Event) {
+	nick := c.Nick()
+	if nick == "" || c.Fold(ev.Msg.Param(0)) != c.Fold(nick) {
+		return
+	}
+	h.mu.Lock()
+	state := h.states[ev.Network]
+	h.mu.Unlock()
+	h.broadcast(envelope("state", 0, StateData{Network: ev.Network, State: state, Nick: nick}))
+	// Confirm in the server buffer, where the reply to a /nick typed there
+	// is expected (a refused one already shows its 433 there).
+	h.broadcast(envelope("server_info", 0, ServerInfoData{
+		Network: ev.Network,
+		Text:    clampServerInfo("You are now known as " + nick),
+	}))
 }
 
 func historyReplay(ev irc.Event, batches map[string]*histBatch) bool {
