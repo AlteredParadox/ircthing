@@ -82,7 +82,9 @@ func ValidReaction(value string) bool {
 //
 // Nothing changes, and false is returned, for: an invalid reaction or an
 // over-long sender, a message the buffer does not hold, an event older than
-// the recorded one, or a new reaction on a message already at its bound.
+// the recorded one, a reaction (new, or restored after a withdrawal) on a
+// message already at its bound of live reactions, or a first-seen event on
+// a message at its row bound that is older than every withdrawal recorded.
 func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender, reaction string, at time.Time, add bool) (bool, error) {
 	if msgid == "" || sender == "" || len(sender) > maxReactionSenderBytes || !ValidReaction(reaction) {
 		return false, nil
@@ -112,6 +114,19 @@ func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender,
 		if ts < prevTS || (ts == prevTS && add) {
 			return false, nil
 		}
+		if add && prevRemoved == 1 {
+			// Withdrawn -> live is a new live reaction like any other: the
+			// live bound applies, or tombstones would be a way around it.
+			var live int
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM reactions WHERE buffer_id = ? AND msgid = ? AND removed = 0`,
+				bufID, msgid).Scan(&live); err != nil {
+				return false, err
+			}
+			if live >= maxReactionsPerMessage {
+				return false, nil
+			}
+		}
 		if _, err := s.db.ExecContext(ctx,
 			`UPDATE reactions SET ts = ?, removed = ? WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
 			ts, removed, bufID, msgid, sender, reaction); err != nil {
@@ -140,12 +155,15 @@ func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender,
 		res, err := s.db.ExecContext(ctx, `
 			DELETE FROM reactions WHERE (buffer_id, msgid, sender, reaction) IN (
 				SELECT buffer_id, msgid, sender, reaction FROM reactions
-				WHERE buffer_id = ? AND msgid = ? AND removed = 1 ORDER BY ts LIMIT 1)`, bufID, msgid)
+				WHERE buffer_id = ? AND msgid = ? AND removed = 1 AND ts <= ? ORDER BY ts LIMIT 1)`, bufID, msgid, ts)
 		if err != nil {
 			return false, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return false, nil // all live: the row bound holds
+			// All live, or every tombstone is NEWER than this event: an old
+			// event (replayed history) must not push out the record of a
+			// more recent withdrawal. The row bound holds and it is dropped.
+			return false, nil
 		}
 	}
 	if _, err := s.db.ExecContext(ctx,

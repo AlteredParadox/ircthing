@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { applyReactionPush } from "../src/irc.js";
+import { applyReactionLog, applyReactionPush, rememberReaction } from "../src/irc.js";
 
 const list = () => [
 	{ id: 1, msgid: "m1", raw: "a" },
@@ -50,4 +50,36 @@ test("a push that changes nothing returns the same list", () => {
 	is(applyReactionPush(l, { msgid: "m3", nick: "bob", reaction: "👍", removed: true }), l, "never reacted");
 	is(applyReactionPush(l, { msgid: "m1", nick: "bob", reaction: "👍", removed: true }), l, "no reactions at all");
 	is(applyReactionPush(l, { msgid: undefined, nick: "bob", reaction: "👍" }), l, "no msgid never matches a msgid-less row");
+});
+
+// A history page is a snapshot. A reaction published after the snapshot but
+// before the page was queued reaches the client first — and is then
+// overwritten by the page's stale rows unless the log is replayed over it.
+test("the reaction log puts back changes a stale history page would undo", () => {
+	const log = new Map();
+	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" });
+	rememberReaction(log, "net\n#go", { msgid: "m3", nick: "alice", reaction: "👍", removed: true });
+	// The page was cut before either push: no 🎉 on m1, alice's 👍 still on m3.
+	const page = applyReactionLog(list(), log.get("net\n#go"));
+	eq(page[0].reactions, [{ reaction: "🎉", nicks: ["bob"] }]);
+	eq(page[2].reactions, []);
+	// Replaying over a page that already reflects them changes nothing.
+	is(applyReactionLog(page, log.get("net\n#go")), page);
+	// The last entry for a key is its state: add then withdraw leaves none.
+	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉", removed: true });
+	eq(applyReactionLog(list(), log.get("net\n#go"))[0].reactions, []);
+	// No log for the buffer: the list is returned as it is.
+	const l = list();
+	is(applyReactionLog(l, log.get("net\n#other")), l);
+});
+
+test("the reaction log is bounded per buffer and across buffers", () => {
+	const log = new Map();
+	for (let i = 0; i < 200; i++) rememberReaction(log, "net\n#go", { msgid: "m" + i, nick: "bob", reaction: "x" });
+	is(log.get("net\n#go").length, 64);
+	is(log.get("net\n#go").at(-1).msgid, "m199", "the newest entries are the ones kept");
+	for (let i = 0; i < 200; i++) rememberReaction(log, "net\nbuf" + i, { msgid: "m", nick: "bob", reaction: "x" });
+	is(log.size, 64);
+	rememberReaction(log, "net\n#x", { nick: "bob", reaction: "x" }); // no msgid: ignored
+	is(log.has("net\n#x"), false);
 });

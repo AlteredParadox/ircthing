@@ -92,6 +92,29 @@ test("a done inside the throttle window is not sent, then or later", () => {
 	eq(h.sent.map((x) => x.state), ["active"]);
 });
 
+// Both expiry cases of a dropped done. After an "active" the remote
+// indicator lapses in 6 seconds; after a "paused" it can stand for 30 — the
+// documented cost of the no-timer design. Outside the window done is sent
+// and clears it at once.
+test("a done after paused: dropped inside the window, sent outside it", () => {
+	const h = sender();
+	h.s.input("hello");
+	h.tick(5000);
+	h.s.pause("hello");
+	h.tick(1000);
+	h.s.input(""); // cleared 1s after the pause notification
+	h.tick(60000);
+	eq(h.sent.map((x) => x.state), ["active", "paused"]);
+
+	const g = sender();
+	g.s.input("hello");
+	g.tick(5000);
+	g.s.pause("hello");
+	g.tick(3100);
+	g.s.input(""); // cleared once the window has passed
+	eq(g.sent.map((x) => x.state), ["active", "paused", "done"]);
+});
+
 test("type, clear, resume, clear inside the window: nothing but the first active", () => {
 	const h = sender();
 	h.s.input("h");

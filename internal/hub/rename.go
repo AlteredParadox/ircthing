@@ -20,6 +20,7 @@ import (
 	"context"
 	"log"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"ircthing/internal/irc"
@@ -120,8 +121,21 @@ func (h *Hub) swapAutojoin(ctx context.Context, c Conn, network, from, to string
 	}
 }
 
-// maxRenameRedirects bounds the redirects remembered per connection.
-const maxRenameRedirects = 32
+// maxRenameRedirects bounds the redirects remembered per connection, and
+// renameRedirectTTL how long one waits for its JOIN to come back. A redirect
+// that outlives it was refused (banned, invite-only, full…) or lost; kept
+// longer, an unrelated later join of that channel would be taken for its
+// confirmation and replace the old saved channel.
+const (
+	maxRenameRedirects = 32
+	renameRedirectTTL  = 30 * time.Second
+)
+
+// renameRedirect is a CHANNEL_RENAMED redirect awaiting its JOIN.
+type renameRedirect struct {
+	from string
+	at   time.Time
+}
 
 // followRename handles "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the
 // channel we tried to join has a new name ("server implementations MAY keep
@@ -144,31 +158,48 @@ func (h *Hub) followRename(_ context.Context, c Conn, ev irc.Event) {
 	if _, _, joined := c.Channel(to); joined {
 		return
 	}
+	folded := c.Fold(to)
+	now := time.Now()
 	h.mu.Lock()
 	redirects := h.renameRedirects[ev.Network]
 	if redirects == nil {
-		redirects = make(map[string]string)
+		redirects = make(map[string]renameRedirect)
 		h.renameRedirects[ev.Network] = redirects
 	}
-	if _, known := redirects[c.Fold(to)]; known || len(redirects) < maxRenameRedirects {
-		redirects[c.Fold(to)] = strings.Clone(from)
+	for k, r := range redirects {
+		if now.Sub(r.at) > renameRedirectTTL {
+			delete(redirects, k)
+		}
+	}
+	if _, known := redirects[folded]; known || len(redirects) < maxRenameRedirects {
+		redirects[folded] = renameRedirect{from: strings.Clone(from), at: now}
 	}
 	h.mu.Unlock()
 	params := []string{to}
 	if key := c.ChannelKey(from); key != "" && netconf.ValidChannelKey(key) {
 		params = append(params, key)
 	}
-	_ = c.Send(&ircv4.Message{Command: "JOIN", Params: params})
+	if err := c.Send(&ircv4.Message{Command: "JOIN", Params: params}); err != nil {
+		// Never sent: nothing will confirm it.
+		h.mu.Lock()
+		delete(h.renameRedirects[ev.Network], folded)
+		h.mu.Unlock()
+	}
 }
 
 // takeRedirect returns (and forgets) the old channel name whose
-// CHANNEL_RENAMED redirect led to our JOIN of channel, or "".
+// CHANNEL_RENAMED redirect led to our JOIN of channel, or "" — also when the
+// redirect is older than renameRedirectTTL: that JOIN was refused or lost,
+// and this one is somebody's ordinary join.
 func (h *Hub) takeRedirect(network, folded string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	old := h.renameRedirects[network][folded]
+	r, ok := h.renameRedirects[network][folded]
 	delete(h.renameRedirects[network], folded)
-	return old
+	if !ok || time.Since(r.at) > renameRedirectTTL {
+		return ""
+	}
+	return r.from
 }
 
 func (h *Hub) clearRedirects(network string) {
