@@ -684,3 +684,73 @@ func TestDelayedHistoryFollowsTheChannelThroughRenames(t *testing.T) {
 		t.Fatalf("history of a channel that was not renamed moved: #keep %q, #b %q", k, b)
 	}
 }
+
+// What the connection knows about a channel's OLDER history goes with the
+// channel when it is renamed, and what it knew about a previous holder of
+// the new name does not apply to it.
+func TestRenameCarriesOlderHistoryState(t *testing.T) {
+	h := newTestHub(t)
+	me := []irc.Member{{Nick: "AlteredParadox"}}
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox",
+		caps:  map[string]bool{"draft/chathistory": true},
+		chans: map[string][]irc.Member{"#deep": me, "#done": me, "#busy": me},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	feed := func(lines ...string) {
+		for _, line := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+	}
+	settle := func(text string) { // the lines fed so far have been handled
+		t.Helper()
+		feed(":bob!u@h PRIVMSG #deep :" + text)
+		for {
+			if ev := decode[EventData](t, recv(t, s, "event", "buffer_renamed", "history_older", "history_changed", "members_changed", "server_info")); strings.Contains(ev.Raw, text) {
+				return
+			}
+		}
+	}
+	h.mu.Lock()
+	hs := h.histStateLocked("libera")
+	hs.beforeDone["#taken"] = true // a previous #taken, read to its start
+	hs.beforeDone["#done"] = true  // this channel has nothing older
+	hs.beforeBusy["#busy"] = time.Now()
+	h.mu.Unlock()
+	h.expectHistory("libera", "#busy", histBefore) // the BEFORE that is in flight
+
+	feed(
+		":op!u@h RENAME #deep #taken :takes a used name",
+		":op!u@h RENAME #done #finished :still has nothing older",
+		":op!u@h RENAME #busy #waiting :its BEFORE is still out",
+	)
+	settle("sentinel-1")
+	if more, _ := h.upstreamOlder("libera", "#taken"); !more {
+		t.Error("the previous holder's exhausted history switched off older history for the renamed channel")
+	}
+	if more, _ := h.upstreamOlder("libera", "#finished"); more {
+		t.Error("an exhausted channel offers older history again after its rename")
+	}
+	if more, _ := h.upstreamOlder("libera", "#done"); !more {
+		t.Error("the old name kept the exhausted mark for whoever takes it next")
+	}
+	if _, pending := h.upstreamOlder("libera", "#waiting"); !pending {
+		t.Error("the BEFORE in flight was forgotten by the rename")
+	}
+
+	// That BEFORE now fails — for the name the channel no longer has. The
+	// request is over, and nothing is concluded about the channel.
+	feed(":srv FAIL CHATHISTORY INVALID_TARGET BEFORE #busy :Messages could not be retrieved")
+	settle("sentinel-2")
+	if more, pending := h.upstreamOlder("libera", "#waiting"); !more || pending {
+		t.Errorf("after the failed BEFORE: more=%v pending=%v, want the offer open and nothing in flight", more, pending)
+	}
+	if more, _ := h.upstreamOlder("libera", "#busy"); !more {
+		t.Error("the failure marked the old name as exhausted")
+	}
+}
