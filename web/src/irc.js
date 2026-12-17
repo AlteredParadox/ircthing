@@ -100,20 +100,37 @@ export function applyReactionPush(list, d) {
 	if (i === -1) return list;
 	const cur = list[i].reactions || [];
 	const at = cur.findIndex((r) => r.reaction === d.reaction);
+	// WHO reacted is the nick under IRC casemapping, not its spelling: after
+	// a case-only nick change "alice" withdraws what "Alice" gave, and giving
+	// it again does not count twice. The spelling shown is the latest.
+	const who = foldNick(d.nick);
+	const has = at !== -1 && cur[at].nicks.some((n) => foldNick(n) === who);
 	let next;
 	if (d.removed) {
-		if (at === -1 || !cur[at].nicks.includes(d.nick)) return list;
-		const nicks = cur[at].nicks.filter((n) => n !== d.nick);
+		if (!has) return list;
+		const nicks = cur[at].nicks.filter((n) => foldNick(n) !== who);
 		next = nicks.length ? cur.map((r, j) => (j === at ? { ...r, nicks } : r)) : cur.filter((_, j) => j !== at);
 	} else if (at === -1) {
 		next = [...cur, { reaction: d.reaction, nicks: [d.nick] }];
-	} else {
+	} else if (has) {
 		if (cur[at].nicks.includes(d.nick)) return list;
+		const nicks = cur[at].nicks.map((n) => (foldNick(n) === who ? d.nick : n));
+		next = cur.map((r, j) => (j === at ? { ...r, nicks } : r));
+	} else {
 		next = cur.map((r, j) => (j === at ? { ...r, nicks: [...r.nicks, d.nick] } : r));
 	}
 	const out = list.slice();
 	out[i] = { ...list[i], reactions: next };
 	return out;
+}
+
+// reactedBy reports whether nick is among those who gave a reaction, by the
+// same identity rule as applyReactionPush — it decides whether a click on a
+// chip gives the reaction or withdraws it.
+export function reactedBy(nicks, nick) {
+	if (!nick) return false;
+	const who = foldNick(nick);
+	return (nicks || []).some((n) => foldNick(n) === who);
 }
 
 // Reaction pushes and history pages can cross. A page is a snapshot: a
