@@ -44,6 +44,9 @@ var wantedCaps = []string{
 	"draft/event-playback",
 	"draft/message-redaction",
 	"draft/no-implicit-names", // pre-ratification name, see Manager.noImplicitNames
+	// draft/extended-isupport: RPL_ISUPPORT before registration completes,
+	// see handleCapACK and Manager.register.
+	"draft/extended-isupport",
 	// draft/oper-tag (https://ircv3.net/specs/extensions/oper-tag, work in
 	// progress, fetched 2026-12-17): the server tags what an IRC operator
 	// sends with draft/oper[=<name>]. Nothing to do here but ask; the
@@ -478,12 +481,24 @@ func (h *handshake) handleCapACK(m *ircv4.Message) ([]*ircv4.Message, bool, erro
 	if h.cfg.SASL != nil && h.enabled["sasl"] && h.mechErr != nil {
 		return []*ircv4.Message{newMsg("QUIT", "SASL mechanism unavailable")}, false, h.mechErr
 	}
+	// draft/extended-isupport (https://ircv3.net/specs/extensions/
+	// extended-isupport, work in progress, fetched 2026-12-17): with the
+	// capability enabled "the server MUST accept ISUPPORT commands before
+	// connection registration completes", and it "MAY skip the RPL_ISUPPORT
+	// replies usually sent when connection registration completes, if it
+	// already sent all information". So ask now: the answer (005 lines in a
+	// draft/isupport batch) is applied as it arrives (Manager.register), and
+	// NICKLEN, CASEMAPPING, LINELEN and friends are known before 001.
+	var out []*ircv4.Message
+	if h.enabled["draft/extended-isupport"] {
+		out = append(out, newMsg("ISUPPORT"))
+	}
 	if h.mech != nil && h.enabled["sasl"] && !h.saslDone {
 		h.phase = hsAuthChallenge
-		return []*ircv4.Message{newMsg("AUTHENTICATE", h.mech.Name())}, false, nil
+		return append(out, newMsg("AUTHENTICATE", h.mech.Name())), false, nil
 	}
 	h.phase = hsAwaitWelcome
-	return []*ircv4.Message{newMsg("CAP", "END")}, false, nil
+	return append(out, newMsg("CAP", "END")), false, nil
 }
 
 func (h *handshake) handleCapNAK() ([]*ircv4.Message, bool, error) {

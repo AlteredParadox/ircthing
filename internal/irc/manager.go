@@ -1821,6 +1821,13 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 			}
 			return nil, fmt.Errorf("registration: %w", err)
 		}
+		// RPL_ISUPPORT can arrive before 001 (draft/extended-isupport, where
+		// the server may then not repeat it afterwards). Apply it here
+		// exactly as the serve loop does, including the reader's line limit.
+		if in.Command == "005" {
+			m.isup.handle(in)
+			lc.blr.setLimit(m.lineLen() + maxTagBytes)
+		}
 		m.emit(ctx, Event{Kind: EventMessage, Msg: in})
 		if done {
 			return hs, nil
