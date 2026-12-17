@@ -549,11 +549,32 @@ func historyReplay(ev irc.Event, batches map[string]*histBatch) bool {
 // It tracks the batch's own newest message as the anchor for the next
 // page: live traffic may already have stored rows newer than the gap, so
 // the store's latest row would skip past it.
+//
+// Two kinds of line never count or anchor (draft/chathistory,
+// https://ircv3.net/specs/extensions/chathistory, fetched 2026-12-17):
+//
+//   - A draft/chathistory-context line (a react, redact or edit the server
+//     attaches to its parent): "Context messages MUST NOT be counted towards
+//     the message limit", and its own timestamp can be far newer than the
+//     parent's, so anchoring on it would skip everything in between.
+//   - A line without a usable server-time tag. messageTime falls back to the
+//     receipt time for it — i.e. now — which as an AFTER anchor skips the
+//     whole remaining gap. It still counts towards the page (the server
+//     counted it), it just cannot be the resume point.
+//
+// The anchor's time and msgid are always taken from the same line: a msgid
+// from one line with a timestamp from another would send the two selectors
+// to different places depending on which the server accepts.
 func (b *histBatch) noteReplayed(ev irc.Event) {
-	b.count++
-	if t := messageTime(ev); !t.IsZero() {
-		b.lastTS = t.UnixMilli()
+	if _, context := ev.Msg.Tags["draft/chathistory-context"]; context {
+		return
 	}
+	b.count++
+	t, ok := serverTime(ev)
+	if !ok {
+		return
+	}
+	b.lastTS = t.UnixMilli()
 	// Clamp+detach: tag values are parser-detached but unbounded, so an
 	// oversized msgid retained across 256 open batches is real memory —
 	// and it would be interpolated into the next CHATHISTORY request,
@@ -1156,11 +1177,37 @@ type histBatch struct {
 	count  int
 	lastTS int64  // unix ms of the batch's newest message
 	lastID string // its msgid, "" when it has none
+	// end is the server's draft/chathistory-end tag on the BATCH open: no
+	// more messages are available past this batch, so requesting the next
+	// page would only return an empty one.
+	end bool
 	// starTouched records that a replayed event in this batch was rerouted to
 	// the server buffer "*" (a correspondent's private NOTICE, or a redaction
 	// of one). The batch-close hint names only `target`, so "*" needs its own
 	// history_changed or the client's cached "*" list is never invalidated.
 	starTouched bool
+}
+
+// moreHistory decides whether a finished replay batch may be followed by
+// more history. The spec (2026-05): servers "MAY return more or fewer
+// [messages than the limit] due to implementation constraints. The
+// draft/chathistory-end tag indicates whether more messages are available."
+//
+//   - The batch carried the tag: no.
+//   - It was empty: no — there is nothing to anchor a next request on, and
+//     nothing came back.
+//   - Otherwise yes, whatever its size. A short page is not the end: a
+//     server that sends the tag sends it on the LAST page only, so the
+//     absence of the tag on a short page is the one signal we get that more
+//     follows — and a server that never sends the tag at all may still cut a
+//     page short. Stopping on a short page leaves a gap nothing ever
+//     revisits (later resumes anchor on newer rows).
+//
+// The price is one extra request, answered by an empty batch, per target
+// that had anything new, on servers that do not send the tag. Paging stays
+// bounded by maxBackfillPages either way.
+func moreHistory(b *histBatch) bool {
+	return !b.end && b.count > 0
 }
 
 // maxBackfillPages bounds paginated backfill per target per connection:
@@ -1540,20 +1587,25 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 // cloned to detach it from the ~64 KiB BATCH line; the target is clamped+detached
 // separately (2048 — it seeds the folded backfillPages key, bounded by count not
 // length). The open map is bounded.
-func openHistoryBatch(ev irc.Event, ref string, batches map[string]*histBatch) {
+func openHistoryBatch(ev irc.Event, ref string, batches map[string]*histBatch) *histBatch {
 	key := clampBatchRef(ref)
 	if key == "" {
-		return // empty OR over-limit reference: ignore (never store "" as a key)
+		return nil // empty OR over-limit reference: ignore (never store "" as a key)
 	}
 	if len(batches) >= maxOpenHistBatches {
-		return // bound the map at maxOpenHistBatches
+		return nil // bound the map at maxOpenHistBatches
 	}
-	batches[strings.Clone(key)] = &histBatch{target: clampDetach(ev.Msg.Param(2))}
+	// "servers SHOULD attach a draft/chathistory-end message tag without a
+	// value to the first BATCH message" — presence is the signal.
+	_, end := ev.Msg.Tags["draft/chathistory-end"]
+	b := &histBatch{target: clampDetach(ev.Msg.Param(2)), end: end}
+	batches[strings.Clone(key)] = b
+	return b
 }
 
 // closeHistoryBatch finishes a chathistory replay: it announces the affected
 // buffer (so clients drop stale pages and refetch) and requests the next page
-// when the batch filled a whole page (the gap may extend past it).
+// when more history may follow (see moreHistory).
 func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id string, batches map[string]*histBatch, pages map[string]int) {
 	b := batches[id]
 	if b == nil {
@@ -1568,7 +1620,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if b.count >= c.HistoryPageSize() && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
 		pages[key]++
 		c.RequestChatHistory(b.target, b.lastTS, b.lastID)
 	}
@@ -2058,23 +2110,37 @@ func defaultIsChannel(target string) bool {
 //  3. as a last resort (zero event time), store.Append stamps the
 //     current time on insert.
 func messageTime(ev irc.Event) time.Time {
-	if v, ok := ev.Msg.Tags["time"]; ok {
-		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
-			// Reject an implausible far-future server-time (clock skew or
-			// a malicious server): it would sort the message to the
-			// bottom of scrollback permanently and poison the
-			// read-marker clamp (which ceilings on the newest ts). Fall
-			// back to our receipt time.
-			ref := ev.Time
-			if ref.IsZero() {
-				ref = time.Now()
-			}
-			if !t.After(ref.Add(serverTimeSkew)) {
-				return t
-			}
-		}
+	if t, ok := serverTime(ev); ok {
+		return t
 	}
 	return ev.Time
+}
+
+// serverTime returns the message's server-time tag when it is present,
+// valid and plausible; ok is false when messageTime would fall back to the
+// receipt time.
+func serverTime(ev irc.Event) (time.Time, bool) {
+	v, ok := ev.Msg.Tags["time"]
+	if !ok {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}, false
+	}
+	// Reject an implausible far-future server-time (clock skew or
+	// a malicious server): it would sort the message to the
+	// bottom of scrollback permanently and poison the
+	// read-marker clamp (which ceilings on the newest ts). Fall
+	// back to our receipt time.
+	ref := ev.Time
+	if ref.IsZero() {
+		ref = time.Now()
+	}
+	if t.After(ref.Add(serverTimeSkew)) {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // serverTimeSkew is how far ahead of receipt a server-time tag may be
