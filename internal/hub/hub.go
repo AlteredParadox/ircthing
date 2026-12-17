@@ -1233,6 +1233,7 @@ var serverInfoNumerics = map[string]bool{
 	"321": true, "322": true, "323": true, // LIST
 	"221": true,                                        // our user modes ("/mode <ournick>")
 	"324": true, "329": true, "367": true, "368": true, // MODE queries
+	"346": true, "347": true, "348": true, "349": true, // invite-exception / ban-exception lists
 	"341": true, // INVITE ack
 }
 
