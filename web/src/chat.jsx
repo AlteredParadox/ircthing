@@ -313,7 +313,7 @@ function makeEstimate(statusHost) {
 // Chat renders the active buffer: virtualized scrollback plus composer.
 // completionNicks feeds tab-completion (channel roster, or the query
 // counterpart).
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onFetchOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
 	// caller has a special case (own messages use the accent), else the
@@ -621,7 +621,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		handleComposerEnter(e);
 	}
 
-	const header = topNote(msgs, list.length, onFetchOlder);
+	const header = topNote(msgs, list.length, () => onLoadOlder({ upstream: true }));
 
 	return (
 		<>

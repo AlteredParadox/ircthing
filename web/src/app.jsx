@@ -2145,7 +2145,11 @@ export function App() {
 			.catch(() => {});
 	}
 
-	function loadOlder() {
+	// loadOlder pages back through stored history. With { upstream: true }
+	// — the top note's button, once the store is exhausted — it instead asks
+	// the server for older history (fetchOlder).
+	function loadOlder(opts) {
+		if (opts?.upstream) return fetchOlder();
 		const buf = buffers[activeKey];
 		const cur = msgs[activeKey];
 		if (!buf || !cur?.list.length || cur.reachedTop) return Promise.resolve();
@@ -2436,7 +2440,7 @@ export function App() {
 							sock.current?.request("redact", {
 								network: activeBuf.network, buffer: activeBuf.buffer, msgid,
 							}).catch((e) => setCmdError(e.message || "delete failed"))}
-						onSend={sendInput} onLoadOlder={loadOlder} onFetchOlder={fetchOlder} onReloadTail={reloadTail} onRead={markRead}
+						onSend={sendInput} onLoadOlder={loadOlder} onReloadTail={reloadTail} onRead={markRead}
 						onTyping={(state, net, bufName) => {
 							// The sendTyping pref gates ALL our typing tags (including
 							// the trailing "done") — off means other clients never see
