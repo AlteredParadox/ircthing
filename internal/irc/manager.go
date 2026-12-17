@@ -2347,8 +2347,61 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 		if !ok || !writeOne(out, throttle) {
 			break
 		}
+		if ref, opens := clientBatchOpen(out); opens && !m.writeBatchBody(ctx, ref, tb, writeOne) {
+			break
+		}
 	}
 	m.sayQuit(parent, ctx, conn, w)
+}
+
+// clientBatchOpen reports whether msg opens a client-initiated batch
+// ("BATCH +ref type …") and returns its reference.
+func clientBatchOpen(msg *ircv4.Message) (ref string, ok bool) {
+	if msg.Command != "BATCH" || len(msg.Params) == 0 {
+		return "", false
+	}
+	return strings.CutPrefix(msg.Params[0], "+")
+}
+
+// writeBatchBody writes the rest of a client-initiated batch — everything
+// up to and including its "BATCH -ref" — straight from the user lane, with
+// nothing in between. The client-batch spec is strict: "Once a client has
+// opened a batch, it MUST NOT send any messages that are not part of the
+// batch, until it is closed" (https://ircv3.net/specs/extensions/
+// client-batch, fetched 2026-12-17), and servers enforce it: Ergo answers a
+// PONG inside a draft/multiline batch with "FAIL BATCH MULTILINE_INVALID
+// :Command not allowed during a multiline batch" and discards the whole
+// message. Returning to nextOutbound between lines would let exactly that
+// happen, since it polls the PONG and internal lanes first.
+//
+// For the same reason the body is not paced line by line: a paced
+// 30-line batch stays open for a minute, and a server PING arriving in that
+// minute must either break the batch or go unanswered. The lines are sent
+// back to back (the server advertises how many it accepts in one batch) and
+// each is still CHARGED to the flood bucket, so whatever is sent next waits
+// out the debt — the long-run rate is unchanged.
+//
+// sendAll queued the batch atomically, so its lines are already in the
+// channel; the non-blocking receive only guards against a queue that was
+// drained underneath us. It reports false when the connection must end.
+func (m *Manager) writeBatchBody(ctx context.Context, ref string, tb *tokenBucket, writeOne func(*ircv4.Message, bool) bool) bool {
+	for range cap(m.out) + 1 {
+		select {
+		case <-ctx.Done():
+			return false
+		case msg := <-m.out:
+			tb.reserve(time.Now()) // charge, do not wait
+			if !writeOne(msg, false) {
+				return false
+			}
+			if msg.Command == "BATCH" && len(msg.Params) > 0 && msg.Params[0] == "-"+ref {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return true
 }
 
 // quitTimeout bounds the goodbye on a deliberate teardown: the QUIT write's
