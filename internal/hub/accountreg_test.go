@@ -87,8 +87,13 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 		return sent[len(sent)-1].String()
 	}
 
+	h := s.hub
+	// Each request below stands for a separate exchange: its answer is
+	// taken as given, which frees the network's one slot.
+	answered := func() { h.releaseRegistration("libera", s) }
 	s.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "correct horse battery"}))
 	recv(t, s, "ok")
+	answered()
 	if got := last(); got != "REGISTER * * :correct horse battery" {
 		t.Fatalf("sent %q", got)
 	}
@@ -97,11 +102,20 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 	if got := last(); got != "REGISTER tester t@example.org hunter2" {
 		t.Fatalf("sent %q", got)
 	}
+	answered()
 	s.Handle(ctx, request(t, "verify_account", 3, VerifyAccountReq{Network: "libera", Account: "tester", Code: "39gvc"}))
 	recv(t, s, "ok")
 	if got := last(); got != "VERIFY tester 39gvc" {
 		t.Fatalf("sent %q", got)
 	}
+	// Unanswered, a second request is refused — from the same session too:
+	// a dialog reopened with another password must not take the first
+	// request's answer for its own.
+	s.Handle(ctx, request(t, "register_account", 4, RegisterAccountReq{Network: "libera", Password: "another"}))
+	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "busy" {
+		t.Fatalf("second request while one is outstanding: %+v, want busy", e)
+	}
+	answered()
 
 	before := len(conn.sentMsgs())
 	for i, bad := range []any{
@@ -129,6 +143,23 @@ func TestRegisterAndVerifyRequests(t *testing.T) {
 	s.Handle(ctx, request(t, "register_account", 30, RegisterAccountReq{Network: "libera", Password: "s3cret-pw"}))
 	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "send_failed" || strings.Contains(e.Message, "s3cret") {
 		t.Fatalf("send failure: %+v", e)
+	}
+}
+
+// REGISTER carries a password: over a plaintext connection it is neither
+// offered nor sent, whatever the capability says.
+func TestRegisterNeedsAnEncryptedConnection(t *testing.T) {
+	_, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	conn.plaintext = true
+	if registrationInfo(conn) != nil {
+		t.Fatal("registration offered over a plaintext connection")
+	}
+	s.Handle(context.Background(), request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "s3cret"}))
+	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "unavailable" || !strings.Contains(e.Message, "TLS") {
+		t.Fatalf("error = %+v", e)
+	}
+	if len(conn.sentMsgs()) != 0 {
+		t.Fatal("REGISTER sent over a plaintext connection")
 	}
 }
 

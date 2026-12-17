@@ -75,6 +75,8 @@ type Conn interface {
 	CapEnabled(name string) bool
 	// CapValue is the advertised value of an enabled capability, or "".
 	CapValue(name string) string
+	// Secure reports whether the current IRC connection is encrypted.
+	Secure() bool
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool

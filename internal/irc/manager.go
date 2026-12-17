@@ -163,7 +163,10 @@ type Manager struct {
 	// reconnect cannot stamp its request into the fresh connection's map.
 	namesMu sync.Mutex
 	// away is our own away status on the current connection (preaway.go).
-	away     awayTracker
+	away awayTracker
+	// secure is whether the current connection runs over TLS (the real
+	// transport, as the handshake sees it — not the configured intent).
+	secure   atomic.Bool
 	namesReq map[string]bool
 	namesGen uint64
 
@@ -489,6 +492,12 @@ func (m *Manager) ISupport(name string) string {
 	v, _ := m.isup.Raw(name)
 	return v
 }
+
+// Secure reports whether the current connection is encrypted (TLS). It is
+// what gates sending a secret after registration, as the handshake's own
+// rule does before it: no password over a plaintext connection, even one
+// the configuration explicitly allows.
+func (m *Manager) Secure() bool { return m.secure.Load() }
 
 // ChanTypesKnown reports whether the server has advertised CHANTYPES on
 // this connection. Until it has, ChanTypes is only the default — after a
@@ -1865,6 +1874,7 @@ func (lc *liveConn) flushParting() {
 func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error) {
 	hs := newHandshake(&m.cfg)
 	hs.secure = lc.secure
+	m.secure.Store(lc.secure)
 	m.resetAway()
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err

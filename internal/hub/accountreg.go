@@ -60,7 +60,10 @@ const maxRegistrationField = 300
 // they don't understand, and MUST ignore any value in these tokens" (other
 // than the ones defined to carry one).
 func registrationInfo(c Conn) *RegistrationInfo {
-	if !c.CapEnabled(accountRegistrationCap) {
+	// Not over plaintext: REGISTER carries the new account's password, and
+	// the rule for passwords is the handshake's — never on an unencrypted
+	// connection, even where the configuration allows one.
+	if !c.CapEnabled(accountRegistrationCap) || !c.Secure() {
 		return nil
 	}
 	info := &RegistrationInfo{}
@@ -115,6 +118,10 @@ func (s *Session) registrationConn(seq int64, network string) (Conn, bool) {
 	}
 	if !c.CapEnabled(accountRegistrationCap) {
 		s.push(errEnvelope(seq, "unavailable", "this network does not offer account registration"))
+		return nil, false
+	}
+	if !c.Secure() {
+		s.push(errEnvelope(seq, "unavailable", "account registration needs an encrypted (TLS) connection: the password would be sent in the clear"))
 		return nil, false
 	}
 	return c, true
@@ -181,7 +188,10 @@ type pendingRegistration struct {
 func (h *Hub) claimRegistration(network string, s *Session) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if p, busy := h.regPending[network]; busy && p.s != s && time.Since(p.at) < registrationAnswerWait {
+	// Also against the same session: a dialog closed and reopened while its
+	// first request is still unanswered must not take that answer for a
+	// second request made with a different password.
+	if p, busy := h.regPending[network]; busy && time.Since(p.at) < registrationAnswerWait {
 		return false
 	}
 	h.regPending[network] = pendingRegistration{s: s, at: time.Now()}
