@@ -192,6 +192,15 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 	if got := strings.Join(stored().Channels, ","); got != "#other,#foo,#boring" {
 		t.Fatalf("autojoin right after the redirect = %q, want #foo still saved", got)
 	}
+	// A key the connection holds for the new name — the one an explicit
+	// "/join #foo <key>" was attempted with, moved there by the manager —
+	// takes precedence over the saved one.
+	c.keys["#bar"] = "explicit"
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed"))
+	if sent := c.sentMsgs(); sent[len(sent)-1].String() != "JOIN #bar explicit" {
+		t.Fatalf("sent = %v, want the last JOIN to carry the connection's key", sent)
+	}
+	delete(c.keys, "#bar")
 	// The JOIN succeeds: now #foo is replaced by #bar, key and all.
 	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #bar"))
 	nc = stored()

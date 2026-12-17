@@ -2282,7 +2282,7 @@ func TestJoinKeyBookkeeping(t *testing.T) {
 // takes the old name off the rejoin list. Left there, every reconnect would
 // rejoin it and be redirected again — reopening the channel even after the
 // user had left it under its new name.
-func TestRedirectedJoinForgetsTheOldName(t *testing.T) {
+func TestRedirectedJoinMovesIntentToTheNewName(t *testing.T) {
 	m, err := NewManager(Config{Addr: "x:1", Nick: "AlteredParadox", AllowPlaintext: true, Channels: []string{"#old", "#keep"}})
 	if err != nil {
 		t.Fatal(err)
@@ -2295,7 +2295,17 @@ func TestRedirectedJoinForgetsTheOldName(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	m.noteJoinKeys(ircv4.MustParseMessage("JOIN #old sesame")) // how the JOIN was attempted
 	feed(":srv FAIL JOIN CHANNEL_RENAMED #OLD #new :The channel has been renamed")
+	// The intent and the attempted key have moved to the new name already:
+	// if the redirected JOIN is refused, a reconnect still asks for the name
+	// that exists, and the hub's redirected JOIN can carry the key.
+	if got := m.ChannelKey("#new"); got != "sesame" {
+		t.Fatalf("key for #new after the redirect = %q, want the one #old was attempted with", got)
+	}
+	if m.ChannelKey("#old") != "" {
+		t.Fatal("the old name still holds the key")
+	}
 	feed(":AlteredParadox!u@h JOIN #new") // the hub followed the redirect
 	rejoin := func() string {
 		var names []string

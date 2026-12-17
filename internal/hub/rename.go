@@ -176,7 +176,17 @@ func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
 	}
 	h.mu.Unlock()
 	params := []string{to}
-	if key := h.joinKeyFor(ctx, c, ev.Network, from); key != "" {
+	// The key: the one the connection holds for the new name (the manager
+	// has moved the attempted JOIN's key there), else the one saved for the
+	// old name.
+	key := c.ChannelKey(to)
+	if !netconf.ValidChannelKey(key) {
+		key = ""
+	}
+	if key == "" {
+		key = h.joinKeyFor(ctx, c, ev.Network, from)
+	}
+	if key != "" {
 		params = append(params, key)
 	}
 	if err := c.Send(&ircv4.Message{Command: "JOIN", Params: params}); err != nil {
