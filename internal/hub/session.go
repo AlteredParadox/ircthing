@@ -344,9 +344,11 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 		return
 	}
 	if isServerBuffer(d.Target) {
-		// The synthetic server buffer is read-only; a PRIVMSG * would leak the
-		// placeholder name onto the wire.
-		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer is read-only"))
+		// The synthetic server buffer is not an IRC target: it accepts
+		// commands (the "command" request), never messages — a PRIVMSG * would
+		// leak the placeholder name onto the wire. The client refuses plain
+		// text there itself; this is the backstop.
+		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer takes commands only"))
 		return
 	}
 	conn, ok := s.conn(env.Seq, d.Network)

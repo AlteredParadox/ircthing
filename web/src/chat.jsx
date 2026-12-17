@@ -295,6 +295,14 @@ function makeEstimate(statusHost) {
 // Chat renders the active buffer: virtualized scrollback plus composer.
 // completionNicks feeds tab-completion (channel roster, or the query
 // counterpart).
+// composerPlaceholder is the composer's hint text. The server buffer is not
+// an IRC target, so it advertises commands instead of "Message *".
+function composerPlaceholder(connected, buffer) {
+	if (!connected) return "disconnected — reconnecting…";
+	if (buffer === SERVER_BUFFER) return "/msg NickServ help, /nick, /join … (commands only)";
+	return `Message ${buffer || ""}`;
+}
+
 export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
@@ -376,7 +384,10 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// the active buffer has advanced, so it must carry the buffer it
 		// was created for, not whatever is active when it runs.
 		const net = buf?.network, name = buf?.buffer;
-		return new TypingSender((state) => onTypingRef.current(state, net, name));
+		return new TypingSender((state) => {
+			// The server buffer is not an IRC target: nobody to tell.
+			if (name !== SERVER_BUFFER) onTypingRef.current(state, net, name);
+		});
 	}, [buf?.key]);
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
@@ -642,11 +653,6 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					</div>
 				)}
 				{error && <div class="cmd-error">{error}</div>}
-				{buf?.buffer === SERVER_BUFFER ? (
-					<div class="compose-box compose-readonly">
-						Server and service notices appear here. This buffer is read-only.
-					</div>
-				) : (
 				<form class="compose-box" onSubmit={submit}>
 					<span class="prompt">{selfNick || "…"} ›</span>
 					<textarea
@@ -656,7 +662,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 						value={draft}
 						onInput={(e) => draftChanged(e.currentTarget.value)}
 						onKeyDown={composerKeyDown}
-						placeholder={connected ? `Message ${buf?.buffer || ""}` : "disconnected — reconnecting…"}
+						placeholder={composerPlaceholder(connected, buf?.buffer)}
 						disabled={!connected}
 					/>
 					<FormatPanel
@@ -667,7 +673,6 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					/>
 					<button class="btn-accent" type="submit" disabled={!connected}>Send</button>
 				</form>
-				)}
 			</div>
 		</>
 	);

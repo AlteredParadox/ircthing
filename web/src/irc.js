@@ -569,6 +569,21 @@ export function rankBuffers(buffers, query) {
 //   { type: "cmd", command, params, switchTo? }
 //   { type: "error", message }
 export function parseInput(input, buffer, chantypes) {
+	const p = parseComposerLine(input, buffer, chantypes);
+	// The server buffer is not an IRC target, so it takes commands only:
+	// plain text (and /me, which is text) has nowhere to go, and sending it
+	// would put a literal "PRIVMSG *" on the wire.
+	if (buffer === SERVER_BUFFER && p.type === "text") {
+		return { type: "error", message: SERVER_BUFFER_HINT };
+	}
+	return p;
+}
+
+// SERVER_BUFFER_HINT is the error for plain text typed into the server buffer.
+export const SERVER_BUFFER_HINT =
+	"this buffer takes commands only — try /msg NickServ help, /nick <newnick> or /join <channel>";
+
+function parseComposerLine(input, buffer, chantypes) {
 	if (!input.startsWith("/")) return { type: "text", text: input };
 	if (input.startsWith("//")) return { type: "text", text: input.slice(1) };
 	const err = (message) => ({ type: "error", message });
@@ -675,6 +690,9 @@ function parseModeCmd(rest, buffer, _ct, err) {
 	const parts = rest ? rest.split(/\s+/) : [];
 	let target = buffer;
 	if (parts.length && !/^[+-]/.test(parts[0])) target = parts.shift();
+	// The server buffer has no target to default to ("MODE *" would leak the
+	// placeholder onto the wire).
+	if (target === SERVER_BUFFER) return err("usage: /mode <nick|channel> [modes]");
 	if (parts.length > 5) return err("/mode: too many parameters");
 	return { type: "cmd", command: "MODE", params: [target, ...parts] };
 }

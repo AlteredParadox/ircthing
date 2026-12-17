@@ -529,8 +529,8 @@ func TestSessionSend(t *testing.T) {
 		t.Fatalf("error code = %q", got.Code)
 	}
 
-	// The synthetic server buffer is read-only: a send to "*" is refused and
-	// never reaches the wire.
+	// The synthetic server buffer takes commands only: a send to "*" is
+	// refused and never reaches the wire.
 	before := len(conn.sentMsgs())
 	a.Handle(ctx, request(t, "send", 7, SendData{Network: "libera", Target: "*", Text: "x"}))
 	if got := decode[ErrorData](t, recv(t, a, "error")); got.Code != "bad_request" {
