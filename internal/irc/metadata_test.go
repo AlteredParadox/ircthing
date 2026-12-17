@@ -17,6 +17,7 @@
 package irc
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -226,6 +227,35 @@ func TestMetadataSyncWhenNamesComplete(t *testing.T) {
 	m.noteNamesComplete("", now)
 	if len(m.metaSyncs) != 1 {
 		t.Fatalf("%d sync entries, want just the channel's", len(m.metaSyncs))
+	}
+}
+
+// The table of sync targets is bounded, but targets whose sync has gone out
+// give their place up when it fills: the 257th channel looked at on a
+// long-lived connection is still synced.
+func TestMetadataSyncTableReclaimsFinishedTargets(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	now := time.Unix(1000, 0)
+	for i := 0; i < maxMetaSyncs; i++ {
+		m.noteNamesComplete(fmt.Sprintf("#chan%d", i), now)
+	}
+	if n := len(m.dueMetadataSyncs(now)); n != maxMetaSyncs {
+		t.Fatalf("%d syncs sent, want %d", n, maxMetaSyncs)
+	}
+	m.noteNamesComplete("#one-more", now)
+	if got := wireOf(m.dueMetadataSyncs(now)); got != "METADATA #one-more SYNC" {
+		t.Fatalf("with the table full of finished targets: %q, want the new channel synced", got)
+	}
+	// Targets still waiting are not thrown out to make room.
+	for i := 0; i < maxMetaSyncs+10; i++ {
+		m.noteNamesComplete(fmt.Sprintf("#wait%d", i), now.Add(time.Hour))
+	}
+	if len(m.metaSyncs) > maxMetaSyncs {
+		t.Fatalf("%d entries, over the bound of %d", len(m.metaSyncs), maxMetaSyncs)
 	}
 }
 

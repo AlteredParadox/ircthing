@@ -258,7 +258,7 @@ func (m *Manager) noteSyncLater(in *ircv4.Message, now time.Time) {
 	key := m.isup.Fold(target)
 	s, known := m.metaSyncs[key]
 	if !known {
-		if len(m.metaSyncs) >= maxMetaSyncs {
+		if !m.metaSyncRoom() {
 			return
 		}
 		s = &metaSync{}
@@ -309,7 +309,7 @@ func (m *Manager) joinSync(nick, channel string, now time.Time) *ircv4.Message {
 		if !s.waiting {
 			s.due, s.waiting, s.attempts = now.Add(metaChannelDelay), true, 0
 		}
-	} else if len(m.metaSyncs) < maxMetaSyncs {
+	} else if m.metaSyncRoom() {
 		m.metaSyncs[key] = &metaSync{due: now.Add(metaChannelDelay), waiting: true}
 	}
 	return nil
@@ -330,7 +330,7 @@ func (m *Manager) noteNamesComplete(channel string, now time.Time) {
 	key := m.isup.Fold(channel)
 	s, known := m.metaSyncs[key]
 	if !known {
-		if len(m.metaSyncs) >= maxMetaSyncs {
+		if !m.metaSyncRoom() {
 			return
 		}
 		s = &metaSync{}
@@ -339,6 +339,24 @@ func (m *Manager) noteNamesComplete(channel string, now time.Time) {
 	if !s.waiting {
 		s.due, s.waiting, s.attempts = now, true, 0
 	}
+}
+
+// metaSyncRoom reports whether another sync target can be tracked, making
+// room first if the table is full: entries that are not waiting — their
+// request has gone out and nothing is pending — are only kept for their
+// deferral count, and are dropped. Without that a long-lived connection
+// would fill the table with channels long since synced (or left) and never
+// sync another.
+func (m *Manager) metaSyncRoom() bool {
+	if len(m.metaSyncs) < maxMetaSyncs {
+		return true
+	}
+	for key, s := range m.metaSyncs {
+		if !s.waiting {
+			delete(m.metaSyncs, key)
+		}
+	}
+	return len(m.metaSyncs) < maxMetaSyncs
 }
 
 // dueMetadataSyncs returns the METADATA SYNC requests whose time has come.

@@ -650,6 +650,7 @@ type fakeConn struct {
 	partialNames  map[string]bool   // channels whose NAMES has not come in (see InChannel)
 	presenceSyncs int               // SyncPresence calls
 	capVals       map[string]string // CapValue
+	plaintext     bool              // Secure reports false
 	hist          []string          // RequestChatHistory calls as "target@sinceMs"
 	histOther     []string          // BEFORE / LATEST / TARGETS requests
 	histWire      []string          // every queued request as "<SUB> <target>", in send order
@@ -668,6 +669,7 @@ func (f *fakeConn) Name() string                { return f.name }
 func (f *fakeConn) Nick() string                { return f.nick }
 func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
 func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
+func (f *fakeConn) Secure() bool                { return !f.plaintext }
 
 // ClientTagAllowed: every client-only tag except those in denyTags.
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
