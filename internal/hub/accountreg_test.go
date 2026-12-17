@@ -315,3 +315,44 @@ func TestRegistrationAnswersGoToTheRequester(t *testing.T) {
 	s.Handle(ctx, request(t, "register_account", 302, RegisterAccountReq{Network: "libera", Password: "x"}))
 	recv(t, s, "ok", "server_info")
 }
+
+// A reconnect handled between the send and the stamp must not leave a
+// reservation of the OLD connection holding the slot: the comparison and
+// the stamp are one step, and a stale generation is released, not recorded.
+// A connection object that goes away (network stopped or replaced by a
+// saved edit) takes its reservation with it.
+func TestRegistrationReservationAndConnectionChanges(t *testing.T) {
+	h, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	id := h.claimRegistration("libera", pendingRegistration{s: s, step: "register"})
+	if id == 0 {
+		t.Fatal("could not claim a free slot")
+	}
+	sentOn := conn.ConnGeneration()
+	// The reconnect is announced and handled BEFORE the stamp: the
+	// reservation is unstamped, so the clear leaves it...
+	conn.connGen.Add(1)
+	h.clearRegistration("libera", conn.ConnGeneration())
+	// ...and the stamp, finding the connection changed, releases it.
+	if h.sentRegistration("libera", id, sentOn, conn.ConnGeneration) {
+		t.Fatal("a reservation sent on a replaced connection was recorded")
+	}
+	if h.claimRegistration("libera", pendingRegistration{s: s, step: "register"}) == 0 {
+		t.Fatal("the slot stayed busy on the new connection")
+	}
+
+	// The network's connection object goes away: so does what was pending.
+	h2, _, s2, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	gone := &fakeConn{ch: make(chan irc.Event), name: "oftc", nick: "AlteredParadox"}
+	done := make(chan struct{})
+	go func() { h2.Run(ctx, gone); close(done) }()
+	waitForNetwork(t, h2, "oftc")
+	if h2.claimRegistration("oftc", pendingRegistration{s: s2, step: "register"}) == 0 {
+		t.Fatal("claim failed")
+	}
+	cancel()
+	<-done
+	if h2.claimRegistration("oftc", pendingRegistration{s: s2, step: "register"}) == 0 {
+		t.Fatal("a stopped network's reservation outlived its connection")
+	}
+}

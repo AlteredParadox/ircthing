@@ -78,3 +78,11 @@ export function registrationTimeout(state) {
 		pending: verifying ? "verify" : "register",
 	};
 }
+
+// heldCredentials is the rule for which credentials a finished registration
+// installs: those of the request the hub ACCEPTED. A request it refused
+// (busy: an earlier one is still owed its answer) never reached the server,
+// so what was typed for it replaces nothing.
+export function heldCredentials(held, attempt, accepted) {
+	return accepted ? attempt : held;
+}
