@@ -192,6 +192,7 @@ type Hub struct {
 	// loaded once.
 	absent            atomic.Bool
 	awayTimer         *time.Timer
+	awayGen           uint64 // numbers the grace periods (guarded by mu; see presence.go)
 	awayOnce          sync.Once
 	awayOn            atomic.Bool
 	queuedBytes       atomic.Int64

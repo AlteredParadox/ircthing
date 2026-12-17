@@ -74,7 +74,15 @@ func (h *Hub) unattended() bool {
 // caller holds h.mu and passes the session count after the change. The
 // attach reports whether we just became attended (the caller then syncs,
 // outside the lock).
+//
+// awayGen numbers the grace periods: every attach and every detach starts a
+// new one. Timer.Stop cannot recall a callback that has already begun, so a
+// stale one may still arrive at the lock later — after a browser came and
+// went again — and, seeing no sessions, would end the NEW grace period
+// almost as soon as it began. Each callback carries the number it was armed
+// with and does nothing if that is no longer current.
 func (h *Hub) sessionAttachedLocked() (becameAttended bool) {
+	h.awayGen++
 	if h.awayTimer != nil {
 		h.awayTimer.Stop()
 		h.awayTimer = nil
@@ -89,16 +97,18 @@ func (h *Hub) sessionDetachedLocked() {
 	if h.awayTimer != nil {
 		h.awayTimer.Stop()
 	}
-	h.awayTimer = time.AfterFunc(awayGrace, h.awayGraceOver)
+	h.awayGen++
+	gen := h.awayGen
+	h.awayTimer = time.AfterFunc(awayGrace, func() { h.awayGraceOver(gen) })
 }
 
-// awayGraceOver runs when the grace has passed since the last session left.
-func (h *Hub) awayGraceOver() {
+// awayGraceOver runs when the grace period numbered gen has passed.
+func (h *Hub) awayGraceOver(gen uint64) {
 	// Decided and recorded under the lock that sessions attach under: a
 	// session arriving right now either sees absent already set (and clears
 	// it, and syncs), or was counted here.
 	h.mu.Lock()
-	became := len(h.sessions) == 0 && !h.absent.Swap(true)
+	became := gen == h.awayGen && len(h.sessions) == 0 && !h.absent.Swap(true)
 	h.mu.Unlock()
 	if became {
 		h.syncPresence()
