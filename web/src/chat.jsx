@@ -279,22 +279,6 @@ function displayText(ev, statusHost) {
 	return t;
 }
 
-// makeEstimate builds the row-height estimator for the current preferences.
-// `metrics` is the row geometry the list measured off the live stylesheet
-// (width, line height, padding, glyph advance, prefix width), so the estimate
-// tracks the viewport and the font/text-size/density settings rather than one
-// hard-coded desktop guess.
-function makeEstimate(statusHost) {
-	return (ev, metrics) => {
-		if (ev.whois) return 200;
-		if (ev.collapse) return 28;
-		return estimateMsgHeight(displayText(ev, statusHost), metrics);
-	};
-}
-
-// Chat renders the active buffer: virtualized scrollback plus composer.
-// completionNicks feeds tab-completion (channel roster, or the query
-// counterpart).
 // topNote is what sits above the first row. Once the locally stored
 // history is exhausted it either offers to fetch more from the IRC server
 // (draft/chathistory BEFORE — an explicit action, never tied to scrolling),
@@ -313,6 +297,22 @@ function topNote(msgs, count, onFetchOlder) {
 	return <div class="top-note">beginning of history</div>;
 }
 
+// makeEstimate builds the row-height estimator for the current preferences.
+// `metrics` is the row geometry the list measured off the live stylesheet
+// (width, line height, padding, glyph advance, prefix width), so the estimate
+// tracks the viewport and the font/text-size/density settings rather than one
+// hard-coded desktop guess.
+function makeEstimate(statusHost) {
+	return (ev, metrics) => {
+		if (ev.whois) return 200;
+		if (ev.collapse) return 28;
+		return estimateMsgHeight(displayText(ev, statusHost), metrics);
+	};
+}
+
+// Chat renders the active buffer: virtualized scrollback plus composer.
+// completionNicks feeds tab-completion (channel roster, or the query
+// counterpart).
 export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onFetchOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
