@@ -283,3 +283,16 @@ func TestHistoryPayloadBoundCountsReactions(t *testing.T) {
 		t.Fatalf("a backward page must keep the NEWEST messages; last is %q", page.Messages[k-1].MsgID)
 	}
 }
+
+func TestCasemappingOf(t *testing.T) {
+	strict := func(s string) string {
+		return strings.NewReplacer("[", "{", "]", "}", "\\", "|").Replace(strings.ToLower(s))
+	}
+	for name, fold := range map[string]func(string) string{
+		"ascii": strings.ToLower, "rfc1459": foldRFC1459, "rfc1459-strict": strict,
+	} {
+		if got := casemappingOf(fold); got != name {
+			t.Errorf("casemappingOf(%s fold) = %q", name, got)
+		}
+	}
+}
