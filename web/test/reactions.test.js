@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { applyReactionLog, applyReactionPush, captureReactions, reactedBy, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
+import { applyReactionLog, applyReactionPush, captureReactions, foldFor, reactedBy, reactionBytes, releaseReactions, rememberReaction } from "../src/irc.js";
 
 const list = () => [
 	{ id: 1, msgid: "m1", raw: "a" },
@@ -135,4 +135,35 @@ test("a case-only nick change is the same person for reactions", () => {
 	is(reactedBy(["Alice", "bob"], "carol"), false);
 	is(reactedBy(["Alice"], ""), false);
 	is(reactedBy(undefined, "alice"), false);
+});
+
+// The comparison is the NETWORK's. On an ascii network "Nick[" and "Nick{"
+// are two people: both can react, and each withdraws only their own. On an
+// rfc1459 network they are one.
+test("reaction senders are compared with the network's casemapping", () => {
+	const ascii = foldFor("ascii");
+	const l = [{ id: 1, msgid: "m1", raw: "a" }];
+	let a = applyReactionPush(l, { msgid: "m1", nick: "Nick[", reaction: "👍", fold: ascii });
+	a = applyReactionPush(a, { msgid: "m1", nick: "Nick{", reaction: "👍", fold: ascii });
+	eq(a[0].reactions, [{ reaction: "👍", nicks: ["Nick[", "Nick{"] }]);
+	is(reactedBy(a[0].reactions[0].nicks, "nick[", ascii), true);
+	a = applyReactionPush(a, { msgid: "m1", nick: "NICK{", reaction: "👍", removed: true, fold: ascii });
+	eq(a[0].reactions, [{ reaction: "👍", nicks: ["Nick["] }], "only Nick{ withdrew");
+	is(reactedBy(a[0].reactions[0].nicks, "Nick{", ascii), false);
+	// The same two spellings on an rfc1459 network are one person.
+	const rfc = foldFor("rfc1459");
+	let b = applyReactionPush(l, { msgid: "m1", nick: "Nick[", reaction: "👍", fold: rfc });
+	b = applyReactionPush(b, { msgid: "m1", nick: "Nick{", reaction: "👍", fold: rfc });
+	eq(b[0].reactions, [{ reaction: "👍", nicks: ["Nick{"] }]);
+	// rfc1459-strict folds the brackets but not ~ and ^.
+	const strict = foldFor("rfc1459-strict");
+	is(strict("A[~"), "a{~");
+	is(foldFor("")("A[~"), "a{^");
+	is(foldFor("unknown")("A[~"), "a{^");
+	// A capture replays with the fold its pushes arrived under.
+	const store = new Map();
+	const cap = captureReactions(store, "k");
+	rememberReaction(store, "k", { msgid: "m1", nick: "Nick[", reaction: "x", fold: ascii });
+	rememberReaction(store, "k", { msgid: "m1", nick: "Nick{", reaction: "x", fold: ascii });
+	eq(applyReactionLog(l, cap)[0].reactions, [{ reaction: "x", nicks: ["Nick[", "Nick{"] }]);
 });

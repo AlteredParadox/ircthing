@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { reactedBy } from "./irc.js";
+import { foldFor, reactedBy } from "./irc.js";
 import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
@@ -237,11 +237,11 @@ export const REACTIONS_PX = 27;
 // actSlot positions a hover control n slots in from the row's right edge.
 const actSlot = (n) => ({ right: 12 + 26 * n + "px" });
 
-function Reactions({ ev, selfNick, onReact }) {
+function Reactions({ ev, selfNick, onReact, fold }) {
 	return (
 		<div class="msg-reactions">
 			{ev.reactions.map((r) => {
-				const mine = reactedBy(r.nicks, selfNick);
+				const mine = reactedBy(r.nicks, selfNick, fold);
 				return (
 					<button
 						type="button" key={r.reaction} class={"react-chip" + (mine ? " mine" : "")}
@@ -325,7 +325,7 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 			<span class="msg-time">{fmtTime(ev.time, timeFmt)}</span>
 			<RowNick sender={ev.sender} color={color} label={nickLabel} sep={sep} onNick={onNick} userhost={userhosts?.get(ev.sender?.toLowerCase())} prefix={modePrefix} />
 			<RowBody r={r} color={color} sender={ev.sender} onNick={onNick} nicks={nicks} colorOf={colorOf} />
-			{ev.reactions?.length > 0 && <Reactions ev={ev} selfNick={selfNick} onReact={r.private ? null : reply?.onReact} />}
+			{ev.reactions?.length > 0 && <Reactions ev={ev} selfNick={selfNick} onReact={r.private ? null : reply?.onReact} fold={reply?.fold} />}
 			{canReply && (
 				<button type="button" class="msg-act" style={actSlot(replySlot)} title={`Reply to ${ev.sender}`} onClick={() => reply.onReply(ev)}>↩</button>
 			)}
@@ -425,7 +425,7 @@ function composerPlaceholder(connected, buffer) {
 	return `Message ${buffer || ""}`;
 }
 
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump, onReact }) {
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump, onReact, casemapping }) {
 	// We hold status (halfop or above) in this channel, so the server may
 	// let us delete other people's messages too — see MsgRow.canRedact.
 	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
@@ -508,8 +508,11 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 				: null,
 			// (msgid, reaction, remove): add our reaction, or withdraw it.
 			onReact: canReply ? onReact : null,
+			// Nicks are compared as the network compares them (who gave a
+			// reaction: see reactedBy).
+			fold: foldFor(casemapping),
 		};
-	}, [list, canReply, buf?.key, onReplyJump, onReact, (ignoredNicks || []).join("\n")]);
+	}, [list, canReply, buf?.key, onReplyJump, onReact, (ignoredNicks || []).join("\n"), casemapping]);
 
 	// The composer's chip quotes the parent as it is NOW, not as it was when
 	// Reply was clicked: once the message has been deleted its text must not
