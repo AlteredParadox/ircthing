@@ -2437,17 +2437,21 @@ var batchStallTimeout = 5 * time.Second
 // the batch — only its close is. Success means the matching close was
 // written. If the next line does not come within batchStallTimeout the
 // batch cannot be finished; the connection is torn down rather than have
-// an unrelated command written into it. It reports false when the
-// connection must end.
+// an unrelated command written into it. The timeout is on the WAIT for the
+// next line only — it is re-armed for each one — so a slow or backpressured
+// write of a batch that is fully queued is not mistaken for a stalled
+// producer (each write has its own, longer, deadline). It reports false
+// when the connection must end.
 func (m *Manager) writeBatchBody(ctx context.Context, cancel context.CancelCauseFunc, ref string, tb *tokenBucket, emit func(*ircv4.Message) bool) bool {
 	stall := time.NewTimer(batchStallTimeout)
 	defer stall.Stop()
 	for range cap(m.out) + 1 {
+		stall.Reset(batchStallTimeout)
 		select {
 		case <-ctx.Done():
 			return false
 		case <-stall.C:
-			cancel(fmt.Errorf("irc: client batch %q was not completed within %v", ref, batchStallTimeout))
+			cancel(fmt.Errorf("irc: client batch %q stalled: no next line within %v", ref, batchStallTimeout))
 			return false
 		case msg := <-m.out:
 			tb.reserve(time.Now()) // charge, do not wait
