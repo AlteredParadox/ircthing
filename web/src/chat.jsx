@@ -295,7 +295,25 @@ function makeEstimate(statusHost) {
 // Chat renders the active buffer: virtualized scrollback plus composer.
 // completionNicks feeds tab-completion (channel roster, or the query
 // counterpart).
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
+// topNote is what sits above the first row. Once the locally stored
+// history is exhausted it either offers to fetch more from the IRC server
+// (draft/chathistory BEFORE — an explicit action, never tied to scrolling),
+// reports that fetch in progress, or marks the true beginning.
+function topNote(msgs, count, onFetchOlder) {
+	if (!msgs?.loaded) return <div class="top-note">loading…</div>;
+	if (!msgs.reachedTop || !count) return null;
+	if (msgs.olderPending) return <div class="top-note">fetching older history from the server…</div>;
+	if (msgs.upstreamMore) {
+		return (
+			<div class="top-note">
+				<button type="button" class="top-more" onClick={onFetchOlder}>Load older history from the server</button>
+			</div>
+		);
+	}
+	return <div class="top-note">beginning of history</div>;
+}
+
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onFetchOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
 	// caller has a special case (own messages use the accent), else the
@@ -603,9 +621,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		handleComposerEnter(e);
 	}
 
-	const header = msgs?.loaded
-		? (msgs.reachedTop && list.length > 0 && <div class="top-note">beginning of history</div>)
-		: <div class="top-note">loading…</div>;
+	const header = topNote(msgs, list.length, onFetchOlder);
 
 	return (
 		<>
