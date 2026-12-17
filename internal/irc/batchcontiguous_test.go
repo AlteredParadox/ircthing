@@ -17,10 +17,13 @@
 package irc
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	ircv4 "gopkg.in/irc.v4"
 )
 
 // "Once a client has opened a batch, it MUST NOT send any messages that are
@@ -95,5 +98,73 @@ func TestManagerMultilineBatchIsContiguous(t *testing.T) {
 	}
 	if waited := time.Since(start); waited < 4*interval {
 		t.Fatalf("the message after an 8-line batch went out after %v; the batch was not charged to the flood bucket", waited)
+	}
+}
+
+// writeBatchBody's exits, driven directly: it stops after the batch's own
+// close (leaving what follows queued), gives up cleanly on a queue that ran
+// dry, and reports a dead connection or a failed write.
+func TestWriteBatchBody(t *testing.T) {
+	newM := func() *Manager {
+		m, err := NewManager(Config{Addr: "irc.test:6667", Nick: "AlteredParadox", AllowPlaintext: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	body := func(m *Manager, ref string, lines ...string) {
+		for _, l := range lines {
+			m.out <- &ircv4.Message{Tags: ircv4.Tags{"batch": ref}, Command: "PRIVMSG", Params: []string{"#go", l}}
+		}
+	}
+	tb := newTokenBucket(1, time.Hour) // any wait would hang the test
+	var wrote []string
+	record := func(msg *ircv4.Message, throttle bool) bool {
+		if throttle {
+			t.Fatalf("%q was throttled inside a batch", msg.String())
+		}
+		wrote = append(wrote, msg.Command+" "+msg.Params[len(msg.Params)-1])
+		return true
+	}
+
+	// Stops at its own close; another batch's close and later lines stay put.
+	m := newM()
+	body(m, "b1", "one", "two")
+	m.out <- newMsg("BATCH", "-other")
+	m.out <- newMsg("BATCH", "-b1")
+	m.out <- newMsg("PRIVMSG", "#go", "later")
+	if !m.writeBatchBody(context.Background(), "b1", tb, record) {
+		t.Fatal("complete batch reported a dead connection")
+	}
+	if got := strings.Join(wrote, "|"); got != "PRIVMSG one|PRIVMSG two|BATCH -other|BATCH -b1" {
+		t.Fatalf("wrote %q", got)
+	}
+	if len(m.out) != 1 {
+		t.Fatalf("%d messages left queued, want the one after the batch", len(m.out))
+	}
+
+	// A queue drained underneath us: nothing to wait for.
+	wrote = nil
+	m = newM()
+	body(m, "b2", "only")
+	if !m.writeBatchBody(context.Background(), "b2", tb, record) || len(wrote) != 1 {
+		t.Fatalf("truncated batch: wrote %v", wrote)
+	}
+
+	// A canceled connection, and a failed write, end the writer.
+	m = newM()
+	body(m, "b3", "never")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The select may take either ready case; with nothing queued only the
+	// cancellation is ready.
+	<-m.out
+	if m.writeBatchBody(ctx, "b3", tb, record) {
+		t.Fatal("canceled context not reported")
+	}
+	m = newM()
+	body(m, "b4", "boom")
+	if m.writeBatchBody(context.Background(), "b4", tb, func(*ircv4.Message, bool) bool { return false }) {
+		t.Fatal("failed write not reported")
 	}
 }
