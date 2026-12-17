@@ -122,6 +122,24 @@ func TestReauthGates(t *testing.T) {
 	}
 }
 
+// The interval holds even when the server skips the announcement: a bare
+// "CAP ACK :sasl" we never requested starts an exchange too, so a server
+// alternating DEL and ACK must not get one — and a SCRAM key derivation —
+// per round.
+func TestReauthUnsolicitedACKIsRateLimited(t *testing.T) {
+	m := reauthManager(t, &SASLConfig{Login: "acct", Password: "hunter2"}, true)
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 {
+		t.Fatalf("first unsolicited ACK: out = %v, want one exchange", out)
+	}
+	for i := 0; i < 5; i++ {
+		m.handleCapNotify(capLine("DEL", "sasl"))
+		if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 0 || m.reauth != nil {
+			t.Fatalf("round %d inside the interval: out = %v, reauth = %v; want nothing", i, out, m.reauth)
+		}
+	}
+}
+
 // A failed re-authentication is not fatal and is not retried: we stay
 // connected, logged out, until the server announces sasl again.
 func TestReauthFailureIsNotFatalOrRetried(t *testing.T) {
