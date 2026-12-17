@@ -45,6 +45,16 @@ scrollback runs in ~32 MB of RSS.
   given or withdrawn). CTCP
   VERSION/PING/TIME/CLIENTINFO are answered;
   DCC is deliberately out of scope.
+- **Presence**: the IRC connections stay up when you close the page, so
+  on networks offering `draft/pre-away` the server is told nobody is
+  here (`AWAY *`) while no browser is connected — about a minute after
+  the last one closes, and already during the handshake when ircthing
+  (re)connects unattended — and that you are back when you return. What
+  others see is then the network's decision: Ergo, for one, shows an
+  always-on account with auto-away as away, and leaves an ordinary
+  connection's status alone. An away message you set yourself with
+  `/away` is never overridden, and networks without the capability are
+  left alone. Switch it off in **Settings → Presence**.
 - **Connectivity**: TLS with client certificates, certificate
   fingerprint pinning for self-signed servers, and per-network egress —
   SOCKS5 (Tor-friendly: DNS resolves proxy-side), HTTP CONNECT, or an

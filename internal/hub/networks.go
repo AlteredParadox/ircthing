@@ -128,6 +128,8 @@ func (h *Hub) StartNetwork(nc *netconf.Network) error {
 	// STS policies persist in the store so upgrade-to-TLS survives
 	// restarts.
 	icfg.STS = h.store
+	// draft/pre-away: the connection asks whether anybody is attached.
+	icfg.Unattended = h.unattended
 	m, err := irc.NewManager(icfg)
 	if err != nil {
 		return err

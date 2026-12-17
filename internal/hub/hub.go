@@ -69,6 +69,9 @@ type Conn interface {
 	// InChannel reports whether we are in channel (joined), whether its
 	// member list is complete (known) and whether nick is on it.
 	InChannel(channel, nick string) (member, known, joined bool)
+	// SyncPresence has the connection bring its away status in line with
+	// whether anybody is attached (draft/pre-away; see presence.go).
+	SyncPresence()
 	CapEnabled(name string) bool
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
@@ -184,10 +187,18 @@ type Hub struct {
 	// renamed is, per network, the channel renames not yet applied to the
 	// connection's open history batches (see noteRenamed, retargetBatches).
 	// Guarded by mu; emptied on every message and with renameRedirects.
-	renamed           map[string][]renameMove
-	procs             map[string]*netProc // running network lifecycles
-	recoveryRows      map[string]int64    // synthetic stopped label -> invalid DB rowid
-	sessions          map[*Session]struct{}
+	renamed      map[string][]renameMove
+	procs        map[string]*netProc // running network lifecycles
+	recoveryRows map[string]int64    // synthetic stopped label -> invalid DB rowid
+	sessions     map[*Session]struct{}
+	// Presence (presence.go): absent is "no browser attached, grace over";
+	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
+	// loaded once.
+	absent            atomic.Bool
+	awayTimer         *time.Timer
+	awayGen           uint64 // numbers the grace periods (guarded by mu; see presence.go)
+	awayOnce          sync.Once
+	awayOn            atomic.Bool
 	queuedBytes       atomic.Int64
 	sessionQueueBytes int64
 	hubQueueBytes     int64
@@ -250,6 +261,12 @@ type Hub struct {
 func (h *Hub) Store() *store.Store { return h.store }
 
 func New(st *store.Store) *Hub {
+	h := newHub(st)
+	h.absent.Store(true) // nobody is attached until a browser is
+	return h
+}
+
+func newHub(st *store.Store) *Hub {
 	return &Hub{
 		store:             st,
 		recentClose:       make(map[string]int64),

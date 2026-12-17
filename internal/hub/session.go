@@ -110,11 +110,16 @@ func (h *Hub) NewSession() *Session {
 		done: make(chan struct{}),
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if len(h.sessions) >= maxHubSessions {
+		h.mu.Unlock()
 		return nil
 	}
 	h.sessions[s] = struct{}{}
+	back := h.sessionAttachedLocked()
+	h.mu.Unlock()
+	if back {
+		h.syncPresence() // somebody is looking again
+	}
 	return s
 }
 
@@ -123,6 +128,7 @@ func (h *Hub) NewSession() *Session {
 func (s *Session) Close() {
 	s.hub.mu.Lock()
 	delete(s.hub.sessions, s)
+	s.hub.sessionDetachedLocked()
 	s.hub.mu.Unlock()
 	s.disconnect()
 }

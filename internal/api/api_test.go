@@ -784,6 +784,7 @@ func (f *fakeConn) Channel(string) (string, []irc.Member, bool) {
 func (f *fakeConn) InChannel(string, string) (member, known, joined bool) {
 	return false, false, false
 }
+func (f *fakeConn) SyncPresence()        {}
 func (f *fakeConn) ChanTypesKnown() bool { return false }
 
 func (f *fakeConn) CapEnabled(string) bool       { return false }

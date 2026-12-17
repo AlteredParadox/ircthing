@@ -105,6 +105,7 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		Previews             bool   `json:"previews"`
+		AutoAway             bool   `json:"auto_away"`
 		RetentionDays        int    `json:"retention_days"`
 		RetentionMaxMessages int    `json:"retention_max_messages"`
 		SessionTTLDays       int    `json:"session_ttl_days"`
@@ -113,6 +114,7 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
 		MemoryRSSBytes       int64  `json:"memory_rss_bytes"`
 	}{
 		Previews:             s.previewsEnabled(),
+		AutoAway:             s.hub.AutoAway(),
 		RetentionDays:        days,
 		RetentionMaxMessages: maxPer,
 		SessionTTLDays:       int(s.sessionTTLDur() / (24 * time.Hour)),
@@ -161,6 +163,9 @@ type configPatch struct {
 	RetentionDays        *int  `json:"retention_days"`
 	RetentionMaxMessages *int  `json:"retention_max_messages"`
 	SessionTTLDays       *int  `json:"session_ttl_days"`
+	// AutoAway: mark our connections "AWAY *" while no browser is attached
+	// (draft/pre-away; hub.SetAutoAway).
+	AutoAway *bool `json:"auto_away"`
 }
 
 func (p *configPatch) setsRetention() bool {
@@ -181,7 +186,7 @@ func (s *Server) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 	// as confirmed.
 	//
 	// A patch may touch at most ONE logical group: previews, retention (both
-	// dimensions count as one), or session TTL. applyConfigPatch persists the
+	// dimensions count as one), session TTL, or auto-away. applyConfigPatch persists the
 	// groups sequentially and is NOT a cross-store transaction, so a mixed
 	// patch that fails partway could leave one group changed (previews enabled,
 	// or pruning rescheduled) and return 500. The frontend always sends one
@@ -195,6 +200,9 @@ func (s *Server) handleSetConfig(w http.ResponseWriter, r *http.Request) {
 		groups++
 	}
 	if body.SessionTTLDays != nil {
+		groups++
+	}
+	if body.AutoAway != nil {
 		groups++
 	}
 	if groups == 0 {
@@ -289,6 +297,11 @@ func (s *Server) applyConfigPatch(ctx context.Context, p *configPatch, rDays, rM
 			return err
 		}
 		s.sessionTTL.Store(int64(time.Duration(*p.SessionTTLDays) * 24 * time.Hour))
+	}
+	if p.AutoAway != nil {
+		if err := s.hub.SetAutoAway(ctx, *p.AutoAway); err != nil {
+			return err
+		}
 	}
 	return nil
 }

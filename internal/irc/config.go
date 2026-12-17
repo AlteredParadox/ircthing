@@ -83,6 +83,13 @@ type Config struct {
 	// policies for the process lifetime only.
 	STS STSStore
 
+	// Unattended optionally reports whether nobody is looking at this
+	// client right now (no browser attached). On servers offering
+	// draft/pre-away the connection is then marked "AWAY *" — see
+	// preaway.go. Called from the connection goroutine and from
+	// SyncPresence; nil means always attended.
+	Unattended func() bool
+
 	// Channels are joined after every successful registration, so they
 	// come back automatically on reconnect. ChannelKeys holds the key (+k)
 	// for an entry of Channels, matched by its exact spelling; the JOIN
