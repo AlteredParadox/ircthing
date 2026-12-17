@@ -601,8 +601,9 @@ func (s *Store) purgeNetworkMessages(ctx context.Context, netID int64) error {
 // DeleteBufferFolded runs it first; the hub also calls it ahead of that so
 // its own append/close serialization (bufferMutationMu) is held only across
 // the final row delete + tombstone, not the bulk. New messages that land
-// meanwhile are legitimate (there is no tombstone yet) and are removed by
-// the row delete's cascade. A buffer with no stored row is a no-op.
+// meanwhile are legitimate (there is no tombstone yet), are NOT touched
+// here, and are removed by the final delete. A buffer with no stored row is
+// a no-op.
 func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string, fold func(string) string) error {
 	s.mu.Lock()
 	_, bufID, err := s.resolveBufferLocked(ctx, network, target, fold)
@@ -610,7 +611,24 @@ func (s *Store) PurgeBufferMessages(ctx context.Context, network, target string,
 	if err != nil || bufID == 0 {
 		return err
 	}
-	return s.purgeBufferMessages(ctx, bufID)
+	// Only what is stored NOW. A row that lands while this runs is left for
+	// the final delete (DeleteBufferFolded), which the hub runs with appends
+	// held off — so the hub can still see, at that point, the newest message
+	// the purge is about to take with it (the conversation's purge cutoff
+	// must not be older than something the purge deleted).
+	var upTo sql.NullInt64
+	s.mu.Lock()
+	err = s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE buffer_id = ?`, bufID).Scan(&upTo)
+	s.mu.Unlock()
+	if err != nil || !upTo.Valid {
+		return err
+	}
+	_, err = s.deleteChunked(ctx, nil,
+		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE buffer_id = ? AND id <= ? LIMIT ?)`, bufID, upTo.Int64)
+	s.mu.Lock()
+	s.dropRingLocked(bufID)
+	s.mu.Unlock()
+	return err
 }
 
 // purgeBufferMessages chunk-deletes one buffer's rows (s.mu taken per chunk;
