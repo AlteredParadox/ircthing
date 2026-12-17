@@ -63,6 +63,25 @@ const maxAutoAwayReplies = 8
 type awayTracker struct {
 	mu sync.Mutex
 	st awayState
+	// retrying: a SyncPresence that found the send queue full is scheduled
+	// to run again (see retryPresence). Not part of st — the timer outlives
+	// a connection, and there is only ever one.
+	retrying bool
+}
+
+// presenceRetry is how soon a reconciliation that found the send queue full
+// is tried again. A variable so that tests need not wait for it.
+var presenceRetry = 5 * time.Second
+
+// retryPresence is the second go of a SyncPresence that had no room to
+// queue its command. It starts from scratch — attendance, the status we
+// hold and the user's own away message are all read again under sendMu —
+// and reschedules itself if the queue is still full.
+func (m *Manager) retryPresence() {
+	m.away.mu.Lock()
+	m.away.retrying = false
+	m.away.mu.Unlock()
+	m.SyncPresence()
 }
 
 func (m *Manager) unattended() bool {
@@ -141,8 +160,10 @@ func (m *Manager) autoAwayReply(in *ircv4.Message) bool {
 // "AWAY *" when nobody is attached, "AWAY" when somebody is. The hub calls
 // it when attendance changes; the manager calls it once registered. It does
 // nothing without the capability, while disconnected, when the status is
-// already right, or while the user's own away message stands. Best-effort:
-// a command that cannot be queued is made up for by the next call.
+// already right, or while the user's own away message stands. When the
+// send queue is full the command is not queued and the reconciliation is
+// tried again shortly (retryPresence): nothing else would call once the
+// queue has drained, and attendance may not change again for hours.
 //
 // Everything happens under sendMu — reading attendance, checking the
 // status we hold, queueing the command and recording it — the lock every
@@ -160,7 +181,16 @@ func (m *Manager) SyncPresence() {
 	m.away.mu.Lock()
 	skip := m.away.st.manual || m.away.st.auto == want
 	m.away.mu.Unlock()
-	if skip || len(m.out) == cap(m.out) {
+	if skip {
+		return
+	}
+	if len(m.out) == cap(m.out) {
+		m.away.mu.Lock()
+		if !m.away.retrying {
+			m.away.retrying = true
+			time.AfterFunc(presenceRetry, m.retryPresence)
+		}
+		m.away.mu.Unlock()
 		return
 	}
 	msg := newMsg("AWAY")
