@@ -423,6 +423,32 @@ func TestLostRegistrationIsReportedToItsOwner(t *testing.T) {
 	expectSilence(t, s)
 }
 
+// The notice for a request lost to a reconnect is ordered against other
+// requests on the network: while one is between its claim and its
+// acknowledgment (regMu held), the loss of an older one is not published —
+// it could otherwise be read by the dialog as the failure of the NEW
+// exchange, which shares its step.
+func TestLostRegistrationNoticeIsOrdered(t *testing.T) {
+	h, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	s.Handle(context.Background(), request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "hunter2"}))
+	recv(t, s, "ok")
+	conn.connGen.Add(1)
+	h.regMu.Lock() // another request is being claimed, sent and acknowledged
+	done := make(chan struct{})
+	go func() { h.clearRegistration("libera", conn.ConnGeneration()); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("the loss was handled while another request held the ordering lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	expectSilence(t, s)
+	h.regMu.Unlock()
+	<-done
+	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration")); got.Code != "CONNECTION_LOST" {
+		t.Fatalf("notice = %+v", got)
+	}
+}
+
 // Standard replies about METADATA answer the connection's own requests and
 // are not shown: a sync of someone who has already left fails routinely.
 func TestMetadataFailuresAreNotShown(t *testing.T) {

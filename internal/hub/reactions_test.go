@@ -86,7 +86,7 @@ func TestReactionsLive(t *testing.T) {
 
 	rh.feed("@+reply=m1;+draft/react=👍 :alice!u@h TAGMSG #go")
 	push := decode[ReactionPush](t, recv(t, rh.s, "reaction"))
-	if push != (ReactionPush{Network: "libera", Buffer: "#go", MsgID: "m1", Nick: "alice", Reaction: "👍"}) {
+	if push != (ReactionPush{Network: "libera", Buffer: "#go", MsgID: "m1", Nick: "alice", Reaction: "👍", Casemapping: "rfc1459"}) {
 		t.Fatalf("push = %+v", push)
 	}
 	// The pre-ratification reply tag name works too; a repeat is a no-op.

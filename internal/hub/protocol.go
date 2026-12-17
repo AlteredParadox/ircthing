@@ -96,6 +96,12 @@ type ReactionPush struct {
 	Nick     string `json:"nick"`
 	Reaction string `json:"reaction"`
 	Removed  bool   `json:"removed,omitempty"`
+	// Casemapping is how the network compares nicks (see NetworkInfo). It
+	// rides on every push so that the browser applies THIS change with the
+	// right mapping even before — or between — buffer-list snapshots: a
+	// push folded with a guessed mapping can remove the wrong person, and
+	// nothing puts them back.
+	Casemapping string `json:"casemapping,omitempty"`
 }
 
 // MonitorEntry is one monitored nick and its last-known presence.

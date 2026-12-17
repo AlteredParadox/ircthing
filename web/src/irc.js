@@ -143,14 +143,16 @@ export function reactedBy(nicks, nick, fold = foldFor("")) {
 // foldFor returns the nick-folding function of a network's casemapping, as
 // the hub names it: "ascii" folds letters only; "rfc1459-strict" also
 // []\ to {}|; "rfc1459" (and anything unknown, the protocol's default)
-// also ~ to ^.
+// also ~ to ^. Letters are folded as IRC does — A–Z only — not with
+// toLowerCase, which also folds what IRC treats as distinct ("É"/"é", and
+// the Turkish and Kelvin-sign cases of "i" and "k").
 export function foldFor(casemapping) {
-	if (casemapping === "ascii") return (s) => String(s).toLowerCase();
-	if (casemapping === "rfc1459-strict") {
-		const m = { "[": "{", "]": "}", "\\": "|" };
-		return (s) => String(s).toLowerCase().replace(/[[\]\\]/g, (c) => m[c]);
-	}
-	return foldNick;
+	const lower = (s) => String(s).replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+	if (casemapping === "ascii") return lower;
+	const strict = { "[": "{", "]": "}", "\\": "|" };
+	if (casemapping === "rfc1459-strict") return (s) => lower(s).replace(/[[\]\\]/g, (c) => strict[c]);
+	const loose = { ...strict, "~": "^" };
+	return (s) => lower(s).replace(/[[\]\\~]/g, (c) => loose[c]);
 }
 
 // Reaction pushes and history pages can cross. A page is a snapshot: a

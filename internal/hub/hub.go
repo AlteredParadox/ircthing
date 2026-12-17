@@ -196,9 +196,13 @@ type Hub struct {
 	motdWanted      map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
 	histSync        map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
 	renameRedirects map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
-	procs           map[string]*netProc                  // running network lifecycles
-	recoveryRows    map[string]int64                     // synthetic stopped label -> invalid DB rowid
-	sessions        map[*Session]struct{}
+	// renamedTo is, per network, folded old channel name -> current name,
+	// for history batches that were open when the rename arrived (see
+	// renamedTarget). Guarded by mu; cleared with renameRedirects.
+	renamedTo    map[string]map[string]string
+	procs        map[string]*netProc // running network lifecycles
+	recoveryRows map[string]int64    // synthetic stopped label -> invalid DB rowid
+	sessions     map[*Session]struct{}
 	// regPending is, per network, the session awaiting a REGISTER/VERIFY
 	// answer (accountreg.go). Guarded by mu.
 	regPending map[string]pendingRegistration
@@ -291,6 +295,7 @@ func newHub(st *store.Store) *Hub {
 		motdWanted:        make(map[string][]string),
 		histSync:          make(map[string]*histSync),
 		renameRedirects:   make(map[string]map[string]renameRedirect),
+		renamedTo:         make(map[string]map[string]string),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -320,16 +325,12 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 	defer func() {
 		h.mu.Lock()
 		delete(h.networks, name)
+		h.mu.Unlock()
 		// This connection object is going away (the network was stopped, or
 		// saved and so replaced by a new manager — whose generations start
 		// over): whatever registration was pending on it will not be
 		// answered, and must not keep the slot from its successor.
-		lost, pending := h.regPending[name]
-		delete(h.regPending, name)
-		h.mu.Unlock()
-		if pending {
-			h.lostRegistration(name, lost) // its owner must not wait for it
-		}
+		h.dropRegistration(name)
 	}()
 
 	// Open chathistory batches on this connection: ref -> replay
@@ -1095,6 +1096,11 @@ func (h *Hub) persistEvent(ctx context.Context, c Conn, ev irc.Event, replay boo
 	if !replay {
 		h.bufferMutationMu.Lock()
 		defer h.bufferMutationMu.Unlock()
+	}
+	if replay && batch != nil {
+		// The channel this history batch is for may have been renamed since
+		// the batch opened: its remaining lines belong under the new name.
+		batch.target = h.renamedTarget(ev.Network, c, batch.target)
 	}
 	target, ok := persistBuffer(ev, c, replay, batch, h.queryOpenFn(ctx, ev.Network, c))
 	if !ok {
@@ -2012,6 +2018,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
+	b.target = h.renamedTarget(ev.Network, c, b.target) // renamed while the batch was open
 	h.announceTouched(ctx, ev.Network, c, b)
 	switch b.kind {
 	case histTargets:

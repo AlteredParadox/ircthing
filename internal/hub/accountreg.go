@@ -242,7 +242,15 @@ func (h *Hub) releaseRegistration(network string, id uint64) {
 // generation: the announcement can reach the hub after the new connection
 // has registered and a fresh request has gone out on it, and that one must
 // keep its slot. A reservation not yet sent (gen 0) is left to its sender.
+//
+// The removal and its notice happen under regMu, the lock a request holds
+// from its claim to its acknowledgment: so the notice for the old request
+// is queued for the browser before a new request on this network can be
+// acknowledged (the dialog tells them apart only by step), and never
+// between another request's stamp and its acknowledgment.
 func (h *Hub) clearRegistration(network string, gen uint64) {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
 	h.mu.Lock()
 	p, ok := h.regPending[network]
 	lost := ok && p.gen != 0 && p.gen < gen
@@ -251,6 +259,21 @@ func (h *Hub) clearRegistration(network string, gen uint64) {
 	}
 	h.mu.Unlock()
 	if lost {
+		h.lostRegistration(network, p)
+	}
+}
+
+// dropRegistration removes whatever registration is pending on a network
+// whose connection object is going away, and tells its owner — under regMu,
+// like clearRegistration.
+func (h *Hub) dropRegistration(network string) {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+	h.mu.Lock()
+	p, pending := h.regPending[network]
+	delete(h.regPending, network)
+	h.mu.Unlock()
+	if pending {
 		h.lostRegistration(network, p)
 	}
 }
