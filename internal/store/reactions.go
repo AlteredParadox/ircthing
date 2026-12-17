@@ -86,6 +86,20 @@ func ValidReaction(value string) bool {
 // message already at its bound of live reactions, or a first-seen event on
 // a message at its row bound that is older than every withdrawal recorded.
 func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender, reaction string, at time.Time, add bool) (bool, error) {
+	return s.SetReactionFolded(ctx, network, target, msgid, sender, reaction, at, add, nil)
+}
+
+// SetReactionFolded is SetReaction with the network's casemapping: WHO
+// reacted is the nick folded by fold (nil: as spelled), so that a reaction
+// given as "Alice" is the one withdrawn, or given again, by "alice" — a
+// case-only nick change does not make a second person. The spelling last
+// used is kept beside it, for display.
+func (s *Store) SetReactionFolded(ctx context.Context, network, target, msgid, nick, reaction string, at time.Time, add bool, fold func(string) string) (bool, error) {
+	sender := nick
+	if fold != nil {
+		sender = fold(nick)
+	}
+	nick = strings.Clone(nick)
 	if msgid == "" || sender == "" || len(sender) > maxReactionSenderBytes || !ValidReaction(reaction) {
 		return false, nil
 	}
@@ -128,8 +142,8 @@ func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender,
 			}
 		}
 		if _, err := s.db.ExecContext(ctx,
-			`UPDATE reactions SET ts = ?, removed = ? WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
-			ts, removed, bufID, msgid, sender, reaction); err != nil {
+			`UPDATE reactions SET ts = ?, removed = ?, nick = ? WHERE buffer_id = ? AND msgid = ? AND sender = ? AND reaction = ?`,
+			ts, removed, nick, bufID, msgid, sender, reaction); err != nil {
 			return false, err
 		}
 		return (prevRemoved == 1) == add, nil // visible only if live <-> withdrawn flipped
@@ -167,8 +181,8 @@ func (s *Store) SetReaction(ctx context.Context, network, target, msgid, sender,
 		}
 	}
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO reactions (buffer_id, msgid, sender, reaction, ts, removed) VALUES (?, ?, ?, ?, ?, ?)`,
-		bufID, msgid, sender, reaction, ts, removed); err != nil {
+		`INSERT INTO reactions (buffer_id, msgid, sender, nick, reaction, ts, removed) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		bufID, msgid, sender, nick, reaction, ts, removed); err != nil {
 		return false, err
 	}
 	return add, nil // a first-seen withdrawal is recorded but shows nothing
@@ -202,7 +216,7 @@ func (s *Store) ReactionsFor(ctx context.Context, network, target string, msgids
 		args = append(args, id)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT msgid, reaction, sender FROM reactions
+		`SELECT msgid, reaction, CASE WHEN nick = '' THEN sender ELSE nick END FROM reactions
 		 WHERE buffer_id = ? AND removed = 0 AND msgid IN (?`+strings.Repeat(",?", len(msgids)-1)+`)
 		 ORDER BY ts, sender, reaction`, args...)
 	if err != nil {
