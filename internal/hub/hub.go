@@ -771,18 +771,25 @@ func historyReplay(ev irc.Event, batches map[string]*histBatch) bool {
 //     whole remaining gap. It still counts towards the page (the server
 //     counted it), it just cannot be the resume point.
 //
-// The anchor's time and msgid are always taken from the same line: a msgid
-// from one line with a timestamp from another would send the two selectors
-// to different places depending on which the server accepts.
+// The anchor has two parts, one per kind of selector, and each follows the
+// order that selector pages in (chathistory, "Returned message notes"):
 //
-// And the anchor never moves BACK in time within a batch. "The order of
-// returned messages within the batch is implementation-defined", while
-// AFTER means later in time: a line delivered last but older than one
-// already seen is not the newest message, and paging on from it would
-// fetch again what this batch just brought — stored a second time where
-// there are no msgids. Lines of equal time keep the old rule (the later
-// delivered one wins); inside a leap second, where every line shares one
-// stored time, the leap second's own milliseconds decide.
+//   - The msgid is that of the LAST usable line delivered. Paging by msgid
+//     follows the server's own consistent order, which "SHOULD coincide with
+//     the order in which messages are returned within a response batch" —
+//     and need not be time order.
+//   - The time is that of the NEWEST usable line. "The order of returned
+//     messages within the batch is implementation-defined", while a
+//     timestamp selector means later in time: a line delivered last but
+//     older than one already seen is not where to resume, and paging on
+//     from it would fetch again what this batch just brought — stored a
+//     second time where there are no msgids. Lines of equal time keep the
+//     later-delivered one; inside a leap second, where every line shares
+//     one stored time, the leap second's own milliseconds decide.
+//
+// In a batch delivered in ascending time order — what servers send — both
+// parts come from the same, last line. Which one is used is the
+// connection's choice (the msgid when the server takes msgids).
 func (b *histBatch) noteReplayed(ev irc.Event) {
 	if _, context := ev.Msg.Tags["draft/chathistory-context"]; context {
 		return
@@ -792,6 +799,11 @@ func (b *histBatch) noteReplayed(ev irc.Event) {
 	if !ok {
 		return
 	}
+	// Clamp+detach: tag values are parser-detached but unbounded, so an
+	// oversized msgid retained across 256 open batches is real memory —
+	// and it would be interpolated into the next CHATHISTORY request,
+	// which the writer drops as over-length anyway.
+	b.lastID = clampDetach(ev.Msg.Tags["msgid"])
 	// A line stamped inside a leap second is paged from by its own time,
 	// not the time it is stored under (see irc.HistoryAnchor).
 	pinned, milli, leap := leapSecond(ev.Msg.Tags["time"])
@@ -801,15 +813,9 @@ func (b *histBatch) noteReplayed(ev irc.Event) {
 	}
 	ms := t.UnixMilli()
 	if ms < b.lastTS || (ms == b.lastTS && leapRank(leap, milli) < leapRank(b.lastLeap, b.lastLeapMilli)) {
-		return // older than the anchor we have: delivered out of order
+		return // older than the newest time seen: delivered out of time order
 	}
-	b.lastTS = ms
-	// Clamp+detach: tag values are parser-detached but unbounded, so an
-	// oversized msgid retained across 256 open batches is real memory —
-	// and it would be interpolated into the next CHATHISTORY request,
-	// which the writer drops as over-length anyway.
-	b.lastID = clampDetach(ev.Msg.Tags["msgid"])
-	b.lastLeap, b.lastLeapMilli = leap, milli
+	b.lastTS, b.lastLeap, b.lastLeapMilli = ms, leap, milli
 }
 
 // leapRank orders messages that share one stored millisecond: an ordinary
@@ -822,7 +828,7 @@ func leapRank(leap bool, milli int) int {
 	return milli
 }
 
-// anchor is the batch's newest message as a point to page on from.
+// anchor is where to page on from after this batch (see noteReplayed).
 func (b *histBatch) anchor() irc.HistoryAnchor {
 	return irc.HistoryAnchor{Ms: b.lastTS, MsgID: b.lastID, Leap: b.lastLeap, LeapMilli: b.lastLeapMilli}
 }
@@ -1538,8 +1544,8 @@ type histBatch struct {
 	// what happens when the batch closes.
 	kind   histKind
 	count  int
-	lastTS int64  // unix ms of the batch's newest message
-	lastID string // its msgid, "" when it has none
+	lastTS int64  // unix ms of the batch's newest message by time
+	lastID string // msgid of the last line delivered, "" when it has none
 	// lastLeap: that message is stamped inside a leap second, lastLeapMilli
 	// milliseconds into it (see noteReplayed).
 	lastLeap      bool

@@ -151,11 +151,11 @@ func TestJoinResumesFromAStoredLeapSecond(t *testing.T) {
 	}
 }
 
-// The order of lines within a batch is the server's choice. The point to
-// page on from is the newest message by time, not whichever line happened
-// to be delivered last — time and msgid still from that one line. Inside a
-// leap second the leap second's own milliseconds decide; equal times keep
-// the later-delivered line.
+// The order of lines within a batch is the server's choice. The msgid to
+// page on from is the last line delivered — msgid paging follows the
+// server's own order — and the time is that of the newest line, whichever
+// line that was. Inside a leap second the leap second's own milliseconds
+// decide; equal times keep the later-delivered line.
 func TestBatchAnchorIsTheNewestLine(t *testing.T) {
 	line := func(tags, text string) irc.Event {
 		return irc.Event{Kind: irc.EventMessage, Msg: ircv4.MustParseMessage("@" + tags + " :bob!u@h PRIVMSG #go :" + text), Time: time.Now()}
@@ -177,7 +177,14 @@ func TestBatchAnchorIsTheNewestLine(t *testing.T) {
 		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z"), MsgID: "b"}},
 		{"newest delivered first", []irc.Event{
 			line("msgid=b;time=2026-07-15T12:00:02.000Z", "two"), line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"),
-		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z"), MsgID: "b"}},
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z"), MsgID: "a"}},
+		{"server order with a slightly older time on the last line", []irc.Event{
+			line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"), line("msgid=b;time=2026-07-15T12:00:01.500Z", "two"),
+			line("msgid=c;time=2026-07-15T12:00:01.400Z", "three"),
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:01.5Z"), MsgID: "c"}},
+		{"last line has no msgid", []irc.Event{
+			line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"), line("time=2026-07-15T12:00:02.000Z", "two"),
+		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:02Z")}},
 		{"equal times: the later line", []irc.Event{
 			line("msgid=a;time=2026-07-15T12:00:01.000Z", "one"), line("msgid=b;time=2026-07-15T12:00:01.000Z", "two"),
 		}, irc.HistoryAnchor{Ms: at("2026-07-15T12:00:01Z"), MsgID: "b"}},
