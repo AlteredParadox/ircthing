@@ -264,8 +264,10 @@ func TestRenameBufferMergeReactionsNewestWins(t *testing.T) {
 		}
 		set("#old", tc.oldAt, tc.oldAdd)
 		set("#new", tc.newAt, tc.newAdd)
-		// A reaction only one side has is carried over as it is.
-		s.SetReaction(ctx, "libera", "#old", "dup", "bob", "🎉", time.UnixMilli(5), true)
+		// A reaction only one side has is carried over as it is — with the
+		// spelling it is shown under, which is kept apart from the folded
+		// nick that identifies who gave it.
+		s.SetReactionFolded(ctx, "libera", "#old", "dup", "Bob", "🎉", time.UnixMilli(5), true, strings.ToLower)
 
 		if renamed, err := s.RenameBuffer(ctx, "libera", "#old", "#new", strings.ToLower); err != nil || !renamed {
 			t.Fatalf("%s: rename = %v, %v", tc.name, renamed, err)
@@ -277,7 +279,7 @@ func TestRenameBufferMergeReactionsNewestWins(t *testing.T) {
 		alive, bob := false, false
 		for _, r := range got["dup"] {
 			alive = alive || (r.Reaction == "👍" && slices.Contains(r.Senders, "alice"))
-			bob = bob || (r.Reaction == "🎉" && slices.Contains(r.Senders, "bob"))
+			bob = bob || (r.Reaction == "🎉" && slices.Contains(r.Senders, "Bob"))
 		}
 		if alive != tc.alive || !bob {
 			t.Fatalf("%s: after the merge alice's 👍 live=%v (want %v), bob's 🎉 carried=%v: %+v", tc.name, alive, tc.alive, bob, got["dup"])

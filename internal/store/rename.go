@@ -134,10 +134,10 @@ func (s *Store) mergeBuffersLocked(ctx context.Context, a, b int64, name string)
 		// to survive cannot bring a withdrawn reaction back or lose a later
 		// one. (A message both held can come out with up to twice the usual
 		// bound of reaction rows; SetReaction holds the line from there.)
-		`INSERT INTO reactions (buffer_id, msgid, sender, reaction, ts, removed)
-		 SELECT ?1, msgid, sender, reaction, ts, removed FROM reactions WHERE buffer_id = ?2
+		`INSERT INTO reactions (buffer_id, msgid, sender, nick, reaction, ts, removed)
+		 SELECT ?1, msgid, sender, nick, reaction, ts, removed FROM reactions WHERE buffer_id = ?2
 		 ON CONFLICT (buffer_id, msgid, sender, reaction) DO UPDATE
-		 SET ts = excluded.ts, removed = excluded.removed
+		 SET ts = excluded.ts, removed = excluded.removed, nick = excluded.nick
 		 WHERE excluded.ts > reactions.ts OR (excluded.ts = reactions.ts AND excluded.removed = 1)`,
 		`INSERT INTO read_markers (buffer_id, ts) SELECT ?1, ts FROM read_markers WHERE buffer_id = ?2
 		 ON CONFLICT (buffer_id) DO UPDATE SET ts = MAX(ts, excluded.ts)`,

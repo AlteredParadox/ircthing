@@ -78,7 +78,7 @@ func (h *Hub) applyReaction(ctx context.Context, c Conn, ev irc.Event, replay bo
 		return
 	}
 	buffer := h.store.CanonicalBuffer(ctx, ev.Network, target, c.Fold)
-	changed, err := h.store.SetReaction(ctx, ev.Network, buffer, parent, m.Prefix.Name, value, messageTime(ev), add)
+	changed, err := h.store.SetReactionFolded(ctx, ev.Network, buffer, parent, m.Prefix.Name, value, messageTime(ev), add, c.Fold)
 	if err != nil {
 		h.errLog.persist.printf("irc[%s]: store reaction in %q: %v", ev.Network, buffer, err)
 		return
@@ -147,7 +147,7 @@ func (s *Session) handleReact(ctx context.Context, env Envelope) {
 	}
 	if !conn.CapEnabled("echo-message") {
 		buffer := s.hub.store.CanonicalBuffer(ctx, d.Network, d.Buffer, conn.Fold)
-		if changed, err := s.hub.store.SetReaction(ctx, d.Network, buffer, d.MsgID, conn.Nick(), d.Reaction, time.Now(), !d.Remove); err == nil && changed {
+		if changed, err := s.hub.store.SetReactionFolded(ctx, d.Network, buffer, d.MsgID, conn.Nick(), d.Reaction, time.Now(), !d.Remove, conn.Fold); err == nil && changed {
 			s.hub.broadcast(envelope("reaction", 0, ReactionPush{
 				Network: d.Network, Buffer: buffer, MsgID: d.MsgID, Nick: conn.Nick(), Reaction: d.Reaction, Removed: d.Remove,
 			}))
