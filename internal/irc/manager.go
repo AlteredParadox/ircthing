@@ -489,6 +489,15 @@ func (m *Manager) ChannelPage(name string, limit int, after string) (topic strin
 	return m.roster.channelPage(name, limit, after)
 }
 
+// noImplicitNames reports whether the server will send no NAMES on JOIN.
+// The extension was ratified 2026-03-18 as "no-implicit-names", but Ergo,
+// UnrealIRCd and soju still advertise the earlier "draft/no-implicit-names"
+// (ircv3.net support tables, 2026-12). Both mean the same, so both are
+// requested and either one enables the lazy NAMES path.
+func (m *Manager) noImplicitNames() bool {
+	return m.CapEnabled("no-implicit-names") || m.CapEnabled("draft/no-implicit-names")
+}
+
 // EnsureNames requests the membership of a channel we have not fetched
 // this connection. Under no-implicit-names
 // (https://ircv3.net/specs/extensions/no-implicit-names, fetched
@@ -498,7 +507,7 @@ func (m *Manager) ChannelPage(name string, limit int, after string) (topic strin
 // implicit NAMES already populated the roster. The reply (353/366)
 // populates the roster and raises a members_changed hint as usual.
 func (m *Manager) EnsureNames(channel string) {
-	if !m.CapEnabled("no-implicit-names") || !m.registered.Load() {
+	if !m.noImplicitNames() || !m.registered.Load() {
 		return
 	}
 	if len(channel) > maxChannelNameBytes {

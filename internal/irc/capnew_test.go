@@ -17,6 +17,7 @@
 package irc
 
 import (
+	"net"
 	"testing"
 
 	ircv4 "gopkg.in/irc.v4"
@@ -67,5 +68,28 @@ func TestCapNotifyNEWUpdatesEnabledCapValue(t *testing.T) {
 	// An unwanted cap's value is never stored, enabled or not.
 	if got := m.CapValue("unknown-cap"); got != "" {
 		t.Fatalf("unwanted cap value stored: %q", got)
+	}
+}
+
+// Servers that predate the 2026-03 ratification still advertise the cap as
+// draft/no-implicit-names; it must enable the lazy NAMES path just the same.
+func TestManagerEnsureNamesUnderDraftCapName(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := listen(t, ln)
+	m := startManager(t, testCfg(ln.Addr().String()))
+
+	s := accept(t, conns)
+	s.registerCaps("AlteredParadox", "draft/no-implicit-names")
+	waitState(t, m, StateRegistered)
+
+	if !m.CapEnabled("draft/no-implicit-names") {
+		t.Fatal("draft/no-implicit-names was offered but not negotiated")
+	}
+	m.EnsureNames("#go")
+	if got := s.readCmd("NAMES").Param(0); got != "#go" {
+		t.Fatalf("NAMES target = %q", got)
 	}
 }

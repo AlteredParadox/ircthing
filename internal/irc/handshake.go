@@ -43,6 +43,7 @@ var wantedCaps = []string{
 	"draft/multiline",
 	"draft/event-playback",
 	"draft/message-redaction",
+	"draft/no-implicit-names", // pre-ratification name, see Manager.noImplicitNames
 	"draft/read-marker",
 	"echo-message",
 	"extended-join",
