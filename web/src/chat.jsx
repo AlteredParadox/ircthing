@@ -376,9 +376,12 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// the active buffer has advanced, so it must carry the buffer it
 		// was created for, not whatever is active when it runs.
 		const net = buf?.network, name = buf?.buffer;
-		// One throttle clock per target, shared by every sender made for it.
-		return new TypingSender((state) => onTypingRef.current(state, net, name), undefined, typingClock(net + "\n" + name));
+		return new TypingSender((state) => onTypingRef.current(state, net, name));
 	}, [buf?.key]);
+	// One throttle clock per target, shared by every sender made for it (the
+	// memo above makes a new sender on each buffer switch). Idempotent: the
+	// same key always yields the same clock.
+	typing.shared = typingClock(buf?.key || "");
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
 		clearTimeout(pauseTimer.current);
