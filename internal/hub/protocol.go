@@ -135,8 +135,11 @@ type HistoryReq struct {
 	After       *Cursor `json:"after,omitempty"`
 	Around      *Cursor `json:"around,omitempty"`
 	BeforeMsgID string  `json:"before_msgid,omitempty"`
-	AfterMsgID  string  `json:"after_msgid,omitempty"`
-	Limit       int     `json:"limit,omitempty"`
+	// AroundMsgID centers the page on a message known only by its msgid —
+	// jumping to the parent of a reply that is not loaded.
+	AroundMsgID string `json:"around_msgid,omitempty"`
+	AfterMsgID  string `json:"after_msgid,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
 }
 
 // SearchReq is a full-text search ("search"). Network (then Buffer)
@@ -250,6 +253,10 @@ type SendData struct {
 	Network string `json:"network"`
 	Target  string `json:"target"`
 	Text    string `json:"text"`
+	// ReplyTo is the msgid of the message this one answers (+reply client
+	// tag). Dropped silently where the server offers no message-tags or
+	// blocks the tag; the message is then sent as an ordinary one.
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // CommandData submits a structured IRC command ("command"). The server

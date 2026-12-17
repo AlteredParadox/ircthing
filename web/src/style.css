@@ -855,6 +855,109 @@ input::placeholder {
 	opacity: 1;
 }
 
+/* Reply button: the same hover control as delete, one slot to its left when
+   both are present. */
+.msg-act {
+	position: absolute;
+	top: var(--pad-msg);
+	right: 12px;
+	width: 22px;
+	height: 20px;
+	border: 1px solid var(--border);
+	background: var(--panel);
+	border-radius: 5px;
+	color: var(--text-faint);
+	cursor: pointer;
+	font-size: 0.7857rem;
+	line-height: 1;
+	opacity: 0;
+}
+
+.msg-act.second {
+	right: 38px;
+}
+
+.msg-row:hover .msg-act,
+.msg-act:focus-visible {
+	opacity: 1;
+}
+
+.msg-act:hover {
+	color: var(--accent);
+	border-color: var(--accent);
+}
+
+/* Reply header: one line above a reply naming what it answers. A FIXED
+   height (REPLY_HEADER_PX in chat.jsx) so an unmeasured row's estimate is
+   exact; it never wraps. */
+.msg-reply {
+	display: block;
+	width: 100%;
+	height: 18px;
+	line-height: 18px;
+	padding: 0 0 0 4px;
+	border: 0;
+	background: none;
+	text-align: left;
+	font-family: var(--msg-font);
+	font-size: 0.8571rem;
+	color: var(--text-faint);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+
+.msg-reply:hover {
+	color: var(--text-dim);
+}
+
+.msg-reply-mark {
+	margin-right: 5px;
+}
+
+.msg-reply-nick {
+	font-family: var(--mono-font);
+	font-weight: 600;
+}
+
+/* "Replying to …" above the composer. */
+.reply-chip {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 6px;
+	padding: 4px 8px;
+	border: 1px solid var(--border);
+	border-left: 3px solid var(--accent);
+	border-radius: 6px;
+	background: var(--panel);
+	color: var(--text-dim);
+	font-size: 0.8571rem;
+}
+
+.reply-chip-text {
+	flex: 1;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.reply-chip-x {
+	flex: 0 0 auto;
+	width: 24px;
+	height: 24px;
+	border: 0;
+	background: none;
+	color: var(--text-faint);
+	cursor: pointer;
+}
+
+.reply-chip-x:hover {
+	color: var(--text);
+}
+
 .msg-redact:hover {
 	color: var(--away);
 	border-color: var(--away);

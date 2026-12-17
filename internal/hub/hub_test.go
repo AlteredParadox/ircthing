@@ -645,13 +645,14 @@ type fakeConn struct {
 	mu          sync.Mutex
 	sent        []*ircv4.Message
 	sendErr     error
-	hist        []string // RequestChatHistory calls as "target@sinceMs"
-	histOther   []string // BEFORE / LATEST / TARGETS requests
-	histRefuse  bool     // CHATHISTORY requests report "not queued"
-	names       []string // EnsureNames calls
-	multiline   []string // SendMultiline calls
-	monitored   []string // last ReconcileMonitored desired list
-	monRejected []string // MonitorRejected
+	hist        []string     // RequestChatHistory calls as "target@sinceMs"
+	histOther   []string     // BEFORE / LATEST / TARGETS requests
+	histRefuse  bool         // CHATHISTORY requests report "not queued"
+	names       []string     // EnsureNames calls
+	multiline   []string     // SendMultiline calls
+	mlTags      []ircv4.Tags // their tags, in step with multiline
+	monitored   []string     // last ReconcileMonitored desired list
+	monRejected []string     // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
@@ -793,7 +794,10 @@ func (f *fakeConn) namesReqs() []string {
 	return append([]string(nil), f.names...)
 }
 
-func (f *fakeConn) SendMultiline(target string, lines []string) error {
+func (f *fakeConn) SendMultiline(target string, lines []string, tags ircv4.Tags) error {
+	f.mu.Lock()
+	f.mlTags = append(f.mlTags, tags)
+	f.mu.Unlock()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.sendErr != nil {

@@ -2123,9 +2123,12 @@ export function App() {
 		// around-window we install below, which would leave a temporal gap.
 		historyGen.current[key] = (historyGen.current[key] || 0) + 1;
 		const gen = historyGen.current[key];
+		// A search hit is addressed by its (time, id); the parent of a reply
+		// only by its msgid (around_msgid) — its row id is learned from the page.
+		const byMsgid = ev.id === undefined;
 		s.request("get_history", {
-				network: ev.network, buffer: ev.buffer,
-				around: { ts: ev.time, id: ev.id }, limit: PAGE,
+				network: ev.network, buffer: ev.buffer, limit: PAGE,
+				...(byMsgid ? { around_msgid: ev.msgid } : { around: { ts: ev.time, id: ev.id } }),
 			})
 			.then((page) => {
 				// The buffer was closed/invalidated (e.g. buffer_closed from
@@ -2143,10 +2146,27 @@ export function App() {
 				});
 				location.hash = toHash(ev.network, ev.buffer);
 				setActiveKey(key);
-				setFocusId(ev.id);
+				setFocusId(byMsgid ? (page.messages || []).find((m) => m.msgid === ev.msgid)?.id ?? null : ev.id);
 				setCmdError("");
 			})
-			.catch(() => {});
+			.catch((e) => {
+				if (byMsgid && e.code === "unknown_msgid") setCmdError("the message this replies to is not in the stored history");
+			});
+	}
+
+	// jumpToReply shows the message a reply answers: already loaded, it is
+	// scrolled to and flashed in place; otherwise the window around it is
+	// fetched by msgid, like a search jump.
+	function jumpToReply(msgid, parent) {
+		if (!activeBuf) return;
+		if (parent) {
+			// Clear first so jumping to the same parent twice still registers
+			// as a change (see jumpTo).
+			setFocusId(null);
+			setTimeout(() => setFocusId(parent.id), 0);
+			return;
+		}
+		jumpTo({ network: activeBuf.network, buffer: activeBuf.buffer, msgid });
 	}
 
 	// loadOlder pages back through stored history. With { upstream: true }
@@ -2260,7 +2280,7 @@ export function App() {
 	// sendInput returns a promise that resolves when the send is accepted and
 	// rejects on a parse error or a rejected request, so the composer can
 	// keep the user's text on failure instead of dropping it.
-	function sendInput(text, targetKey) {
+	function sendInput(text, targetKey, opts) {
 		// The composer captures its buffer key at submit time. State updates from
 		// a click/hash switch can otherwise make the parent render target B while
 		// the still-visible text originated in A.
@@ -2277,8 +2297,13 @@ export function App() {
 				setCmdError(p.message);
 				return Promise.reject(new Error(p.message));
 			case "text":
+				// opts.replyTo: the msgid being answered (+reply); the hub
+				// drops it where the server cannot carry the tag.
 				return sock.current
-					.request("send", { network: buf.network, target: buf.buffer, text: p.text })
+					.request("send", {
+						network: buf.network, target: buf.buffer, text: p.text,
+						...(opts?.replyTo ? { reply_to: opts.replyTo } : {}),
+					})
 					.catch(oops);
 			case "msg": {
 				const s = sock.current;
@@ -2439,6 +2464,7 @@ export function App() {
 						layoutKey={rowLayoutKey}
 						composerApi={composerApi}
 						onNick={(nick, x, y) => openUserMenu(activeBuf.network, nick, x, y)}
+						onReplyJump={jumpToReply}
 						isHighlight={(t) => highlightText(t, selfNick, rules, activeBuf.network)}
 						onRedact={(msgid) =>
 							sock.current?.request("redact", {

@@ -1594,7 +1594,7 @@ func TestOwnActionReplayDedup(t *testing.T) {
 	defer s.Close()
 
 	// We sent "/me waves" — persistOwn stores the local placeholder.
-	s.persistOwn(ctx, conn, "libera", "#go", "\x01ACTION waves\x01")
+	s.persistOwn(ctx, conn, "libera", "#go", "\x01ACTION waves\x01", nil)
 	recv(t, s, "event")
 
 	ev := func(line string) irc.Event {

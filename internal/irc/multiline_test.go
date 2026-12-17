@@ -224,7 +224,7 @@ func TestSendAllAtomic(t *testing.T) {
 		}
 	}
 	before := len(m.out)
-	if err := m.SendMultiline("#go", []string{"a", "b", "c"}); err != ErrSendQueueFull {
+	if err := m.SendMultiline("#go", []string{"a", "b", "c"}, nil); err != ErrSendQueueFull {
 		t.Fatalf("err = %v, want ErrSendQueueFull", err)
 	}
 	if len(m.out) != before {
@@ -234,7 +234,7 @@ func TestSendAllAtomic(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		<-m.out
 	}
-	if err := m.SendMultiline("#go", []string{"a", "b", "c"}); err != nil {
+	if err := m.SendMultiline("#go", []string{"a", "b", "c"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(m.out) != before+3 { // drained 2, added 5

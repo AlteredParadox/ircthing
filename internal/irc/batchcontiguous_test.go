@@ -54,7 +54,7 @@ func TestManagerMultilineBatchIsContiguous(t *testing.T) {
 
 	lines := []string{"one", "two", "three", "four", "five", "six"}
 	start := time.Now()
-	if err := m.SendMultiline("#go", lines); err != nil {
+	if err := m.SendMultiline("#go", lines, nil); err != nil {
 		t.Fatal(err)
 	}
 	open := s.readCmd("BATCH")

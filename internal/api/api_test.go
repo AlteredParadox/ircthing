@@ -802,7 +802,7 @@ func (f *fakeConn) HistoryPageSize() int                            { return 100
 
 func (f *fakeConn) EnsureNames(string) {}
 
-func (f *fakeConn) SendMultiline(string, []string) error                  { return nil }
+func (f *fakeConn) SendMultiline(string, []string, ircv4.Tags) error      { return nil }
 func (f *fakeConn) ReconcileMonitored([]string) error                     { return nil }
 func (f *fakeConn) MonitorRejected([]string, int, uint64, []string) error { return nil }
 

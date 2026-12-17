@@ -102,8 +102,9 @@ type Conn interface {
 	// EnsureNames lazily fetches a channel's membership under
 	// draft/no-implicit-names; a no-op otherwise.
 	EnsureNames(channel string)
-	// SendMultiline sends the lines as one draft/multiline batch.
-	SendMultiline(target string, lines []string) error
+	// SendMultiline sends the lines as one draft/multiline batch; tags (may
+	// be nil) are client-only tags for the message as a whole.
+	SendMultiline(target string, lines []string, tags ircv4.Tags) error
 	// SetMonitored replaces the MONITOR list; MonitorAdd/MonitorRemove
 	// adjust it by one nick (MONITOR extension).
 	// ReconcileMonitored drives the server MONITOR list toward the persisted
@@ -902,6 +903,12 @@ func replayTarget(m *ircv4.Message, batchTarget string, c Conn) (string, bool) {
 // a /nick or a reconnect collision-fallback changed our nick since. Live
 // traffic routes by the current nick, correct in the moment.
 func persistBuffer(ev irc.Event, c Conn, replay bool, batch *histBatch, queryOpen func(string) bool) (string, bool) {
+	// +channel-context outranks both routes below, live and replayed alike:
+	// the same line must land in the same buffer however it reaches us, or
+	// history replay would file a second copy under the sender's query.
+	if ch, ok := channelContext(ev.Msg, c); ok {
+		return ch, true
+	}
 	if replay && batch != nil && batch.target != "" &&
 		(ev.Msg.Command == "PRIVMSG" || ev.Msg.Command == "NOTICE") {
 		return replayTarget(ev.Msg, batch.target, c)
@@ -1949,6 +1956,67 @@ func membersHint(m *ircv4.Message) (buffer string, affected bool) {
 
 func newPrivmsg(target, text string) *ircv4.Message {
 	return &ircv4.Message{Command: "PRIVMSG", Params: []string{target, text}}
+}
+
+// Client-only tag names we understand, ratified name first. A tag ratified
+// out of draft is still sent under its draft name by software that predates
+// the ratification, so both are read; only the ratified one is sent.
+var contextTagNames = []string{"+channel-context", "+draft/channel-context"}
+
+// clientTag returns the first non-empty value among the given tag names.
+func clientTag(m *ircv4.Message, names []string) string {
+	for _, n := range names {
+		if v := m.Tags[n]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// channelContext implements the +channel-context client tag
+// (https://ircv3.net/specs/client-tags/channel-context, ratified
+// 2026-04-09, fetched 2026-12-17): a PRIVATE PRIVMSG/NOTICE — a bot
+// answering "!help" out of the channel's way — names the channel it belongs
+// to, and "clients … can display that message in the buffer specified in
+// the tag, as if it was a channel message". It returns that channel when
+// the tag is to be honoured.
+//
+// "Clients MUST ignore this tag if it is not attached to a private PRIVMSG
+// or NOTICE message or if its value is not a valid channel name." On top of
+// that it is only honoured for a channel we are in, and — the spec's abuse
+// note: "hide these messages when the sender does not belong to the
+// specified channel" — not when the roster is known and lacks the sender:
+// otherwise anyone could drop lines into any channel we sit in. A roster of
+// just ourselves is one not fetched yet (no-implicit-names) and does not
+// count as "known". The browser marks such a row as private.
+func channelContext(m *ircv4.Message, c Conn) (string, bool) {
+	if m.Command != "PRIVMSG" && m.Command != "NOTICE" {
+		return "", false
+	}
+	ch := clientTag(m, contextTagNames)
+	if ch == "" || len(ch) > maxPersistedChannelLen || !c.IsChannel(ch) || m.Prefix == nil || m.Prefix.Name == "" {
+		return "", false
+	}
+	if c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
+		return "", false // already a channel message
+	}
+	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, "\x01ACTION") {
+		return "", false // CTCP chatter is never conversation (see directTarget)
+	}
+	_, members, joined := c.Channel(ch)
+	if !joined {
+		return "", false
+	}
+	sender := c.Fold(m.Prefix.Name)
+	if sender == c.Fold(c.Nick()) || len(members) <= 1 {
+		return ch, true
+	}
+	for _, mem := range members {
+		if c.Fold(mem.Nick) == sender {
+			return ch, true
+		}
+	}
+	return "", false
 }
 
 // redactionBuffer resolves the buffer a REDACT applies to. During replay the

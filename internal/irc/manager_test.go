@@ -2114,10 +2114,10 @@ func TestSendBudgetsRelayPrefix(t *testing.T) {
 	}
 
 	// Multiline goes through the same budget (framing 45 + prefix 28).
-	if err := m.SendMultiline("#go", []string{strings.Repeat("y", 439), "b"}); err != nil {
+	if err := m.SendMultiline("#go", []string{strings.Repeat("y", 439), "b"}, nil); err != nil {
 		t.Fatalf("multiline within budget rejected: %v", err)
 	}
-	if err := m.SendMultiline("#go", []string{strings.Repeat("y", 440), "b"}); err == nil {
+	if err := m.SendMultiline("#go", []string{strings.Repeat("y", 440), "b"}, nil); err == nil {
 		t.Fatal("multiline line over the relayed budget accepted")
 	}
 
