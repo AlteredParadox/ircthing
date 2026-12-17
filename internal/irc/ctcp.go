@@ -69,7 +69,10 @@ func ctcpReply(msg *ircv4.Message) *ircv4.Message {
 		}
 		reply = strings.TrimSpace("PING " + args)
 	case "TIME":
-		reply = "TIME " + time.Now().Format(time.RFC1123)
+		// UTC, not the host's zone: "New implementations SHOULD default to
+		// UTC time for privacy reasons" (Modern IRC, CTCP appendix) — the
+		// local zone tells anyone who asks roughly where the server sits.
+		reply = "TIME " + time.Now().UTC().Format(time.RFC1123)
 	case "CLIENTINFO":
 		reply = "CLIENTINFO ACTION CLIENTINFO PING TIME VERSION"
 	default: // ACTION, DCC, unknown: no reply

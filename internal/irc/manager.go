@@ -27,6 +27,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -107,6 +108,18 @@ type Manager struct {
 	events chan Event
 	out    chan *ircv4.Message
 	sendMu sync.Mutex // lifecycle lock: enqueue vs registered/drain
+	// reauth is the in-flight post-registration SASL exchange, lastReauth
+	// when the last one started, and liveSecure whether the current
+	// connection runs over TLS (see reauth.go). Read-loop only.
+	reauth     *saslReauth
+	lastReauth time.Time
+	liveSecure bool
+	// saslRequested: we sent a post-registration CAP REQ :sasl whose ACK is
+	// outstanding. reauthDeferred: a CAP NEW :sasl arrived inside the
+	// re-auth interval and is still to be answered. Read-loop only.
+	saslRequested  bool
+	reauthDeferred bool
+
 	// pendingCapVals holds values from post-registration CAP NEW,
 	// published into capVals when the capability is ACKed. Read-loop
 	// only.
@@ -144,7 +157,7 @@ type Manager struct {
 	joinKeys map[string]string
 
 	// namesMu guards namesReq: channels for which we have already sent an
-	// explicit NAMES this connection (draft/no-implicit-names). Touched by
+	// explicit NAMES this connection (no-implicit-names). Touched by
 	// EnsureNames (hub goroutine) and reset on reconnect (run goroutine).
 	// namesGen bumps on every resetNames so a NAMES send that straddles a
 	// reconnect cannot stamp its request into the fresh connection's map.
@@ -468,6 +481,10 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ClientTagAllowed reports whether the server relays the client-only tag
+// name (without its "+"), per ISUPPORT CLIENTTAGDENY.
+func (m *Manager) ClientTagAllowed(name string) bool { return m.isup.ClientTagAllowed(name) }
+
 // StatusPrefixes returns the ISUPPORT STATUSMSG prefix set (e.g. "~&@%+"),
 // or "" when the server does not advertise it.
 func (m *Manager) StatusPrefixes() string {
@@ -489,16 +506,25 @@ func (m *Manager) ChannelPage(name string, limit int, after string) (topic strin
 	return m.roster.channelPage(name, limit, after)
 }
 
+// noImplicitNames reports whether the server will send no NAMES on JOIN.
+// The extension was ratified 2026-03-18 as "no-implicit-names", but Ergo,
+// UnrealIRCd and soju still advertise the earlier "draft/no-implicit-names"
+// (ircv3.net support tables, 2026-12). Both mean the same, so both are
+// requested and either one enables the lazy NAMES path.
+func (m *Manager) noImplicitNames() bool {
+	return m.CapEnabled("no-implicit-names") || m.CapEnabled("draft/no-implicit-names")
+}
+
 // EnsureNames requests the membership of a channel we have not fetched
-// this connection. Under draft/no-implicit-names
+// this connection. Under no-implicit-names
 // (https://ircv3.net/specs/extensions/no-implicit-names, fetched
-// 2026-07-15) the server sends no NAMES on JOIN, so member lists are
+// 2026-12-17) the server sends no NAMES on JOIN, so member lists are
 // fetched lazily — only for channels the user actually looks at — which
 // is the point of the capability. Without the cap this is a no-op: the
 // implicit NAMES already populated the roster. The reply (353/366)
 // populates the roster and raises a members_changed hint as usual.
 func (m *Manager) EnsureNames(channel string) {
-	if !m.CapEnabled("no-implicit-names") || !m.registered.Load() {
+	if !m.noImplicitNames() || !m.registered.Load() {
 		return
 	}
 	if len(channel) > maxChannelNameBytes {
@@ -980,10 +1006,12 @@ func (m *Manager) setCaps(caps map[string]bool) {
 
 // handleCapNotify processes CAP NEW/DEL/ACK after registration
 // (cap-notify, implicitly enabled by CAP LS 302). Returns messages to
-// send. sasl appearing in NEW is ignored — mid-session re-auth is out of
-// scope here. Values advertised by NEW (e.g. draft/multiline's
+// send. sasl appearing in NEW (when SASL is configured) is requested like
+// any wanted capability and its ACK starts a re-authentication — see
+// reauth.go. Values advertised by NEW (e.g. draft/multiline's
 // max-bytes/max-lines) are stashed and published once the capability is
-// ACKed — the ACK itself carries only names. Read-loop only, so
+// ACKed — the ACK itself carries only names; a NEW naming a capability that
+// is ALREADY enabled only updates its value. Read-loop only, so
 // pendingCapVals needs no locking.
 func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 	if len(in.Params) < 3 {
@@ -993,6 +1021,7 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 	switch strings.ToUpper(in.Params[1]) {
 	case "NEW":
 		var req []string
+		var updated map[string]string // new values of already-enabled caps
 		seen := make(map[string]bool)
 		for _, tok := range strings.Fields(list) {
 			name, value, _ := strings.Cut(tok, "=")
@@ -1002,18 +1031,44 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 			// a multi-kilobyte CAP REQ that trips the writer's FATAL length
 			// guard (the internal path has no sendAll check), looping the
 			// connection.
-			if !wantedCapSet[name] || m.CapEnabled(name) || seen[name] {
+			if !m.wantsCap(name) || seen[name] {
 				continue
 			}
 			seen[name] = true
+			if name == "sasl" && !m.CapEnabled(name) && !m.reauthAllowed() {
+				// See reauth.go: TLS only, and rate-limited. Inside the
+				// interval the announcement is not dropped — it may be the
+				// only one we get — but answered once the interval has
+				// passed (retryDeferredReauth).
+				m.deferReauth(value)
+				continue
+			}
+			if m.CapEnabled(name) {
+				// "The NEW subcommand can also update the value of an
+				// existing capability" (capability-negotiation, clarified
+				// 2026-03-13): the cap stays enabled — no REQ, so no ACK will
+				// follow — and its value is replaced now. A NEW without a
+				// value clears it, as that is what the server now advertises.
+				if updated == nil {
+					updated = make(map[string]string)
+				}
+				updated[strings.Clone(name)] = strings.Clone(value)
+				continue
+			}
 			req = append(req, name)
 			if value != "" {
 				// Clone: name/value are substrings of the parsed CAP line, so
 				// stashing them would pin the whole (up to ~64 KiB) line in
 				// this connection-lifetime map even for a short known cap name.
 				m.pendingCapVals[strings.Clone(name)] = strings.Clone(value)
+			} else {
+				// A valueless announcement REPLACES whatever an earlier one
+				// staged (say, a mechanism list whose request was NAKed): the
+				// ACK must not publish a value the server no longer advertises.
+				delete(m.pendingCapVals, name)
 			}
 		}
+		m.updateCapValues(updated)
 		if len(req) == 0 {
 			return nil
 		}
@@ -1025,11 +1080,58 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		if checkLineLen(reqMsg, m.lineLen()) != nil {
 			return nil
 		}
+		if seen["sasl"] && !m.CapEnabled("sasl") && slices.Contains(req, "sasl") {
+			m.saslRequested = true // the ACK of THIS request may start a re-auth
+		}
 		return []*ircv4.Message{reqMsg}
+	case "NAK":
+		// The request is closed, and what it staged goes with it.
+		for _, name := range strings.Fields(list) {
+			delete(m.pendingCapVals, name)
+			if name == "sasl" {
+				m.saslRequested = false
+			}
+		}
 	case "ACK", "DEL":
-		m.applyCapChange(strings.ToUpper(in.Params[1]) == "ACK", list)
+		isACK := strings.ToUpper(in.Params[1]) == "ACK"
+		hadSASL := m.CapEnabled("sasl")
+		m.applyCapChange(isACK, list)
+		hasSASL := m.CapEnabled("sasl")
+		switch {
+		case hasSASL && !hadSASL:
+			// The authentication layer is back and the server accepted our
+			// request for it: log in again (sasl-3.2, see reauth.go).
+			m.saslRequested = false
+			return m.beginReauth()
+		case hadSASL && !hasSASL, !isACK && slices.Contains(strings.Fields(list), "sasl"):
+			// Withdrawn (also while merely requested or deferred): nothing
+			// is in flight, requested or deferred any more.
+			m.forgetReauth()
+		}
 	}
 	return nil
+}
+
+// updateCapValues replaces the values of already-enabled capabilities
+// (copy-on-write, like applyCapChange); an empty value clears the entry.
+// The names are wanted caps, so the map stays bounded by wantedCapSet.
+func (m *Manager) updateCapValues(updated map[string]string) {
+	if len(updated) == 0 {
+		return
+	}
+	oldVals, _ := m.capVals.Load().(map[string]string)
+	vals := make(map[string]string, len(oldVals)+len(updated))
+	for k, v := range oldVals {
+		vals[k] = v
+	}
+	for name, v := range updated {
+		if v == "" {
+			delete(vals, name)
+		} else {
+			vals[name] = v
+		}
+	}
+	m.capVals.Store(vals)
 }
 
 // applyCapChange updates the enabled-capability set and its values
@@ -1056,7 +1158,15 @@ func (m *Manager) applyCapChange(enable bool, list string) {
 			// registration, growing this copy-on-write map without limit
 			// and turning each ACK into an O(n) copy (O(n²) overall) until
 			// the process dies. wantedCapSet is a small finite set.
-			if !wantedCapSet[name] {
+			if !m.wantsCap(name) {
+				continue
+			}
+			// sasl is accepted only as the answer to a CAP REQ :sasl of ours
+			// on this connection. An ACK nobody asked for must not flip the
+			// capability on: that would start an authentication exchange at
+			// the server's bidding, and a later genuine CAP NEW :sasl would
+			// then look like a mere value update and be ignored.
+			if name == "sasl" && !m.saslRequested {
 				continue
 			}
 			// Clone the name (an ACK/DEL line substring) before it becomes a
@@ -1542,6 +1652,8 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	defer m.roster.clear()
 	m.resetNames()
 	m.whoxDone = make(map[string]bool)
+	m.reauth, m.lastReauth, m.liveSecure = nil, time.Time{}, false
+	m.saslRequested, m.reauthDeferred = false, false
 	m.ownMask.Store(ownIdent{})
 	m.keysMu.Lock()
 	m.joinKeys = make(map[string]string)
@@ -1624,6 +1736,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 		return nil
 	}
 	lc := &liveConn{conn: conn, cctx: cctx, r: r, blr: blr, send: send, internal: internal, urgent: urgent, addr: addr, secure: secure}
+	m.liveSecure = secure
 
 	hs, err := m.register(ctx, lc)
 	if err != nil {
@@ -1839,7 +1952,14 @@ func (m *Manager) readMessage(lc *liveConn) (*ircv4.Message, error) {
 			return nil, fmt.Errorf("ping timeout: no traffic for %s after keepalive PING", m.cfg.PingTimeout)
 		}
 		pinged = true
-		if err := lc.send([]*ircv4.Message{newMsg("PING", "keepalive")}); err != nil {
+		// On the urgent lane, like a PONG: PingTimeout is already running, so
+		// the probe must not sit behind throttled traffic. After a large
+		// multiline batch the flood bucket can be minutes in debt (the batch
+		// is charged, not paced — see writeBatchBody), and a PING queued on
+		// the internal lane would still be waiting when the timeout declared
+		// a healthy connection dead.
+		lc.sendUrgent(newMsg("PING", "keepalive"))
+		if err := context.Cause(lc.cctx); err != nil {
 			return nil, err
 		}
 	}
@@ -1907,6 +2027,30 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 			}
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
+			return err
+		}
+	}
+	if m.reauthDeferred {
+		// Every line the server sends (its PINGs and the replies to our
+		// keepalive at the very least) is a chance to answer a deferred
+		// CAP NEW :sasl once the interval has passed.
+		if out := m.retryDeferredReauth(); len(out) > 0 {
+			if err := lc.send(out); err != nil {
+				return err
+			}
+		}
+	}
+	if m.reauth != nil { // post-registration SASL exchange in flight
+		out, err := m.handleReauthLine(in)
+		if len(out) > 0 {
+			if sendErr := lc.send(out); sendErr != nil {
+				return sendErr
+			}
+		}
+		if err != nil {
+			if len(out) > 0 {
+				lc.flushParting() // let the "AUTHENTICATE *" abort out first
+			}
 			return err
 		}
 	}
@@ -2075,7 +2219,7 @@ const whoxToken = "152"
 // 2026-07-16; ISUPPORT WHOX gates it). Fields: t oken, n ick, f lags
 // (H/G away), a ccount. Members joining later are covered by
 // extended-join; changes by away-notify/account-notify. Once per channel
-// per connection.
+// per JOIN: a fresh self-JOIN re-arms it (see rememberJoinIntent).
 func (m *Manager) maybeWHOX(channel string) *ircv4.Message {
 	if channel == "" || len(channel) > maxChannelNameBytes {
 		return nil
@@ -2202,6 +2346,13 @@ func (m *Manager) rememberJoinIntent(ch string) error {
 	m.namesMu.Lock()
 	delete(m.namesReq, m.isup.Fold(ch))
 	m.namesMu.Unlock()
+	// The same goes for the WHOX done after NAMES: a self-PART or KICK
+	// dropped the channel's roster, so the members already present when we
+	// come back need their account and away state fetched again
+	// (account-notify: "When joining a channel, query the channel using
+	// WHO"; away-notify: "Execute WHO when joining a channel"). Without
+	// this they stayed blank until the next reconnect.
+	delete(m.whoxDone, m.isup.Fold(ch))
 	return nil
 }
 
@@ -2358,12 +2509,9 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 	// writeOne emits one message and returns false on a fatal error (the loop
 	// then exits). throttle applies the flood token bucket — NEVER to urgent
 	// PONGs, which must go out immediately regardless of the rejoin pacing.
-	writeOne := func(out *ircv4.Message, throttle bool) bool {
-		if throttle {
-			if err := tb.wait(ctx); err != nil {
-				return false
-			}
-		}
+	// emit writes one message now and returns false on a fatal error (the
+	// loop then exits).
+	emit := func(out *ircv4.Message) bool {
 		// Last-resort framing guard: no message reaches the wire with CR/LF/NUL,
 		// even the internally-queued handshake/PONG lines that never pass
 		// through sendAll. A tainted message tears the connection down.
@@ -2387,13 +2535,132 @@ func (m *Manager) writeLoop(parent, ctx context.Context, cancel context.CancelCa
 		}
 		return true
 	}
+	// writeOne emits one message; throttle first waits for its slot in the
+	// flood token bucket — NEVER applied to urgent PONGs, which must go out
+	// immediately regardless of pacing, and which keep going out WHILE a
+	// throttled message waits (see waitSlot).
+	writeOne := func(out *ircv4.Message, throttle bool) bool {
+		if throttle && !waitSlot(ctx, tb, urgent, emit) {
+			return false
+		}
+		return emit(out)
+	}
+	batchOpen := false
 	for {
 		out, throttle, ok := nextOutbound(ctx, urgent, internal, m.out)
 		if !ok || !writeOne(out, throttle) {
 			break
 		}
+		if ref, opens := clientBatchOpen(out); opens {
+			batchOpen = true
+			if !m.writeBatchBody(ctx, cancel, ref, tb, emit) {
+				break
+			}
+			batchOpen = false
+		}
 	}
-	m.sayQuit(parent, ctx, conn, w)
+	// A QUIT written into a batch we could not finish would be one more
+	// message that is "not part of the batch"; the socket just closes.
+	if !batchOpen {
+		m.sayQuit(parent, ctx, conn, w)
+	}
+}
+
+// waitSlot reserves the next slot of the flood bucket and waits for it,
+// writing any urgent line (a PONG) that arrives in the meantime. The wait
+// can be long: a batch is sent back to back and charged afterwards, so the
+// message following a 100-line batch waits out minutes of debt — time in
+// which a server PING must still be answered, or the connection is lost to
+// a ping timeout. It reports false when the connection must end.
+func waitSlot(ctx context.Context, tb *tokenBucket, urgent <-chan *ircv4.Message, emit func(*ircv4.Message) bool) bool {
+	d := tb.reserve(time.Now())
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		case msg := <-urgent:
+			if !emit(msg) {
+				return false
+			}
+		}
+	}
+}
+
+// clientBatchOpen reports whether msg opens a client-initiated batch
+// ("BATCH +ref type …") and returns its reference.
+func clientBatchOpen(msg *ircv4.Message) (ref string, ok bool) {
+	if msg.Command != "BATCH" || len(msg.Params) == 0 {
+		return "", false
+	}
+	return strings.CutPrefix(msg.Params[0], "+")
+}
+
+// batchStallTimeout bounds how long the writer waits, inside an open client
+// batch, for the batch's next line. sendAll admits a batch atomically (the
+// capacity check and every enqueue happen under sendMu), so the rest is
+// microseconds behind the opener; a wait this long means it is never
+// coming. A variable so tests need not wait it out.
+var batchStallTimeout = 5 * time.Second
+
+// writeBatchBody writes the rest of a client-initiated batch — everything
+// up to and including its "BATCH -ref" — straight from the user lane, with
+// nothing in between. The client-batch spec is strict: "Once a client has
+// opened a batch, it MUST NOT send any messages that are not part of the
+// batch, until it is closed" (https://ircv3.net/specs/extensions/
+// client-batch, fetched 2026-12-17), and servers enforce it: Ergo answers a
+// PONG inside a draft/multiline batch with "FAIL BATCH MULTILINE_INVALID
+// :Command not allowed during a multiline batch" and discards the whole
+// message. Returning to nextOutbound between lines would let exactly that
+// happen, since it polls the PONG and internal lanes first.
+//
+// For the same reason the body is not paced line by line: a paced
+// 30-line batch stays open for a minute, and a server PING arriving in that
+// minute must either break the batch or go unanswered. The lines are sent
+// back to back (the server advertises how many it accepts in one batch) and
+// each is still CHARGED to the flood bucket, so whatever is sent next waits
+// out the debt — the long-run rate is unchanged — while urgent lines keep
+// being served during that wait (waitSlot).
+//
+// It BLOCKS for each line: the producer publishes the batch one line at a
+// time and the writer can outrun it, so an empty queue is not the end of
+// the batch — only its close is. Success means the matching close was
+// written. If the next line does not come within batchStallTimeout the
+// batch cannot be finished; the connection is torn down rather than have
+// an unrelated command written into it. The timeout is on the WAIT for the
+// next line only — it is re-armed for each one — so a slow or backpressured
+// write of a batch that is fully queued is not mistaken for a stalled
+// producer (each write has its own, longer, deadline). It reports false
+// when the connection must end.
+func (m *Manager) writeBatchBody(ctx context.Context, cancel context.CancelCauseFunc, ref string, tb *tokenBucket, emit func(*ircv4.Message) bool) bool {
+	stall := time.NewTimer(batchStallTimeout)
+	defer stall.Stop()
+	for range cap(m.out) + 1 {
+		stall.Reset(batchStallTimeout)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stall.C:
+			cancel(fmt.Errorf("irc: client batch %q stalled: no next line within %v", ref, batchStallTimeout))
+			return false
+		case msg := <-m.out:
+			tb.reserve(time.Now()) // charge, do not wait
+			if !emit(msg) {
+				return false
+			}
+			if msg.Command == "BATCH" && len(msg.Params) > 0 && msg.Params[0] == "-"+ref {
+				return true
+			}
+		}
+	}
+	cancel(fmt.Errorf("irc: client batch %q never closed", ref))
+	return false
 }
 
 // quitTimeout bounds the goodbye on a deliberate teardown: the QUIT write's

@@ -27,13 +27,17 @@ import {
 	updateTypingState,
 } from "../src/irc.js";
 
-// harness: TypingSender with a manual clock, recording notifications.
+// harness: TypingSender(s) with a manual clock, recording notifications.
+// Senders made by the same harness share one throttle clock, like the
+// senders the composer makes for one target.
 function sender(startAt = 100000) {
 	const sent = [];
 	let now = startAt;
-	const s = new TypingSender((state) => sent.push({ state, at: now }), () => now);
+	const clock = { lastSent: 0 };
+	const make = () => new TypingSender((state) => sent.push({ state, at: now }), () => now, clock);
 	return {
-		s,
+		s: make(),
+		make,
 		sent,
 		tick(ms) {
 			now += ms;
@@ -69,10 +73,85 @@ test("paused fires once while text rests, active resumes after", () => {
 test("clearing the input sends done once", () => {
 	const h = sender();
 	h.s.input("hello");
-	h.tick(100);
+	h.tick(3100);
 	h.s.input("");
 	h.s.input("");
 	eq(h.sent.map((x) => x.state), ["active", "done"]);
+});
+
+// The 3s throttle covers every notification, "done" included (typing spec:
+// "any typing notification is not sent within 3 seconds of another one"),
+// and done "MAY be sent" — so inside the window it is not sent at all, and
+// never later: the remote indicator expires on its own.
+test("a done inside the throttle window is not sent, then or later", () => {
+	const h = sender();
+	h.s.input("h");
+	h.tick(100);
+	h.s.input(""); // typed one character, deleted it
+	h.tick(10000);
+	eq(h.sent.map((x) => x.state), ["active"]);
+});
+
+// Both expiry cases of a dropped done. After an "active" the remote
+// indicator lapses in 6 seconds; after a "paused" it can stand for 30 — the
+// documented cost of the no-timer design. Outside the window done is sent
+// and clears it at once.
+test("a done after paused: dropped inside the window, sent outside it", () => {
+	const h = sender();
+	h.s.input("hello");
+	h.tick(5000);
+	h.s.pause("hello");
+	h.tick(1000);
+	h.s.input(""); // cleared 1s after the pause notification
+	h.tick(60000);
+	eq(h.sent.map((x) => x.state), ["active", "paused"]);
+
+	const g = sender();
+	g.s.input("hello");
+	g.tick(5000);
+	g.s.pause("hello");
+	g.tick(3100);
+	g.s.input(""); // cleared once the window has passed
+	eq(g.sent.map((x) => x.state), ["active", "paused", "done"]);
+});
+
+test("type, clear, resume, clear inside the window: nothing but the first active", () => {
+	const h = sender();
+	h.s.input("h");
+	h.tick(500);
+	h.s.input("");
+	h.tick(500);
+	h.s.input("hi"); // resumed: composing again, though nothing can be sent yet
+	h.tick(500);
+	h.s.input("");
+	h.tick(10000);
+	eq(h.sent.map((x) => x.state), ["active"]);
+	// Composing is tracked even while throttled, so a clear AFTER the
+	// window does announce done.
+	h.s.input("again"); // 11.5s on: active goes out
+	h.tick(500);
+	h.s.input("again!"); // throttled, still composing
+	h.tick(3000);
+	h.s.input("");
+	eq(h.sent.map((x) => x.state), ["active", "active", "done"]);
+});
+
+// The composer makes a fresh sender for a buffer every time it is switched
+// to. Switching away and straight back must neither let the abandoned
+// sender end the new session, nor reset the per-target interval.
+test("senders for one target share the throttle", () => {
+	const h = sender();
+	h.s.input("hello"); // active at t0
+	h.tick(1000);
+	h.s.done(); // switched away 1s later: inside the window, nothing sent
+	const back = h.make(); // switched back: a new sender for the same target
+	h.tick(500);
+	back.input("hello again"); // 1.5s after the active: still throttled
+	eq(h.sent.map((x) => x.state), ["active"]);
+	h.tick(2000);
+	back.input("hello again!"); // 3.5s after: the next active
+	h.tick(10000); // and no late done from the abandoned sender, ever
+	eq(h.sent.map((x) => [x.state, x.at - h.sent[0].at]), [["active", 0], ["active", 3500]]);
 });
 
 test("slash commands never trigger typing", () => {

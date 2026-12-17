@@ -635,6 +635,8 @@ type fakeConn struct {
 	topic string
 	chans map[string][]irc.Member
 	caps  map[string]bool
+	// denyTags are client-only tags the server blocks (CLIENTTAGDENY).
+	denyTags map[string]bool
 	// pageSize is HistoryPageSize; 0 means the default 100.
 	pageSize int
 
@@ -654,10 +656,14 @@ type fakeConn struct {
 	monRejected []string      // MonitorRejected
 }
 
-func (f *fakeConn) Events() <-chan irc.Event     { return f.ch }
-func (f *fakeConn) Name() string                 { return f.name }
-func (f *fakeConn) Nick() string                 { return f.nick }
-func (f *fakeConn) CapEnabled(name string) bool  { return f.caps[name] }
+func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
+func (f *fakeConn) Name() string                { return f.name }
+func (f *fakeConn) Nick() string                { return f.nick }
+func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
+
+// ClientTagAllowed: every client-only tag except those in denyTags.
+func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
+
 func (f *fakeConn) IsChannel(target string) bool { return defaultIsChannel(target) }
 func (f *fakeConn) ChanTypes() string            { return "#&" }
 func (f *fakeConn) StatusPrefixes() string       { return "~&@%+" }

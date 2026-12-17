@@ -43,6 +43,7 @@ var wantedCaps = []string{
 	"draft/multiline",
 	"draft/event-playback",
 	"draft/message-redaction",
+	"draft/no-implicit-names", // pre-ratification name, see Manager.noImplicitNames
 	"draft/read-marker",
 	"echo-message",
 	"extended-join",
@@ -81,8 +82,9 @@ var wantedCapSet = func() map[string]bool {
 //     (name=value), REQ/ACK/NAK, and registration being suspended until
 //     CAP END.
 //   - IRCv3.1 SASL (https://ircv3.net/specs/extensions/sasl-3.1, fetched
-//     2026-07-14), PLAIN only. CAP END is deferred until the SASL exchange
-//     completes, as the spec recommends.
+//     2026-07-14) with the mechanisms in sasl.go. CAP END is deferred until
+//     the SASL exchange completes, as the spec recommends. Re-authentication
+//     after registration (SASL 3.2) lives in reauth.go.
 //
 // The state machine is pure: callers feed each server message to handle()
 // and write the returned messages to the connection. That keeps every
@@ -502,46 +504,57 @@ func (h *handshake) handleAuthenticate(m *ircv4.Message) ([]*ircv4.Message, bool
 	if h.phase != hsAuthChallenge || h.mech == nil {
 		return nil, false, nil
 	}
+	out, err := saslStep(h.mech, &h.challengeBuf, m.Param(0))
+	return out, false, err
+}
+
+// saslStep feeds one server AUTHENTICATE argument to mech and returns the
+// client's reply lines (none while a multi-line challenge is still
+// arriving). buf is the caller's reassembly buffer. Shared by registration
+// (handshake) and post-registration re-authentication (reauth.go). A
+// non-nil error means the exchange cannot continue; when the mechanism
+// itself rejected the challenge the returned lines hold the "AUTHENTICATE *"
+// abort to send first.
+func saslStep(mech saslMech, buf *string, arg string) ([]*ircv4.Message, error) {
 	// A server AUTHENTICATE carries the base64 challenge, or "+" for an
 	// empty one. Per SASL 3.2 a challenge longer than 400 bytes is split
 	// across consecutive lines: a 400-byte chunk means more follows; a
 	// shorter chunk (or a trailing "+" when the total was a multiple of
 	// 400) terminates. Reassemble before decoding.
-	arg := m.Param(0)
 	if arg != "+" {
 		// Bound the reassembly: a hostile server can stream 400-byte
 		// chunks forever ("more follows") and exhaust memory. Real SASL
 		// challenges — including SCRAM's server-first message — are well
 		// under 1 KB; cap well above that and tear the connection down on
 		// overflow rather than accumulate unbounded.
-		if len(h.challengeBuf)+len(arg) > maxSASLChallenge {
-			h.challengeBuf = ""
-			return nil, false, fmt.Errorf("SASL: server challenge exceeds %d bytes", maxSASLChallenge)
+		if len(*buf)+len(arg) > maxSASLChallenge {
+			*buf = ""
+			return nil, fmt.Errorf("SASL: server challenge exceeds %d bytes", maxSASLChallenge)
 		}
-		h.challengeBuf += arg
+		*buf += arg
 	}
 	if len(arg) == 400 {
-		return nil, false, nil // more chunks coming
+		return nil, nil // more chunks coming
 	}
-	full := h.challengeBuf
-	h.challengeBuf = ""
+	full := *buf
+	*buf = ""
 	if full == "" {
 		full = "+" // empty challenge
 	}
 	challenge, err := decodeChallenge(full)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	resp, err := h.mech.respond(challenge)
+	resp, err := mech.respond(challenge)
 	if err != nil {
 		// Abort the exchange; the connection attempt then fails and retries.
-		return []*ircv4.Message{newMsg("AUTHENTICATE", "*")}, false, fmt.Errorf("SASL %s: %w", h.mech.Name(), err)
+		return []*ircv4.Message{newMsg("AUTHENTICATE", "*")}, fmt.Errorf("SASL %s: %w", mech.Name(), err)
 	}
 	var out []*ircv4.Message
 	for _, chunk := range chunkAuthenticate(base64.StdEncoding.EncodeToString(resp)) {
 		out = append(out, newMsg("AUTHENTICATE", chunk))
 	}
-	return out, false, nil
+	return out, nil
 }
 
 // decodeChallenge base64-decodes a server AUTHENTICATE argument; "+"

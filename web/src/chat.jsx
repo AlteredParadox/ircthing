@@ -15,6 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
 import { menuTrigger } from "./menu.jsx";
@@ -24,9 +25,11 @@ import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
 import { applyStatusMode, customNickColor, firstURL, fmtTime, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
+import { typingClock } from "./irc.js"; // own line: the long irc.js import above is edited by several open branches
 import { WhoisCard } from "./whois.jsx";
 import { estimateMsgHeight } from "./vmath.js";
 import { readTimestamp } from "./readts.js";
+import { canModerate as mayModerate } from "./memberlist.js";
 
 
 // MAX_BODY_NODES caps the DOM nodes ONE message may render across all passes
@@ -173,7 +176,7 @@ function CollapsedRow({ ev, onToggle }) {
 }
 
 // Row dispatches by event kind; a real message renders via MsgRow.
-function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, onNick, onToggle, nicks, userhosts, statusHost, memberPrefixes, timeFmt, nickSep, previews }) {
+function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, onToggle, nicks, userhosts, statusHost, memberPrefixes, timeFmt, nickSep, previews }) {
 	if (ev.whois) return <WhoisCard whois={ev.whois} focused={focused} />;
 	if (ev.collapse) return <CollapsedRow ev={ev} onToggle={onToggle} />;
 	const r = renderable(ev, statusHost);
@@ -183,7 +186,7 @@ function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, onNick, on
 	return (
 		<MsgRow
 			ev={ev} r={r} selfNick={selfNick} colorOf={colorOf} focused={focused}
-			isHighlight={isHighlight} onRedact={onRedact} onNick={onNick} nicks={nicks} userhosts={userhosts}
+			isHighlight={isHighlight} onRedact={onRedact} canModerate={canModerate} onNick={onNick} nicks={nicks} userhosts={userhosts}
 			memberPrefixes={memberPrefixes}
 			timeFmt={timeFmt} nickSep={nickSep} previews={previews}
 		/>
@@ -218,7 +221,7 @@ function RowBody({ r, color, sender, onNick, nicks, colorOf }) {
 	);
 }
 
-function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, onNick, nicks, userhosts, memberPrefixes, timeFmt, nickSep, previews }) {
+function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, nicks, userhosts, memberPrefixes, timeFmt, nickSep, previews }) {
 	const self = selfNick && ev.sender === selfNick;
 	const mention = !self && isHighlight(r.text);
 	// One preview per message (the first link), only for real messages.
@@ -226,8 +229,10 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, onNi
 	// Own messages wear the accent unless the user picked a color for their
 	// own nick — an explicit choice outranks the "this one is me" default.
 	const color = colorOf(ev.sender, self ? "var(--accent)" : "");
-	// Own messages can be deleted (server decides authorization).
-	const canRedact = self && ev.msgid && onRedact;
+	// Own messages can be deleted, and so can anyone's while we hold status
+	// in the channel (message-redaction: "clients SHOULD allow users to
+	// attempt to delete any message"). The server decides authorization.
+	const canRedact = (self || canModerate) && ev.msgid && onRedact;
 	// Actions show "*" in the nick column (the sender leads the body); a
 	// real nick can carry a user-chosen separator ("AlteredParadox:").
 	const isAction = r.kind === "action";
@@ -243,7 +248,7 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, onNi
 			<RowNick sender={ev.sender} color={color} label={nickLabel} sep={sep} onNick={onNick} userhost={userhosts?.get(ev.sender?.toLowerCase())} prefix={modePrefix} />
 			<RowBody r={r} color={color} sender={ev.sender} onNick={onNick} nicks={nicks} colorOf={colorOf} />
 			{canRedact && (
-				<button type="button" class="msg-redact" title="Delete message" onClick={() => onRedact(ev.msgid)}>⌫</button>
+				<button type="button" class="msg-redact" title={self ? "Delete message" : `Delete ${ev.sender}'s message (channel operator)`} onClick={() => onRedact(ev.msgid)}>⌫</button>
 			)}
 			{/* Previews wrap to their own full-width line, left-aligned under
 			    the timestamp rather than indented into the body column.
@@ -313,7 +318,18 @@ function makeEstimate(statusHost) {
 // Chat renders the active buffer: virtualized scrollback plus composer.
 // completionNicks feeds tab-completion (channel roster, or the query
 // counterpart).
+// composerPlaceholder is the composer's hint text. The server buffer is not
+// an IRC target, so it advertises commands instead of "Message *".
+function composerPlaceholder(connected, buffer) {
+	if (!connected) return "disconnected — reconnecting…";
+	if (buffer === SERVER_BUFFER) return "/msg NickServ help, /nick, /join … (commands only)";
+	return `Message ${buffer || ""}`;
+}
+
 export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
+	// We hold status (halfop or above) in this channel, so the server may
+	// let us delete other people's messages too — see MsgRow.canRedact.
+	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
 	// colorOf(nick, fallback) resolves a nick to the color it renders in:
 	// the user's per-nick override if there is one, else `fallback` when the
 	// caller has a special case (own messages use the accent), else the
@@ -394,8 +410,15 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// the active buffer has advanced, so it must carry the buffer it
 		// was created for, not whatever is active when it runs.
 		const net = buf?.network, name = buf?.buffer;
-		return new TypingSender((state) => onTypingRef.current(state, net, name));
+		return new TypingSender((state) => {
+			// The server buffer is not an IRC target: nobody to tell.
+			if (name !== SERVER_BUFFER) onTypingRef.current(state, net, name);
+		});
 	}, [buf?.key]);
+	// One throttle clock per target, shared by every sender made for it (the
+	// memo above makes a new sender on each buffer switch). Idempotent: the
+	// same key always yields the same clock.
+	typing.shared = typingClock(buf?.key || "");
 	const pauseTimer = useRef(null);
 	useEffect(() => () => {
 		clearTimeout(pauseTimer.current);
@@ -509,7 +532,9 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 				// Record in Up/Down history only once the send is ACCEPTED —
 				// same rule as clearing — so a rejected line isn't recallable
 				// as if it had been sent. Commands count as entries too.
-				inputHistory.push(key, text);
+				// ...except what was said to services: a password must not
+				// come back at the press of Up.
+				if (!sensitiveInput(text, key.split("\n")[1])) inputHistory.push(key, text);
 				setDrafts((old) => {
 					if (old.get(key) !== raw) return old;
 					const next = new Map(old);
@@ -645,7 +670,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					else markRead();
 				}}
 				renderItem={(ev, i) => (
-					<Row ev={ev} selfNick={selfNick} colorOf={colorOf} focused={ev.id === focusId} isHighlight={isHighlight} onRedact={onRedact} onNick={onNick} onToggle={toggleRun} nicks={nickHi} userhosts={userhosts} statusHost={statusHost} memberPrefixes={nickPrefixes ? memberPrefixes : null} timeFmt={timeFmt} nickSep={nickSep} previews={previews} />
+					<Row ev={ev} selfNick={selfNick} colorOf={colorOf} focused={ev.id === focusId} isHighlight={isHighlight} onRedact={onRedact} canModerate={canModerate} onNick={onNick} onToggle={toggleRun} nicks={nickHi} userhosts={userhosts} statusHost={statusHost} memberPrefixes={nickPrefixes ? memberPrefixes : null} timeFmt={timeFmt} nickSep={nickSep} previews={previews} />
 				)}
 			/>
 			<div class="composer">
@@ -658,11 +683,6 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					</div>
 				)}
 				{error && <div class="cmd-error">{error}</div>}
-				{buf?.buffer === SERVER_BUFFER ? (
-					<div class="compose-box compose-readonly">
-						Server and service notices appear here. This buffer is read-only.
-					</div>
-				) : (
 				<form class="compose-box" onSubmit={submit}>
 					<span class="prompt">{selfNick || "…"} ›</span>
 					<textarea
@@ -672,7 +692,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 						value={draft}
 						onInput={(e) => draftChanged(e.currentTarget.value)}
 						onKeyDown={composerKeyDown}
-						placeholder={connected ? `Message ${buf?.buffer || ""}` : "disconnected — reconnecting…"}
+						placeholder={composerPlaceholder(connected, buf?.buffer)}
 						disabled={!connected}
 					/>
 					<FormatPanel
@@ -683,7 +703,6 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					/>
 					<button class="btn-accent" type="submit" disabled={!connected}>Send</button>
 				</form>
-				)}
 			</div>
 		</>
 	);

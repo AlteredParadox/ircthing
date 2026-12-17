@@ -346,9 +346,11 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 		return
 	}
 	if isServerBuffer(d.Target) {
-		// The synthetic server buffer is read-only; a PRIVMSG * would leak the
-		// placeholder name onto the wire.
-		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer is read-only"))
+		// The synthetic server buffer is not an IRC target: it accepts
+		// commands (the "command" request), never messages — a PRIVMSG * would
+		// leak the placeholder name onto the wire. The client refuses plain
+		// text there itself; this is the backstop.
+		s.push(errEnvelope(env.Seq, "bad_request", "the server buffer takes commands only"))
 		return
 	}
 	conn, ok := s.conn(env.Seq, d.Network)
@@ -462,6 +464,9 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	}
 	s.hub.bufferMutationMu.Lock()
 	defer s.hub.bufferMutationMu.Unlock()
+	// What we say to services is not kept (services.go) — the same body the
+	// echo/replay path stores, so the two still dedup.
+	text = servicesText(target, text)
 	// The target is client-supplied: file under the canonical stored
 	// spelling (atomically, so "/msg #Go" cannot race the event
 	// consumer into a second buffer next to #go). Strip a leading STATUSMSG
@@ -523,7 +528,8 @@ func (s *Session) handleTyping(ctx context.Context, env Envelope) {
 	ok := d.Network != "" && d.Buffer != "" && !isServerBuffer(d.Buffer) &&
 		(d.State == "active" || d.State == "paused" || d.State == "done")
 	if ok {
-		if conn := s.hub.network(d.Network); conn != nil && conn.CapEnabled("message-tags") {
+		// Skipped where the server would drop the tag anyway (CLIENTTAGDENY).
+		if conn := s.hub.network(d.Network); conn != nil && conn.CapEnabled("message-tags") && conn.ClientTagAllowed("typing") {
 			_ = conn.Send(&ircv4.Message{
 				Tags:    ircv4.Tags{"+typing": d.State},
 				Command: "TAGMSG",
@@ -813,7 +819,7 @@ var commandSpec = map[string]struct{ min, max int }{
 	"JOIN":   {1, 2}, // channel [key]
 	"PART":   {1, 2}, // channel [reason]
 	"NICK":   {1, 1},
-	"TOPIC":  {1, 2}, // channel [new topic]
+	"TOPIC":  {1, 2}, // channel [new topic]; an empty topic clears it
 	"WHOIS":  {1, 2}, // [server] nick
 	"WHOWAS": {1, 2}, // nick [count]
 	"WHO":    {1, 2}, // mask [flags]
@@ -842,7 +848,16 @@ func (s *Session) handleCommand(ctx context.Context, env Envelope) {
 		s.push(errEnvelope(env.Seq, "bad_request", "wrong number of parameters"))
 		return
 	}
-	if !validCommandParams(d.Params) {
+	checked := d.Params
+	if cmd == "TOPIC" && len(checked) == 2 && checked[1] == "" {
+		// "TOPIC <channel> :" clears the topic (Modern IRC: "If <topic> is
+		// an empty string, the topic for the channel will be cleared") — the
+		// one place an empty parameter is meaningful. The channel is still
+		// validated as a NON-final parameter (no spaces, no leading ':'), so
+		// a stand-in takes the empty topic's place for the check.
+		checked = []string{checked[0], "-"}
+	}
+	if !validCommandParams(checked) {
 		s.push(errEnvelope(env.Seq, "bad_request", "invalid parameter"))
 		return
 	}

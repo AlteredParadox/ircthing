@@ -66,6 +66,9 @@ type Conn interface {
 	SendAll([]*ircv4.Message) error
 	Channel(name string) (topic string, members []irc.Member, ok bool)
 	CapEnabled(name string) bool
+	// ClientTagAllowed reports whether the server relays the client-only
+	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
+	ClientTagAllowed(name string) bool
 	IsChannel(target string) bool // per the network's ISUPPORT CHANTYPES
 	ChanTypes() string
 	// StatusPrefixes is the ISUPPORT STATUSMSG set (e.g. "~&@%+"): a
@@ -563,10 +566,62 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		h.applyRedaction(ctx, ev, c, replay, batch)
 		return nil
 	case "QUIT", "NICK": // fan out per shared channel
+		if !replay && ev.Msg.Command == "NICK" {
+			h.announceOwnNick(c, ev)
+		}
 		h.persistMembership(ctx, c, ev, replay, batch)
 		return nil
+	case "MODE":
+		if !replay {
+			h.announceOwnUserMode(c, ev)
+		}
 	}
 	return h.persistEvent(ctx, c, ev, replay, batch)
+}
+
+// announceOwnUserMode shows a live MODE on our own nick ("/mode <nick> +i",
+// or the modes the server sets at connect) as a server-buffer line. A user
+// MODE names no channel, so persistEvent files it nowhere; without this the
+// command succeeded silently. Channel MODEs are untouched (they persist to
+// the channel as before).
+func (h *Hub) announceOwnUserMode(c Conn, ev irc.Event) {
+	m := ev.Msg
+	nick := c.Nick()
+	if nick == "" || len(m.Params) < 2 || c.IsChannel(m.Param(0)) || c.Fold(m.Param(0)) != c.Fold(nick) {
+		return
+	}
+	h.broadcast(envelope("server_info", 0, ServerInfoData{
+		Network: ev.Network,
+		Text:    clampServerInfo("User mode " + nick + " " + strings.Join(m.Params[1:], " ")),
+	}))
+}
+
+// announceOwnNick tells every session when a live NICK renamed US. The
+// QUIT/NICK fan-out only reaches shared channels, so on a network with no
+// joined channel — exactly where /nick is typed into the server buffer —
+// nothing else would tell the browser its nick changed: the composer prompt
+// and own-message detection stayed on the old nick until the next reload.
+//
+// "Us" is decided by the NEW name: the manager has already applied the
+// rename by the time the hub sees the event, and a nick is unique on a
+// network, so a NICK to the name we now hold can only be ours. It announces
+// c.Nick() (not the line's parameter), so two back-to-back renames settle on
+// the final name. Also covers a rename forced by services.
+func (h *Hub) announceOwnNick(c Conn, ev irc.Event) {
+	nick := c.Nick()
+	if nick == "" || c.Fold(ev.Msg.Param(0)) != c.Fold(nick) {
+		return
+	}
+	h.mu.Lock()
+	state := h.states[ev.Network]
+	h.mu.Unlock()
+	h.broadcast(envelope("state", 0, StateData{Network: ev.Network, State: state, Nick: nick}))
+	// Confirm in the server buffer, where the reply to a /nick typed there
+	// is expected (a refused one already shows its 433 there).
+	h.broadcast(envelope("server_info", 0, ServerInfoData{
+		Network: ev.Network,
+		Text:    clampServerInfo("You are now known as " + nick),
+	}))
 }
 
 func historyReplay(ev irc.Event, batches map[string]*histBatch) bool {
@@ -813,7 +868,10 @@ func (h *Hub) adoptReplayedOwn(ctx context.Context, c Conn, ev irc.Event, target
 	sender := ev.Msg.Prefix.Name
 	own := store.OwnMsg{
 		Network: ev.Network, Target: target, Sender: sender,
-		Text: searchText(ev.Msg), MsgID: mid, SinceMs: since,
+		// The text as STORED: what was said to services is kept as a
+		// placeholder (services.go), by our own send and by this replay
+		// alike, and the match below is exact.
+		Text: searchText(scrubServices(ev.Msg)), MsgID: mid, SinceMs: since,
 	}
 	if _, aerr := h.store.AdoptOwnMsgID(ctx, own, c.Fold); aerr != nil {
 		h.errLog.adopt.printf("irc[%s]: own-message dedup for %q: %v", ev.Network, target, aerr)
@@ -1268,8 +1326,15 @@ var serverInfoNumerics = map[string]bool{
 	"314": true, "369": true, // WHOWAS
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
+	"221": true,                                        // our user modes ("/mode <ournick>")
 	"324": true, "329": true, "367": true, "368": true, // MODE queries
 	"341": true, // INVITE ack
+
+	// Account state: logged in/out, and the SASL result numerics, so a
+	// mid-session re-authentication (or its failure) is visible. 903 is
+	// left out — 900 already says it.
+	"900": true, "901": true,
+	"902": true, "904": true, "905": true, "906": true, "907": true, "908": true,
 }
 
 // serverInfo decides whether an event should be pushed as an ephemeral
@@ -1308,6 +1373,11 @@ func (h *Hub) serverInfo(ev irc.Event) (ServerInfoData, bool) {
 	params := ev.Msg.Params
 	if len(params) > 1 {
 		params = params[1:] // our own nick
+	}
+	if (cmd == "900" || cmd == "901") && len(params) > 1 {
+		// "<nick>!<ident>@<host> [<account>] :You are now logged in as
+		// <account>": the trailing sentence says it all.
+		params = params[len(params)-1:]
 	}
 	txt := strings.TrimSpace(strings.Join(params, " "))
 	if txt == "" {
@@ -2228,13 +2298,16 @@ func storeMessage(ev irc.Event) store.Message {
 	if ev.Msg.Prefix != nil {
 		sender = ev.Msg.Prefix.Name
 	}
+	// What we said to services is not kept (services.go): this covers the
+	// server's echo of it and its replay from history.
+	msg := scrubServices(ev.Msg)
 	return store.Message{
 		Time:    messageTime(ev),
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     ev.Msg.String(),
-		Text:    searchText(ev.Msg),
+		Raw:     msg.String(),
+		Text:    searchText(msg),
 	}
 }
 
