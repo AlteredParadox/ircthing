@@ -96,15 +96,24 @@ func (s *isupport) applyDefault(name string) {
 }
 
 // handle consumes one RPL_ISUPPORT message; anything else is ignored.
-// Tokens sit between the leading nick parameter and the trailing
-// "are supported by this server".
+// Tokens follow the leading nick parameter. The customary trailing "are
+// supported by this server" is not one of them — but it is not always
+// there: the replies draft/extended-isupport shows are tokens only
+// ("005 * CHANTYPES=#!"), and dropping the last parameter unseen would
+// lose a token, or the whole reply. A token cannot contain a space (a value
+// escapes it as \x20), so the last parameter is prose exactly when it has
+// one.
 func (s *isupport) handle(m *ircv4.Message) {
-	if m.Command != "005" || len(m.Params) < 3 {
+	if m.Command != "005" || len(m.Params) < 2 {
 		return
+	}
+	tokens := m.Params[1:]
+	if strings.Contains(tokens[len(tokens)-1], " ") {
+		tokens = tokens[:len(tokens)-1]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, tok := range m.Params[1 : len(m.Params)-1] {
+	for _, tok := range tokens {
 		if name, ok := strings.CutPrefix(tok, "-"); ok {
 			delete(s.raw, name)
 			s.applyDefault(name)
