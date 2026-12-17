@@ -793,8 +793,11 @@ func (f *fakeConn) StatusPrefixes() string   { return "~&@%+" }
 func (f *fakeConn) Fold(name string) string  { return strings.ToLower(name) }
 func (f *fakeConn) ChannelKey(string) string { return "" }
 
-func (f *fakeConn) RequestChatHistory(string, int64, string) {}
-func (f *fakeConn) HistoryPageSize() int                     { return 100 }
+func (f *fakeConn) RequestChatHistory(string, int64, string) bool   { return false }
+func (f *fakeConn) RequestHistoryBefore(string, int64, string) bool { return false }
+func (f *fakeConn) RequestHistoryLatest(string) bool                { return false }
+func (f *fakeConn) RequestHistoryTargets(int64, int64) bool         { return false }
+func (f *fakeConn) HistoryPageSize() int                            { return 100 }
 
 func (f *fakeConn) EnsureNames(string) {}
 

@@ -644,6 +644,8 @@ type fakeConn struct {
 	sent        []*ircv4.Message
 	sendErr     error
 	hist        []string // RequestChatHistory calls as "target@sinceMs"
+	histOther   []string // BEFORE / LATEST / TARGETS requests
+	histRefuse  bool     // CHATHISTORY requests report "not queued"
 	names       []string // EnsureNames calls
 	multiline   []string // SendMultiline calls
 	monitored   []string // last ReconcileMonitored desired list
@@ -733,10 +735,38 @@ func (f *fakeConn) sentMsgs() []*ircv4.Message {
 	return append([]*ircv4.Message(nil), f.sent...)
 }
 
-func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string) {
+func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hist = append(f.hist, fmt.Sprintf("%s@%d@%s", target, sinceMs, msgid))
+	return !f.histRefuse
+}
+
+// The other CHATHISTORY requests are recorded separately (histOther) so the
+// AFTER-only expectations of the resume tests keep reading f.hist.
+func (f *fakeConn) RequestHistoryBefore(target string, beforeMs int64, msgid string) bool {
+	return f.noteHistOther(fmt.Sprintf("BEFORE %s@%d@%s", target, beforeMs, msgid))
+}
+
+func (f *fakeConn) RequestHistoryLatest(target string) bool {
+	return f.noteHistOther("LATEST " + target)
+}
+
+func (f *fakeConn) RequestHistoryTargets(fromMs, toMs int64) bool {
+	return f.noteHistOther(fmt.Sprintf("TARGETS %d %d", fromMs, toMs))
+}
+
+func (f *fakeConn) noteHistOther(req string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.histOther = append(f.histOther, req)
+	return !f.histRefuse
+}
+
+func (f *fakeConn) histOtherReqs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.histOther...)
 }
 
 func (f *fakeConn) histReqs() []string {

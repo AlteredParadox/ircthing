@@ -161,6 +161,32 @@ type HistoryData struct {
 	// the direction requested. A page may be shorter than the requested count
 	// when the encoded-byte limit, rather than the count limit, was reached.
 	HasMore bool `json:"has_more"`
+	// UpstreamMore is set on a page that ends the LOCAL history going back
+	// (HasMore false) when the IRC server may hold older messages still —
+	// the client then offers "load older history from the server"
+	// ("fetch_older"). UpstreamPending reports such a fetch already in flight.
+	UpstreamMore    bool `json:"upstream_more,omitempty"`
+	UpstreamPending bool `json:"upstream_pending,omitempty"`
+}
+
+// FetchOlderReq asks the hub to fetch, from the IRC server, the page of
+// history older than everything stored for a buffer ("fetch_older";
+// CHATHISTORY BEFORE). Acked with "ok"; the outcome follows as a
+// "history_older" push.
+type FetchOlderReq struct {
+	Network string `json:"network"`
+	Buffer  string `json:"buffer"`
+}
+
+// HistoryOlderData is the "history_older" push: a fetch_older finished.
+// Count older messages were stored (strictly older than anything the client
+// has loaded, so no page is invalidated — the client just pages back
+// again); More says whether asking once more can yield anything.
+type HistoryOlderData struct {
+	Network string `json:"network"`
+	Buffer  string `json:"buffer"`
+	Count   int    `json:"count"`
+	More    bool   `json:"more"`
 }
 
 // MarkerRef names a buffer's read marker ("get_read_marker").
