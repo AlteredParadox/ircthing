@@ -85,6 +85,7 @@ Client sync protocol (browser <-> server WebSocket):
 - `+channel-context` (ratified client tag, receive only: a private PRIVMSG/NOTICE is filed in the channel it names, marked private)
 - `draft/oper-tag` (mark messages sent by an IRC operator)
 - `draft/channel-rename` (`RENAME`: the stored buffer — history, read marker, reactions — follows the channel to its new name; `/rename`; `FAIL JOIN CHANNEL_RENAMED` is followed)
+- network-icon (ISUPPORT `draft/ICON`: the network's icon in the sidebar, fetched only through the thumbnail proxy and only while previews are enabled)
 - `draft/extended-isupport` (request `ISUPPORT` before registration completes and apply the `005` lines as they arrive)
 - account-extban (ratified; ISUPPORT `ACCOUNTEXTBAN` + `EXTBAN` → "ban account" for channel operators)
 - `+draft/react` / `+draft/unreact` (reactions: stored as state on the parent message in the `reactions` table, rendered as chips, sent as TAGMSG; only the draft tag names, as the spec requires until it is final)

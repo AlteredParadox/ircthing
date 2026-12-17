@@ -475,6 +475,13 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ISupport returns the raw value of an ISUPPORT token, or "" when the server
+// does not advertise it (or advertises it without a value).
+func (m *Manager) ISupport(name string) string {
+	v, _ := m.isup.Raw(name)
+	return v
+}
+
 // AccountExtban returns the ban-mask prefix matching a services account
 // ("$R:", "~account:"), or "" when the server advertises none.
 func (m *Manager) AccountExtban() string { return m.isup.AccountExtban() }

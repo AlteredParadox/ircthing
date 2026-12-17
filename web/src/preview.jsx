@@ -549,6 +549,16 @@ function CardImg({ url, net }) {
 	return typeof src === "string" ? <img class="preview-card-img" src={src} alt="" /> : null;
 }
 
+// NetIcon is a network's icon (ISUPPORT draft/ICON) for the sidebar. The
+// URL is the server's; like every remote image it is fetched through the
+// thumbnail proxy — same cache, budget and failure handling as a link
+// thumbnail — never by the browser. Nothing renders until (unless) it loads.
+export function NetIcon({ url, net }) {
+	const src = useThumb(url, net);
+	if (!src || src === UNPREVIEWABLE) return null;
+	return <img class="net-icon" src={src} alt="" />;
+}
+
 function ImageThumb({ url, net }) {
 	const src = useThumb(url, net);
 	// Too large / undecodable to thumbnail: show a compact card explaining why and

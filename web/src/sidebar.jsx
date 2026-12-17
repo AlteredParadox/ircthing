@@ -18,6 +18,7 @@ import { useRef, useState } from "preact/hooks";
 import { pressable } from "./a11y.js";
 import { longPress } from "./menu.jsx";
 import { bufKey, SERVER_BUFFER } from "./irc.js";
+import { NetIcon } from "./preview.jsx";
 import { BufIcon } from "./icons.jsx";
 
 function stateDot(state) {
@@ -26,7 +27,7 @@ function stateDot(state) {
 	return "offline";
 }
 
-export function Sidebar({ networks, buffers, activeKey, monitors, truncated, memRSS, mutedSet, onSelect, onSettings, onBufferMenu, onNetworkMenu, onAddNetwork, onAddMonitor, onRemoveMonitor }) {
+export function Sidebar({ networks, buffers, activeKey, monitors, truncated, memRSS, mutedSet, previews, onSelect, onSettings, onBufferMenu, onNetworkMenu, onAddNetwork, onAddMonitor, onRemoveMonitor }) {
 	// One shared flag: a long-press that opened a menu suppresses the tap
 	// that follows it. pressTimer holds the pending hold timer across
 	// re-renders (see longPress) so a mid-hold re-render can't orphan it.
@@ -41,6 +42,7 @@ export function Sidebar({ networks, buffers, activeKey, monitors, truncated, mem
 		state: networks[name]?.state || "disconnected",
 		nick: networks[name]?.nick || "",
 		chantypes: networks[name]?.chantypes || "#&",
+		icon: networks[name]?.icon || "",
 		// The server buffer ("*") is the network header itself, not a row.
 		buffers: Object.values(buffers)
 			.filter((b) => b.network === name && b.buffer !== SERVER_BUFFER)
@@ -89,6 +91,9 @@ export function Sidebar({ networks, buffers, activeKey, monitors, truncated, mem
 									{...longPress(openMenu, pressFired, pressTimer)}
 								>
 									<span class={"dot " + stateDot(sec.state)} />
+									{/* Network icon (draft/ICON), only while the server's
+									    previews switch allows remote fetches at all. */}
+									{previews === true && sec.icon && <NetIcon url={sec.icon} net={sec.name} />}
 									<span class="net-name">{sec.name}</span>
 									{srvUnread && (
 										<span class={"badge" + (sec.server?.mention ? " mention" : "")}>

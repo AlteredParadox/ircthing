@@ -892,7 +892,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "" };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -2470,7 +2470,7 @@ export function App() {
 				<Sidebar
 					networks={networks} buffers={buffers} activeKey={activeKey}
 					monitors={monitors} truncated={buffersTruncated}
-					memRSS={rssBytes}
+					memRSS={rssBytes} previews={previews}
 					mutedSet={mutedSet} onSelect={select}
 					onSettings={() => setSettingsOpen(true)}
 					onBufferMenu={openBufferMenu} onNetworkMenu={openNetworkMenu}
