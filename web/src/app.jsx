@@ -1100,6 +1100,10 @@ export function App() {
 			// re-runs the load effect even when dropBufferMsgs was a no-op
 			// (nothing cached => no state change => no re-render).
 			failedHistory.current.delete(key);
+			// What made the history change may have changed reactions too,
+			// and replayed reactions are not pushed: the log no longer is an
+			// unbroken run. The refetch this triggers reads them all anyway.
+			reactionLog.current.delete(key);
 			setMsgs((m) => dropBufferMsgs(m, key));
 			setLoadTick((t) => t + 1);
 			clearTimeout(bufRefresh);

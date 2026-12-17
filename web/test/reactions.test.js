@@ -83,3 +83,17 @@ test("the reaction log is bounded per buffer and across buffers", () => {
 	rememberReaction(log, "net\n#x", { nick: "bob", reaction: "x" }); // no msgid: ignored
 	is(log.has("net\n#x"), false);
 });
+
+// Reactions that arrive in replayed history are stored without a push, so
+// after a history_changed the log may be missing a withdrawal. The app drops
+// the buffer's log then; with it gone the refetched page stands as it is,
+// instead of having the logged "add" put back over it.
+test("a dropped reaction log leaves the refetched page alone", () => {
+	const log = new Map();
+	rememberReaction(log, "net\n#go", { msgid: "m1", nick: "bob", reaction: "🎉" });
+	// Kept, the log would resurrect bob's 🎉 on a page that no longer has it.
+	eq(applyReactionLog(list(), log.get("net\n#go"))[0].reactions, [{ reaction: "🎉", nicks: ["bob"] }]);
+	log.delete("net\n#go"); // what the history_changed handler does
+	const page = list();
+	is(applyReactionLog(page, log.get("net\n#go")), page);
+});

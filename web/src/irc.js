@@ -129,8 +129,11 @@ export function applyReactionPush(list, d) {
 // Replaying is safe however old the entries are, because each push sets one
 // (message, nick, reaction) to present or absent and the log is an unbroken
 // run of the most recent ones: the last entry for a key is its true current
-// state. That holds only while no push was missed, so the log is emptied
-// whenever the connection is re-established.
+// state. That holds only while no change was missed, so the log is emptied
+// whenever the connection is re-established, and a buffer's log is dropped
+// when the server announces its history changed: reactions replayed from
+// history are stored without a push (a withdrawal among them would
+// otherwise be undone here by the older "add" still in the log).
 const MAX_REACTION_LOG = 64;
 const MAX_REACTION_LOG_BUFFERS = 64;
 export function rememberReaction(store, key, d) {
