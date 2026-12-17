@@ -77,6 +77,11 @@ export function WhoisCard({ whois: w, focused }) {
 						</div>
 					))}
 				</dl>
+				{/* Free-text reply lines (certificate fingerprint, "is identified
+				    for this nick", user modes): shown as the server worded them. */}
+				{(w.info || []).map((line, i) => (
+					<div class="whois-info" key={i}>{s(line)}</div>
+				))}
 			</div>
 		</div>
 	);

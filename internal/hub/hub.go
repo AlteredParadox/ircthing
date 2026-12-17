@@ -1289,11 +1289,15 @@ const maxBackfillPages = 10
 // servers also send them unsolicited at every registration.
 var serverInfoNumerics = map[string]bool{
 	"301": true, "305": true, "306": true, "307": true, // away status
-	"314": true, "369": true, // WHOWAS
+	// WHOWAS: 314 and its end 369, plus the detail lines it shares with
+	// WHOIS (server/signoff time, account, real host). Those reach here only
+	// when no WHOIS card is open for the nick — see accumulateWhois.
+	"314": true, "369": true, "312": true, "330": true, "338": true, "378": true,
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
 	"221": true,                                        // our user modes ("/mode <ournick>")
 	"324": true, "329": true, "367": true, "368": true, // MODE queries
+	"346": true, "347": true, "348": true, "349": true, // invite-exception / ban-exception lists
 	"341": true, // INVITE ack
 
 	// Account state: logged in/out, and the SASL result numerics, so a
@@ -1405,12 +1409,33 @@ func clampBatchRef(s string) string {
 // Returns true when it consumed the message — so whois numerics never
 // reach serverInfo. 301 (away) is folded in only while a whois for that
 // nick is in progress; a standalone away notice falls through to
-// serverInfo. Whois state is per connection (reset on registration in
-// Run).
+// serverInfo. A WHOWAS entry shares several of these numerics; between its
+// 314 and 369 they are left for serverInfo to show as reply lines. Whois
+// state is per connection (reset on registration in Run).
 func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData) bool {
 	m := ev.Msg
 	switch m.Command {
-	case "311", "312", "313", "317", "319", "330", "335", "338", "378", "379", "671":
+	case "314": // RPL_WHOWASUSER: a WHOWAS entry for this nick begins
+		// A WHOWAS entry is 314 "optionally followed by other numerics
+		// relevant to that user, such as RPL_WHOISACTUALLY and
+		// RPL_WHOISSERVER", and ends with 369 — never 318. Those shared
+		// numerics must not open a WHOIS card nothing will ever close: mark
+		// the nick so they are shown as plain reply lines instead.
+		if key := c.Fold(clampDetach(m.Param(1))); key != "" && whois[key] == nil {
+			sweepWhois(whois, ev.Time)
+			if len(whois) < maxOpenWhois {
+				whois[key] = &WhoisData{whowas: true, opened: ev.Time}
+			}
+		}
+		return false // 314 itself is a forwarded reply line
+	case "369": // RPL_ENDOFWHOWAS
+		key := c.Fold(clampServerInfo(m.Param(1)))
+		if w := whois[key]; w != nil && w.whowas {
+			delete(whois, key)
+		}
+		return false
+	case "311", "312", "313", "317", "319", "330", "335", "338", "378", "671",
+		"276", "320", "379": // + certificate fingerprint, "special" line, user modes
 		// Clamp+detach BEFORE folding: the fold's output becomes a retained
 		// map key, and the card's Nick keeps the wire spelling — neither may
 		// pin a hostile ~64 KiB parsed line for the card's life.
@@ -1420,24 +1445,31 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 		}
 		key := c.Fold(nick)
 		w := whois[key]
+		if w != nil && w.whowas {
+			if m.Command != "311" {
+				return false // part of the WHOWAS entry: a reply line, not a card
+			}
+			w = nil // a real WHOIS for the same nick takes over
+		}
 		if w == nil {
-			if len(whois) >= maxOpenWhois {
+			sweepWhois(whois, ev.Time)
+			if _, replacing := whois[key]; !replacing && len(whois) >= maxOpenWhois {
 				return true // consumed but not tracked: bound the map
 			}
-			w = &WhoisData{Nick: nick}
+			w = &WhoisData{Nick: nick, opened: ev.Time}
 			whois[key] = w
 		}
 		applyWhois(w, m) // detaches each field it sets — see the note there
 		return true
 	case "301": // away — part of a whois only if one is open
-		if w := whois[c.Fold(clampServerInfo(m.Param(1)))]; w != nil {
+		if w := whois[c.Fold(clampServerInfo(m.Param(1)))]; w != nil && !w.whowas {
 			w.Away = clampDetach(m.Trailing())
 			return true
 		}
 		return false
 	case "318": // end of /WHOIS: flush the card
 		key := c.Fold(clampServerInfo(m.Param(1))) // folded like the stored key
-		if w := whois[key]; w != nil {
+		if w := whois[key]; w != nil && !w.whowas {
 			delete(whois, key)
 			w.Network = ev.Network
 			clampWhois(w) // idempotent re-clamp before broadcast
@@ -1446,6 +1478,26 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 		return true
 	}
 	return false
+}
+
+// whoisTimeout is how long an unfinished WHOIS card (or WHOWAS marker) may
+// wait for its terminator. Modern IRC: "Clients SHOULD implement a hard
+// timeout to avoid waiting for a reply which won't come." Without one, 64
+// replies that never end (maxOpenWhois) would silently swallow every later
+// WHOIS until the next reconnect.
+const whoisTimeout = time.Minute
+
+// sweepWhois drops accumulations older than whoisTimeout. It runs when a
+// new one is about to open, which is the only time the bound matters.
+func sweepWhois(whois map[string]*WhoisData, now time.Time) {
+	if now.IsZero() {
+		return
+	}
+	for key, w := range whois {
+		if !w.opened.IsZero() && now.Sub(w.opened) > whoisTimeout {
+			delete(whois, key)
+		}
+	}
 }
 
 // clampDetach bounds s to maxServerInfoBytes AND copies it into a fresh
@@ -1471,7 +1523,13 @@ func clampWhois(w *WhoisData) {
 	w.Account = clampDetach(w.Account)
 	w.Actual = clampDetach(w.Actual)
 	w.Away = clampDetach(w.Away)
+	if len(w.Info) > maxWhoisInfo {
+		w.Info = w.Info[:maxWhoisInfo]
+	}
 }
+
+// maxWhoisInfo bounds the free-text lines kept on one card.
+const maxWhoisInfo = 8
 
 // applyWhois sets the field(s) one WHOIS numeric carries, bounding AND detaching
 // each server-controlled string as it stores it (clampDetach) so a resident card
@@ -1510,6 +1568,14 @@ func applyWhois(w *WhoisData, m *ircv4.Message) {
 		}
 	case "671": // is using a secure connection
 		w.Secure = true
+	case "276", "320", "379":
+		// Free-text lines with no structure to parse: 276 "has client
+		// certificate fingerprint …", 320 the server's "special" line
+		// ("is identified for this nick", "is a Tor user", …), 379 "is
+		// using modes +ix". Shown verbatim on the card.
+		if t := strings.TrimSpace(m.Trailing()); t != "" && len(w.Info) < maxWhoisInfo {
+			w.Info = append(w.Info, clampDetach(t))
+		}
 	}
 }
 

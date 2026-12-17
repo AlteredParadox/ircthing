@@ -1,0 +1,138 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package hub
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"ircthing/internal/irc"
+
+	ircv4 "gopkg.in/irc.v4"
+)
+
+func numericsHarness(t *testing.T) (*fakeConn, *Session, func(lines ...string)) {
+	t.Helper()
+	h := newTestHub(t)
+	conn := &fakeConn{ch: make(chan irc.Event, 32), name: "libera", nick: "AlteredParadox"}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	t.Cleanup(s.Close)
+	feed := func(lines ...string) {
+		for _, l := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(l), Time: time.Now()}
+		}
+	}
+	return conn, s, feed
+}
+
+// A WHOWAS entry is 314 followed by numerics it shares with WHOIS (312
+// server + signoff time, 330, 338, 378) and ends with 369, never 318. They
+// are reply lines — they must not open a WHOIS card that nothing closes,
+// which used to strand the card, shadow a later real WHOIS of that nick,
+// and after 64 of them swallow every WHOIS until reconnect.
+func TestWhowasRepliesAreNotAWhoisCard(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	feed(
+		":srv 314 AlteredParadox bob ~b old.host * :Bob",
+		":srv 312 AlteredParadox bob irc.example :Thu Dec 17 2026",
+		":srv 330 AlteredParadox bob bobacct :was logged in as",
+		":srv 369 AlteredParadox bob :End of WHOWAS",
+	)
+	want := []string{"bob ~b old.host * Bob", "bob irc.example Thu Dec 17 2026", "bob bobacct was logged in as", "bob End of WHOWAS"}
+	for _, w := range want {
+		if got := decode[ServerInfoData](t, recv(t, s, "server_info")).Text; got != w {
+			t.Fatalf("WHOWAS line = %q, want %q", got, w)
+		}
+	}
+
+	// A real WHOIS of the same nick afterwards builds a clean card: nothing
+	// left over from the WHOWAS, and its own 312 is a card field again.
+	feed(
+		":srv 311 AlteredParadox bob ~b new.host * :Bob",
+		":srv 312 AlteredParadox bob irc.example :Example server",
+		":srv 318 AlteredParadox bob :End of /WHOIS list",
+	)
+	card := decode[WhoisData](t, recv(t, s, "whois"))
+	if card.Host != "new.host" || card.Server != "irc.example" || card.Account != "" {
+		t.Fatalf("card after WHOWAS = %+v", card)
+	}
+	expectSilence(t, s)
+}
+
+// 276 (certificate fingerprint), 320 ("special") and 379 (user modes) are
+// part of the WHOIS reply and appear on the card instead of vanishing.
+func TestWhoisFreeTextLines(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	feed(
+		":srv 311 AlteredParadox bob ~b host * :Bob",
+		":srv 276 AlteredParadox bob :has client certificate fingerprint abc123",
+		":srv 320 AlteredParadox bob :is identified for this nick",
+		":srv 379 AlteredParadox bob :is using modes +ix",
+		":srv 318 AlteredParadox bob :End of /WHOIS list",
+	)
+	card := decode[WhoisData](t, recv(t, s, "whois"))
+	got := strings.Join(card.Info, " | ")
+	if got != "has client certificate fingerprint abc123 | is identified for this nick | is using modes +ix" {
+		t.Fatalf("card info = %q", got)
+	}
+}
+
+// An accumulation whose terminator never comes is dropped after
+// whoisTimeout, so withheld 318s cannot fill the 64-card bound for good.
+func TestWhoisAccumulationTimesOut(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{name: "libera", nick: "AlteredParadox"}
+	whois := make(map[string]*WhoisData)
+	at := func(ts time.Time, line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: ts}
+	}
+	start := time.Now()
+	h.accumulateWhois(conn, at(start, ":srv 311 AlteredParadox stuck u h * :never finishes"), whois)
+	h.accumulateWhois(conn, at(start, ":srv 314 AlteredParadox gone u h * :never finishes either"), whois)
+	if len(whois) != 2 {
+		t.Fatalf("open accumulations = %d, want 2", len(whois))
+	}
+	h.accumulateWhois(conn, at(start.Add(whoisTimeout+time.Second), ":srv 311 AlteredParadox fresh u h * :new"), whois)
+	if len(whois) != 1 || whois["fresh"] == nil {
+		t.Fatalf("after the timeout: %d accumulations, want only the fresh one", len(whois))
+	}
+}
+
+// Invite-exception and ban-exception list replies ("/mode #chan I", "e")
+// are shown like the ban list, whatever trailing parameters they carry
+// (346 gained optional <who> <set-ts> in Modern IRC, 2026-08).
+func TestExceptionListNumericsAreShown(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	cases := []struct{ line, want string }{
+		{":srv 346 AlteredParadox #go *!*@trusted op!u@h 1797500000", "#go *!*@trusted op!u@h 1797500000"},
+		{":srv 347 AlteredParadox #go :End of channel invite list", "#go End of channel invite list"},
+		{":srv 348 AlteredParadox #go *!*@exempt", "#go *!*@exempt"},
+		{":srv 349 AlteredParadox #go :End of channel exception list", "#go End of channel exception list"},
+	}
+	for _, c := range cases {
+		feed(c.line)
+		if got := decode[ServerInfoData](t, recv(t, s, "server_info")).Text; got != c.want {
+			t.Fatalf("%s: server_info = %q, want %q", c.line, got, c.want)
+		}
+	}
+}
