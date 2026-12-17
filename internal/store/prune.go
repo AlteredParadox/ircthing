@@ -217,6 +217,14 @@ func (s *Store) pruneOnce(ctx context.Context, now time.Time) (int64, error) {
 			return total, err
 		}
 	}
+	// Reactions hang off messages by msgid, not by a foreign key, so the
+	// ones whose parent was just pruned are swept here. Best-effort: an
+	// orphan is invisible (nothing to attach it to) and the next pass retries.
+	if total > 0 {
+		if err := s.pruneOrphanReactions(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("store: pruning orphaned reactions: %v", err)
+		}
+	}
 	// Return the freed pages to the OS (auto_vacuum is INCREMENTAL) in bounded
 	// steps, so the file shrinks under retention without a long lock-hold.
 	// Best-effort: a failure here is not worth failing the prune over.

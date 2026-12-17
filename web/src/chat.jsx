@@ -15,6 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { foldFor, reactedBy } from "./irc.js";
 import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
@@ -222,6 +223,39 @@ function RowBody({ r, color, sender, onNick, nicks, colorOf }) {
 	);
 }
 
+// Reactions (+draft/react): the chips under a message, per the mockup — the
+// reaction and how many gave it, highlighted when we are among them. A
+// click toggles our own.
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "😮", "😢", "👀", "✅"];
+
+// REACTIONS_PX is the height the chip row adds to a message row (5px gap +
+// one 22px line of chips; see .msg-reactions) — what the estimator adds for
+// an unmeasured row. A row whose chips wrap is corrected on measurement.
+export const REACTIONS_PX = 27;
+
+// actSlot positions a hover control n slots in from the row's right edge.
+const actSlot = (n) => ({ right: 12 + 26 * n + "px" });
+
+function Reactions({ ev, selfNick, onReact, fold }) {
+	return (
+		<div class="msg-reactions">
+			{ev.reactions.map((r) => {
+				const mine = reactedBy(r.nicks, selfNick, fold);
+				return (
+					<button
+						type="button" key={r.reaction} class={"react-chip" + (mine ? " mine" : "")}
+						title={r.nicks.join(", ")} disabled={!onReact}
+						onClick={() => onReact(ev.msgid, r.reaction, mine)}
+					>
+						<span class="react-emoji">{r.reaction}</span>
+						<span class="react-count">{r.nicks.length}</span>
+					</button>
+				);
+			})}
+		</div>
+	);
+}
+
 // REPLY_HEADER_PX is the fixed height of the reply header line (see
 // .msg-reply in the stylesheet). Fixed so the row-height estimator can add
 // it exactly for a row it has not measured.
@@ -275,16 +309,40 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 	// (an action already leads with "*"), and only when memberPrefixes is
 	// supplied (the nickPrefixes pref is on and the sender is on the roster).
 	const modePrefix = !isAction && ev.sender ? memberPrefixes?.get(ev.sender.toLowerCase()) || "" : "";
+	// Hover controls sit in slots from the right edge: delete (when
+	// allowed), then reply, then add-reaction.
+	// Neither on a +channel-context row: it was sent to us privately, and a
+	// reply or reaction from here would go to the whole channel it is shown
+	// in, naming the private message.
+	const canReply = !!(reply?.onReply && ev.msgid) && !r.private;
+	const canReact = !!(reply?.onReact && ev.msgid) && !r.private;
+	const replySlot = canRedact ? 1 : 0;
+	const [picking, setPicking] = useState(false);
 	return (
-		<div class={"msg-row" + (mention ? " mention" : "") + (focused ? " flash" : "")}>
+		<div class={"msg-row" + (mention ? " mention" : "") + (focused ? " flash" : "")} onMouseLeave={picking ? () => setPicking(false) : undefined}>
 			{r.reply && <ReplyHeader msgid={r.reply} reply={reply} colorOf={colorOf} />}
 			<span class="msg-time">{fmtTime(ev.time, timeFmt)}</span>
 			<RowNick sender={ev.sender} color={color} label={nickLabel} sep={sep} onNick={onNick} userhost={userhosts?.get(ev.sender?.toLowerCase())} prefix={modePrefix} />
 			<RowBody r={r} color={color} sender={ev.sender} onNick={onNick} nicks={nicks} colorOf={colorOf} />
-			{/* Not on a +channel-context row: it was sent to us privately, and a
-			    reply from here would go to the whole channel it is shown in. */}
-			{reply?.onReply && ev.msgid && !r.private && (
-				<button type="button" class={"msg-act" + (canRedact ? " second" : "")} title={`Reply to ${ev.sender}`} onClick={() => reply.onReply(ev)}>↩</button>
+			{ev.reactions?.length > 0 && <Reactions ev={ev} selfNick={selfNick} onReact={r.private ? null : reply?.onReact} fold={reply?.fold} />}
+			{canReply && (
+				<button type="button" class="msg-act" style={actSlot(replySlot)} title={`Reply to ${ev.sender}`} onClick={() => reply.onReply(ev)}>↩</button>
+			)}
+			{canReact && (
+				<button type="button" class="msg-act" style={actSlot(replySlot + (canReply ? 1 : 0))} title="Add reaction" aria-expanded={picking} onClick={() => setPicking(!picking)}>☺</button>
+			)}
+			{canReact && picking && (
+				<div class="react-pick" onKeyDown={(e) => e.key === "Escape" && setPicking(false)}>
+					{QUICK_REACTIONS.map((emoji) => (
+						<button
+							type="button" key={emoji} class="react-pick-btn" title={`React with ${emoji}`}
+							onClick={() => {
+								setPicking(false);
+								reply.onReact(ev.msgid, emoji, false);
+							}}
+						>{emoji}</button>
+					))}
+				</div>
 			)}
 			{canRedact && (
 				<button type="button" class="msg-redact" title={self ? "Delete message" : `Delete ${ev.sender}'s message (channel operator)`} onClick={() => onRedact(ev.msgid)}>⌫</button>
@@ -350,7 +408,8 @@ function makeEstimate(statusHost) {
 	return (ev, metrics) => {
 		if (ev.whois) return 200;
 		if (ev.collapse) return 28;
-		return estimateMsgHeight(displayText(ev, statusHost), metrics) + (hasReply(ev.raw) ? REPLY_HEADER_PX : 0);
+		return estimateMsgHeight(displayText(ev, statusHost), metrics) +
+			(hasReply(ev.raw) ? REPLY_HEADER_PX : 0) + (ev.reactions?.length ? REACTIONS_PX : 0);
 	};
 }
 
@@ -365,7 +424,7 @@ function composerPlaceholder(connected, buffer) {
 	return `Message ${buffer || ""}`;
 }
 
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump }) {
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump, onReact, casemapping }) {
 	// We hold status (halfop or above) in this channel, so the server may
 	// let us delete other people's messages too — see MsgRow.canRedact.
 	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
@@ -446,8 +505,13 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					taRef.current?.focus();
 				}
 				: null,
+			// (msgid, reaction, remove): add our reaction, or withdraw it.
+			onReact: canReply ? onReact : null,
+			// Nicks are compared as the network compares them (who gave a
+			// reaction: see reactedBy).
+			fold: foldFor(casemapping),
 		};
-	}, [list, canReply, buf?.key, onReplyJump, (ignoredNicks || []).join("\n")]);
+	}, [list, canReply, buf?.key, onReplyJump, onReact, (ignoredNicks || []).join("\n"), casemapping]);
 
 	// The composer's chip quotes the parent as it is NOW, not as it was when
 	// Reply was clicked: once the message has been deleted its text must not

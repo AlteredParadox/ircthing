@@ -89,6 +89,157 @@ export function tagValue(tags, names) {
 	return "";
 }
 
+// applyReactionPush folds one "reaction" push (nick added or removed a
+// reaction on the message with msgid) into a buffer's loaded message list,
+// returning a new list — or the same one when the message is not loaded or
+// nothing changes. Events are treated as immutable: the changed one is
+// replaced, so memoized per-event work (row text, height) stays valid for
+// every other row.
+export function applyReactionPush(list, d) {
+	const i = list.findIndex((e) => e.msgid && e.msgid === d.msgid);
+	if (i === -1) return list;
+	const cur = list[i].reactions || [];
+	const at = cur.findIndex((r) => r.reaction === d.reaction);
+	// WHO reacted is the nick under the NETWORK's casemapping (d.fold, see
+	// foldFor), not its spelling: after a case-only nick change "alice"
+	// withdraws what "Alice" gave, and giving it again does not count twice
+	// — while "Nick[" and "Nick{" stay two people on an ascii network. The
+	// spelling shown is the latest.
+	const foldNick = d.fold || foldFor("");
+	const who = foldNick(d.nick);
+	const has = at !== -1 && cur[at].nicks.some((n) => foldNick(n) === who);
+	let next;
+	if (d.removed) {
+		if (!has) return list;
+		const nicks = cur[at].nicks.filter((n) => foldNick(n) !== who);
+		next = nicks.length ? cur.map((r, j) => (j === at ? { ...r, nicks } : r)) : cur.filter((_, j) => j !== at);
+	} else if (at === -1) {
+		next = [...cur, { reaction: d.reaction, nicks: [d.nick] }];
+	} else if (has) {
+		if (cur[at].nicks.includes(d.nick)) return list;
+		const nicks = cur[at].nicks.map((n) => (foldNick(n) === who ? d.nick : n));
+		next = cur.map((r, j) => (j === at ? { ...r, nicks } : r));
+	} else {
+		next = cur.map((r, j) => (j === at ? { ...r, nicks: [...r.nicks, d.nick] } : r));
+	}
+	const out = list.slice();
+	out[i] = { ...list[i], reactions: next };
+	return out;
+}
+
+// reactedBy reports whether nick is among those who gave a reaction, by the
+// same identity rule as applyReactionPush — it decides whether a click on a
+// chip gives the reaction or withdraws it.
+export function reactedBy(nicks, nick, fold = foldFor("")) {
+	if (!nick) return false;
+	const who = fold(nick);
+	return (nicks || []).some((n) => fold(n) === who);
+}
+
+// foldFor returns the nick-folding function of a network's casemapping, as
+// the hub names it: "ascii" folds letters only; "rfc1459-strict" also
+// []\ to {}|; "rfc1459" (and anything unknown, the protocol's default)
+// also ~ to ^. Letters are folded as IRC does — A–Z only — not with
+// toLowerCase, which also folds what IRC treats as distinct ("É"/"é", and
+// the Turkish and Kelvin-sign cases of "i" and "k").
+export function foldFor(casemapping) {
+	const lower = (s) => String(s).replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+	if (casemapping === "ascii") return lower;
+	const strict = { "[": "{", "]": "}", "\\": "|" };
+	if (casemapping === "rfc1459-strict") return (s) => lower(s).replace(/[[\]\\]/g, (c) => strict[c]);
+	const loose = { ...strict, "~": "^" };
+	return (s) => lower(s).replace(/[[\]\\~]/g, (c) => loose[c]);
+}
+
+// Reaction pushes and history pages can cross. A page is a snapshot: a
+// reaction published after the snapshot was taken but before the page was
+// queued reaches us BEFORE the page — to be dropped (message not loaded
+// yet) or overwritten (incoming history rows win in mergeById).
+//
+// So while a history request for a buffer is in flight, the pushes that
+// arrive for it are captured, and replayed over the page when it lands:
+//
+//	const cap = captureReactions(store, key)   // before sending the request
+//	rememberReaction(store, key, push)         // on every "reaction" push
+//	releaseReactions(store, key, cap)          // when the request settles
+//	list = applyReactionLog(list, cap)         // over the page's rows
+//
+// Only pushes from the request's own lifetime are replayed. The snapshot is
+// taken after the request was sent, so it already reflects everything
+// earlier — and an older push must NOT be replayed over it: reactions
+// recovered through IRC history replay are stored without a push, so a
+// retained "add" could undo a withdrawal the fresh page correctly shows.
+// Replaying a captured push the snapshot already includes changes nothing
+// (each push sets one message/nick/reaction to present or absent).
+//
+// store is a Map<bufKey, Set<capture>>; a capture is an array, bounded —
+// one that overflowed is marked (capture.overflow) and must not be replayed.
+const MAX_REACTION_CAPTURE = 256;
+export function captureReactions(store, key) {
+	const cap = [];
+	let open = store.get(key);
+	if (!open) {
+		open = new Set();
+		store.set(key, open);
+	}
+	open.add(cap);
+	return cap;
+}
+
+export function rememberReaction(store, key, d) {
+	const open = store.get(key);
+	if (!open || !d?.msgid) return;
+	for (const cap of open) {
+		if (cap.length < MAX_REACTION_CAPTURE) {
+			cap.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed, fold: d.fold });
+		} else {
+			// A capture that missed a push is not a complete record, and
+			// replaying an incomplete one can undo a later change it never
+			// saw. Say so: the page is then fetched again instead.
+			cap.overflow = true;
+		}
+	}
+}
+
+export function releaseReactions(store, key, cap) {
+	const open = store.get(key);
+	if (!open) return;
+	open.delete(cap);
+	if (open.size === 0) store.delete(key);
+}
+
+export function applyReactionLog(list, cap) {
+	if (!cap || cap.overflow) return list;
+	for (const d of cap) list = applyReactionPush(list, d);
+	return list;
+}
+
+// trimNewest drops rows from the END of a list until it is within a byte
+// budget, and returns { list, bytes }. It is how a window paged back into
+// history is bounded: the rows being read are at the old end, so the newest
+// ones are what goes (they reload when the user pages forward). The first
+// row is always kept.
+export function trimNewest(list, bytes, maxBytes, bytesOf) {
+	let n = list.length;
+	while (n > 1 && bytes > maxBytes) {
+		n--;
+		bytes -= bytesOf(list[n]);
+	}
+	return n === list.length ? { list, bytes } : { list: list.slice(0, n), bytes };
+}
+
+// reactionBytes estimates what a message's reactions retain, for the
+// browser's per-buffer byte budget.
+export function reactionBytes(ev) {
+	if (!ev.reactions) return 0;
+	let t = 0;
+	for (const r of ev.reactions) {
+		t += r.reaction.length + 16;
+		for (const n of r.nicks) t += n.length + 8;
+	}
+	return t;
+}
+
 // hasReply is the cheap test the row-height estimator uses: does this raw
 // line carry a reply tag (and so render the one-line reply header)?
 export function hasReply(raw) {

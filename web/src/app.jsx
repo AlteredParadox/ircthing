@@ -16,7 +16,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
-import { applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
+import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
+import { applyReactionLog, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "./irc.js";
+import { foldFor, trimNewest } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";
@@ -56,7 +58,7 @@ const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 // hostile card ~4x and lets the byte budget be bypassed.
 function evBytes(ev) {
 	if (ev.whois) return 18 * 1024;
-	return (ev.raw ? ev.raw.length : 0) + (ev.text ? ev.text.length : 0) + 48;
+	return (ev.raw ? ev.raw.length : 0) + (ev.text ? ev.text.length : 0) + 48 + reactionBytes(ev);
 }
 function listBytes(list) {
 	let t = 0;
@@ -303,7 +305,7 @@ function mergeHistoryPage(m, key, page, tombstones) {
 	// in-flight load early; this guards the re-dispatch race belt-and-braces.)
 	if (cur?.loaded && cur.atTail === false) return m;
 	const pageMsgs = page.messages || [];
-	const merged = applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones);
+	const merged = applyReactionLog(applyTombstones(mergeById(cur?.list || [], pageMsgs), tombstones), page.reactionDeltas);
 	// Enforce the byte/count budget here too: prev.list (≤ budget) plus a fresh
 	// page can exceed MAX_BUFFER_BYTES, and although a live append re-trims, a
 	// quiet buffer would sit oversized until then. This is a tail load, so
@@ -500,6 +502,9 @@ export function App() {
 	// buffer recreated under the same name must still tombstone), and the
 	// rememberRedaction bounds (128 buffers x 400 ids) already cap growth.
 	const redactedIds = useRef(new Map());
+	// Reaction pushes captured while a history request for their buffer is
+	// in flight, to be replayed over its page (see captureReactions).
+	const reactionLog = useRef(new Map());
 	// Nicks we ran /whois on, keyed network+"\n"+lowercased-nick, so ONLY a
 	// client-initiated whois opens and selects a query buffer. An unsolicited
 	// server-pushed 311/318 must not spawn a buffer per nick or steal focus.
@@ -892,7 +897,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", casemapping: n.casemapping || "" };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -1363,6 +1368,36 @@ export function App() {
 			setMsgs((m) => applyRedaction(m, key, d));
 		});
 
+		// Someone (possibly us, via the echo) added or withdrew a reaction.
+		on("reaction", (raw) => {
+			// Who reacted is compared as THIS network compares nicks. The
+			// push says how (casemapping): the buffer-list snapshot that also
+			// carries it can lag a (re)connect, and a change applied with a
+			// guessed mapping could remove the wrong person for good.
+			const d = { ...raw, fold: foldFor(raw.casemapping ?? networksRef.current[raw.network]?.casemapping) };
+			const key = bufKey(d.network, d.buffer);
+			rememberReaction(reactionLog.current, key, d);
+			setMsgs((m) => {
+				const cur = m[key];
+				if (!cur) return m;
+				const list = applyReactionPush(cur.list, d);
+				if (list === cur.list) return m;
+				// Reactions count towards the buffer's byte budget. At the
+				// tail a change to them is enforced against it like an
+				// append (oldest rows go). In a window paged back into
+				// history the budget is enforced from the OTHER end, as
+				// paging back does: the rows being read are the old ones, so
+				// the newest go — they reload on the way forward.
+				const bytes = listBytes(list);
+				if (cur.atTail === false) {
+					const w = trimNewest(list, bytes, MAX_BUFFER_BYTES, evBytes);
+					return { ...m, [key]: { ...cur, list: w.list, bytes: w.bytes } };
+				}
+				const t = trimBuffer(list, bytes, cur.reachedTop);
+				return { ...m, [key]: { ...cur, list: t.list, bytes: t.bytes, reachedTop: t.reachedTop } };
+			});
+		});
+
 		on("typing", (d) => {
 			const key = bufKey(d.network, d.buffer);
 			setTypers((t) => updateTypingState(t, key, d, !!buffersRef.current[key]));
@@ -1550,8 +1585,7 @@ export function App() {
 		const key = activeKey;
 		const gen = historyGen.current[key] || 0;
 		loadingHistory.current.add(key);
-		sock.current
-			.request("get_history", { network: buf.network, buffer: buf.buffer, limit: PAGE })
+		historyRequest(sock.current, key, { network: buf.network, buffer: buf.buffer, limit: PAGE })
 			.then((page) => {
 				// A history_changed invalidated this buffer while the
 				// request was in flight — discard the pre-backfill page;
@@ -2127,7 +2161,7 @@ export function App() {
 		// A search hit is addressed by its (time, id); the parent of a reply
 		// only by its msgid (around_msgid) — its row id is learned from the page.
 		const byMsgid = ev.id === undefined;
-		s.request("get_history", {
+		historyRequest(s, key, {
 				network: ev.network, buffer: ev.buffer, limit: PAGE,
 				...(byMsgid ? { around_msgid: ev.msgid } : { around: { ts: ev.time, id: ev.id } }),
 			})
@@ -2139,7 +2173,7 @@ export function App() {
 					(historyGen.current[key] || 0) !== gen) return;
 				setBuffers((b) => (b[key] ? b : { ...b, [key]: makeBuffer(ev.network, ev.buffer) }));
 				setMsgs((m) => {
-					const list = applyTombstones(page.messages || [], redactedIds.current.get(key));
+					const list = applyReactionLog(applyTombstones(page.messages || [], redactedIds.current.get(key)), page.reactionDeltas);
 					return {
 						...m,
 						[key]: { list, bytes: listBytes(list), loaded: true, reachedTop: false, atTail: false },
@@ -2153,6 +2187,16 @@ export function App() {
 			.catch((e) => {
 				if (byMsgid && e.code === "unknown_msgid") setCmdError("the message this replies to is not in the stored history");
 			});
+	}
+
+	// reactTo adds our reaction to a message of the active buffer, or
+	// withdraws it. The change shows when the server (or, without
+	// echo-message, the hub) announces it — the same path as anyone else's.
+	function reactTo(msgid, reaction, remove) {
+		if (!activeBuf) return;
+		sock.current?.request("react", {
+			network: activeBuf.network, buffer: activeBuf.buffer, msgid, reaction, ...(remove ? { remove: true } : {}),
+		}).catch((e) => setCmdError(e.message || "reaction failed"));
 	}
 
 	// jumpToReply shows the message a reply answers: already loaded, it is
@@ -2181,8 +2225,7 @@ export function App() {
 		const key = activeKey;
 		const gen = historyGen.current[key] || 0;
 		const oldest = cur.list[0];
-		return sock.current
-			.request("get_history", {
+		return historyRequest(sock.current, key, {
 				network: buf.network, buffer: buf.buffer,
 				before: { ts: oldest.time, id: oldest.id }, limit: PAGE,
 			})
@@ -2196,7 +2239,7 @@ export function App() {
 					if ((historyGen.current[key] || 0) !== gen) return m;
 					const prev = m[key];
 					if (!prev) return m;
-					let list = applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key));
+					let list = applyReactionLog(applyTombstones(mergeById(prev.list, older), redactedIds.current.get(key)), page.reactionDeltas);
 					// Bound memory on the paging-back path too: keep the
 					// oldest (we are scrolled up), dropping the newest tail —
 					// it reloads on scroll-down / new events. Enforce BOTH the
@@ -2233,6 +2276,38 @@ export function App() {
 				if (page.upstream_pending) armOlderExpiry(key);
 			})
 			.catch(() => {});
+	}
+
+	// invalidateHistory drops a buffer's loaded messages and loads them again
+	// (what a history_changed push does).
+	function invalidateHistory(key) {
+		historyGen.current[key] = (historyGen.current[key] || 0) + 1;
+		failedHistory.current.delete(key);
+		setMsgs((m) => dropBufferMsgs(m, key));
+		setLoadTick((t) => t + 1);
+	}
+
+	// historyRequest sends a get_history for a buffer and captures the
+	// reaction pushes that arrive for it meanwhile; they ride on the page as
+	// page.reactionDeltas, to be replayed over its rows (see captureReactions).
+	function historyRequest(s, key, params) {
+		const cap = captureReactions(reactionLog.current, key);
+		const done = () => releaseReactions(reactionLog.current, key, cap);
+		return s.request("get_history", params).then(
+			(page) => {
+				done();
+				page.reactionDeltas = cap;
+				// More pushes arrived than a capture holds: what it has is not
+				// the whole story, so it is not replayed (applyReactionLog)
+				// and the buffer is loaded afresh once this page is in.
+				if (cap.overflow) setTimeout(() => invalidateHistory(key), 0);
+				return page;
+			},
+			(e) => {
+				done();
+				throw e;
+			},
+		);
 	}
 
 	// armOlderExpiry bounds how long a buffer shows "fetching older history":
@@ -2456,6 +2531,7 @@ export function App() {
 				{activeBuf ? (
 					<Chat
 						buf={activeBuf} msgs={msgs[activeKey]} selfNick={selfNick} theme={theme}
+						casemapping={networks[activeBuf?.network]?.casemapping}
 						nickColors={prefs.nickColors}
 						tailNav={tailNav}
 						connected={connected && netState === "registered"}
@@ -2477,6 +2553,7 @@ export function App() {
 						composerApi={composerApi}
 						onNick={(nick, x, y) => openUserMenu(activeBuf.network, nick, x, y)}
 						onReplyJump={jumpToReply}
+						onReact={reactTo}
 						isHighlight={(t) => highlightText(t, selfNick, rules, activeBuf.network)}
 						onRedact={(msgid) =>
 							sock.current?.request("redact", {

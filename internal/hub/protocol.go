@@ -64,6 +64,44 @@ type EventData struct {
 	// Private marks a message that was sent to us privately but is filed in
 	// a channel buffer (+channel-context).
 	Private bool `json:"private,omitempty"`
+	// Reactions on this message (history pages only; live changes arrive
+	// as "reaction" pushes).
+	Reactions []ReactionData `json:"reactions,omitempty"`
+}
+
+// ReactionData is one distinct reaction on a message and the nicks that
+// gave it, in the order they did.
+type ReactionData struct {
+	Reaction string   `json:"reaction"`
+	Nicks    []string `json:"nicks"`
+}
+
+// ReactReq adds or (Remove) withdraws our reaction to a message ("react";
+// +draft/react / +draft/unreact with +reply naming the message). Acked with
+// "ok"; the change itself arrives as a "reaction" push like anyone else's.
+type ReactReq struct {
+	Network  string `json:"network"`
+	Buffer   string `json:"buffer"`
+	MsgID    string `json:"msgid"`
+	Reaction string `json:"reaction"`
+	Remove   bool   `json:"remove,omitempty"`
+}
+
+// ReactionPush is the "reaction" push: Nick added (or Removed) Reaction on
+// the message with MsgID in a buffer.
+type ReactionPush struct {
+	Network  string `json:"network"`
+	Buffer   string `json:"buffer"`
+	MsgID    string `json:"msgid"`
+	Nick     string `json:"nick"`
+	Reaction string `json:"reaction"`
+	Removed  bool   `json:"removed,omitempty"`
+	// Casemapping is how the network compares nicks (see NetworkInfo). It
+	// rides on every push so that the browser applies THIS change with the
+	// right mapping even before — or between — buffer-list snapshots: a
+	// push folded with a guessed mapping can remove the wrong person, and
+	// nothing puts them back.
+	Casemapping string `json:"casemapping,omitempty"`
 }
 
 // MonitorEntry is one monitored nick and its last-known presence.
@@ -229,6 +267,10 @@ type NetworkInfo struct {
 	State     string `json:"state"`
 	Nick      string `json:"nick"`
 	ChanTypes string `json:"chantypes,omitempty"` // ISUPPORT CHANTYPES
+	// Casemapping is how this network compares nicks ("ascii", "rfc1459" or
+	// "rfc1459-strict"), for the browser's own comparisons — who gave a
+	// reaction, say. Empty means the rfc1459 default.
+	Casemapping string `json:"casemapping,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").
