@@ -74,6 +74,9 @@ type Conn interface {
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
 	IsChannel(target string) bool // per the network's ISUPPORT CHANTYPES
+	// ChanTypesKnown reports whether CHANTYPES has been advertised on this
+	// connection; until then IsChannel goes by the defaults.
+	ChanTypesKnown() bool
 	ChanTypes() string
 	// StatusPrefixes is the ISUPPORT STATUSMSG set (e.g. "~&@%+"): a
 	// PRIVMSG/NOTICE to "@#chan" targets ops of #chan. Empty when
@@ -1887,6 +1890,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		// Strictly older rows: nothing a client has loaded is invalidated,
 		// so this is announced as history_older, not history_changed.
 		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
+		h.announceStar(ev.Network, b) // a REDACT in the page may have scrubbed a lobby row
 		return
 	}
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
@@ -1922,9 +1926,15 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	// If a replayed event in this batch was rerouted to the server buffer (a
 	// correspondent's private NOTICE or its redaction), "*" changed too but the
 	// hint above named only b.target — invalidate "*" as well.
+	h.announceStar(ev.Network, b)
+}
+
+// announceStar invalidates clients' cached server buffer when a replayed
+// event of the batch was rerouted there (see histBatch.starTouched).
+func (h *Hub) announceStar(network string, b *histBatch) {
 	if b.starTouched {
 		h.broadcast(envelope("history_changed", 0, HistoryChangedData{
-			Network: ev.Network, Buffer: serverBufferTarget,
+			Network: network, Buffer: serverBufferTarget,
 		}))
 	}
 }
@@ -2333,11 +2343,31 @@ func (h *Hub) markPrivate(ev *EventData) {
 	if err != nil {
 		return
 	}
-	var namer channelNamer = defaultChannelNamer{}
-	if c := h.network(ev.Network); c != nil {
-		namer = c
+	// With the network's own channel types at hand the rule is exact.
+	if c := h.network(ev.Network); c != nil && c.ChanTypesKnown() {
+		ev.Private = privateInChannel(line, ev.Buffer, c)
+		return
 	}
-	ev.Private = privateInChannel(line, ev.Buffer, namer)
+	// Without them — no connection, or one whose ISUPPORT has not arrived
+	// yet after a reconnect — fail CLOSED. The default types would miss a
+	// private row filed in a "+" or "!" channel, and a row wrongly left
+	// unmarked offers a reply that goes to the whole channel. So besides
+	// the default rule, any tagged private line sitting in a buffer that is
+	// neither its wire target, nor its sender's query, nor the server
+	// buffer counts: it can only have got there by being relocated. (The
+	// price is a tagged CHANNEL message in a since-renamed channel being
+	// marked too, until the types are known again — a chip and two missing
+	// buttons.)
+	ev.Private = privateInChannel(line, ev.Buffer, defaultChannelNamer{}) || relocatedLine(line, ev.Buffer)
+}
+
+// relocatedLine reports whether a line is filed in a buffer it could not
+// have reached by ordinary routing (see markPrivate).
+func relocatedLine(line *ircv4.Message, buffer string) bool {
+	if clientTag(line, contextTagNames) == "" || isServerBuffer(buffer) || line.Prefix == nil {
+		return false
+	}
+	return !strings.EqualFold(buffer, line.Param(0)) && !strings.EqualFold(buffer, line.Prefix.Name)
 }
 
 // privateInChannel reports whether a stored line is a PRIVATE message filed

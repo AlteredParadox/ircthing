@@ -2263,6 +2263,15 @@ export function App() {
 			.catch(() => {});
 	}
 
+	// invalidateHistory drops a buffer's loaded messages and loads them again
+	// (what a history_changed push does).
+	function invalidateHistory(key) {
+		historyGen.current[key] = (historyGen.current[key] || 0) + 1;
+		failedHistory.current.delete(key);
+		setMsgs((m) => dropBufferMsgs(m, key));
+		setLoadTick((t) => t + 1);
+	}
+
 	// historyRequest sends a get_history for a buffer and captures the
 	// reaction pushes that arrive for it meanwhile; they ride on the page as
 	// page.reactionDeltas, to be replayed over its rows (see captureReactions).
@@ -2273,6 +2282,10 @@ export function App() {
 			(page) => {
 				done();
 				page.reactionDeltas = cap;
+				// More pushes arrived than a capture holds: what it has is not
+				// the whole story, so it is not replayed (applyReactionLog)
+				// and the buffer is loaded afresh once this page is in.
+				if (cap.overflow) setTimeout(() => invalidateHistory(key), 0);
 				return page;
 			},
 			(e) => {

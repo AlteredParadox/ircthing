@@ -481,6 +481,14 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ChanTypesKnown reports whether the server has advertised CHANTYPES on
+// this connection. Until it has, ChanTypes is only the default — after a
+// reconnect, for instance, before the new connection's ISUPPORT arrives.
+func (m *Manager) ChanTypesKnown() bool {
+	_, ok := m.isup.Raw("CHANTYPES")
+	return ok
+}
+
 // ClientTagAllowed reports whether the server relays the client-only tag
 // name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 func (m *Manager) ClientTagAllowed(name string) bool { return m.isup.ClientTagAllowed(name) }
