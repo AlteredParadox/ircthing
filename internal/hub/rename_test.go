@@ -566,7 +566,6 @@ func TestRenameDuringAnOpenHistoryBatch(t *testing.T) {
 	// A REDACT replayed in a batch requested before the rename is retargeted
 	// too — before it is applied, or it would miss the message it deletes.
 	// (The request is the follow-up page for #new asked for just above.)
-	time.Sleep(5 * time.Millisecond)
 	feed(":op!u@h RENAME #new #newer :again") // that request predates this rename
 	feed(
 		":srv BATCH +h2 chathistory #new",
@@ -592,7 +591,6 @@ func TestRenameDuringAnOpenHistoryBatch(t *testing.T) {
 
 	// The old name is free now and taken by a DIFFERENT channel. History
 	// requested for it after the rename is that channel's own.
-	time.Sleep(5 * time.Millisecond)
 	h.expectHistory("libera", "#old", histLatest) // asked after #old was renamed away
 	feed(
 		":srv BATCH +h3 chathistory #old",
@@ -617,5 +615,72 @@ func TestRenameDuringAnOpenHistoryBatch(t *testing.T) {
 				t.Fatalf("the reused name's history was mixed into %s", name)
 			}
 		}
+	}
+}
+
+// Delayed history follows the channel, not the spelling. History is asked
+// for #a; then a DIFFERENT channel, #b, is renamed to #c; then #a is renamed
+// to #b. The reply — still named #a — belongs to #b: the earlier rename was
+// of the name's previous holder and has nothing to do with it. Replayed
+// channel events in that batch (draft/event-playback) go with it too.
+func TestDelayedHistoryFollowsTheChannelThroughRenames(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox", pageSize: 50,
+		chans: map[string][]irc.Member{"#a": {{Nick: "AlteredParadox"}}, "#b": {{Nick: "AlteredParadox"}}, "#keep": {{Nick: "AlteredParadox"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	h.expectHistory("libera", "#a", histAfter)
+	h.expectHistory("libera", "#keep", histAfter) // a channel nobody renames
+	feed := func(lines ...string) {
+		for _, line := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+	}
+	feed(
+		":bob!u@h PRIVMSG #b :the other channel",
+		":op!u@h RENAME #b #c :first, the other channel moves",
+		":op!u@h RENAME #a #b :then ours takes its old name",
+		":srv BATCH +h1 chathistory #a",
+		"@batch=h1;msgid=ours;time=2026-07-15T00:00:01.000Z :bob!u@h PRIVMSG #a :from before",
+		"@batch=h1;msgid=topic;time=2026-07-15T00:00:02.000Z :bob!u@h TOPIC #a :an old topic",
+		":srv BATCH -h1",
+		":srv BATCH +h2 chathistory #keep",
+		"@batch=h2;msgid=kept;time=2026-07-15T00:00:03.000Z :bob!u@h PRIVMSG #keep :stays put",
+		":srv BATCH -h2",
+		":bob!u@h PRIVMSG #b :sentinel",
+	)
+	ids := func(buffer string) string {
+		msgs, err := h.store.Latest(ctx, "libera", buffer, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := ""
+		for _, m := range msgs {
+			out += m.Command + ":" + m.MsgID + ":" + m.Text + ","
+		}
+		return out
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(ids("#b"), "sentinel") && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	b := ids("#b")
+	if !strings.Contains(b, "PRIVMSG:ours:") || !strings.Contains(b, "TOPIC:topic:") {
+		t.Fatalf("#b holds %q, want the delayed message and the replayed TOPIC", b)
+	}
+	if c := ids("#c"); strings.Contains(c, ":ours:") || strings.Contains(c, ":topic:") {
+		t.Fatalf("#a's history followed the other channel's rename into #c: %q", c)
+	}
+	if _, exists, _ := h.store.FindBuffer(ctx, "libera", "#a", strings.ToLower); exists {
+		t.Fatal("the delayed batch recreated #a")
+	}
+	if k := ids("#keep"); !strings.Contains(k, ":kept:") || strings.Contains(b, ":kept:") {
+		t.Fatalf("history of a channel that was not renamed moved: #keep %q, #b %q", k, b)
 	}
 }

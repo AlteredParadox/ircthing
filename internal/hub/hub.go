@@ -196,10 +196,10 @@ type Hub struct {
 	motdWanted      map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
 	histSync        map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
 	renameRedirects map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
-	// renamedTo is, per network, folded old channel name -> current name,
-	// for history batches that were open when the rename arrived (see
-	// renamedTarget). Guarded by mu; cleared with renameRedirects.
-	renamedTo    map[string]map[string]renamedName
+	// renamed is, per network, the channel renames not yet applied to the
+	// connection's open history batches (see noteRenamed, retargetBatches).
+	// Guarded by mu; emptied on every message and with renameRedirects.
+	renamed      map[string][]renameMove
 	procs        map[string]*netProc // running network lifecycles
 	recoveryRows map[string]int64    // synthetic stopped label -> invalid DB rowid
 	sessions     map[*Session]struct{}
@@ -295,7 +295,7 @@ func newHub(st *store.Store) *Hub {
 		motdWanted:        make(map[string][]string),
 		histSync:          make(map[string]*histSync),
 		renameRedirects:   make(map[string]map[string]renameRedirect),
-		renamedTo:         make(map[string]map[string]renamedName),
+		renamed:           make(map[string][]renameMove),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -520,10 +520,6 @@ func (h *Hub) onState(ctx context.Context, c Conn, ev irc.Event, reg *regSync) {
 	}
 }
 
-// onMessage routes one server message: protocol-internal traffic is
-// consumed, ephemeral kinds are relayed, everything else persists (and,
-// when live rather than replayed, broadcasts). The only error is a
-// canceled context surfacing through a failed persist.
 // onServerFailure logs a FAIL and runs the follow-ups a few of them have:
 // a failed CHATHISTORY request is paired with the request it answers, and
 // "JOIN CHANNEL_RENAMED" is followed to the channel's new name.
@@ -612,7 +608,16 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 	return false
 }
 
+// onMessage routes one server message: protocol-internal traffic is
+// consumed, ephemeral kinds are relayed, everything else persists (and,
+// when live rather than replayed, broadcasts). The only error is a
+// canceled context surfacing through a failed persist.
 func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches map[string]*histBatch, backfillPages map[string]int, whois map[string]*WhoisData) error {
+	// Before anything is done with this message — opening a batch, filing a
+	// replayed line, applying a redaction or reaction it carries, closing a
+	// batch: the open history batches follow the renames the messages
+	// before it brought.
+	h.retargetBatches(ev.Network, c, histBatches)
 	if ev.Msg.Command == "BATCH" {
 		h.trackHistoryBatch(ctx, ev, c, histBatches, backfillPages)
 		return nil
@@ -641,12 +646,6 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		return nil
 	}
 	if replay {
-		if batch != nil {
-			// Before ANYTHING is done with a replayed line — filing it,
-			// applying a redaction or a reaction it carries: the channel
-			// this batch was requested for may have been renamed since.
-			batch.target = h.renamedTarget(ev.Network, c, batch.target, batch.asOf)
-		}
 		batch.noteReplayed(ev)
 	} else if h.liveControlConsumed(ctx, c, ev, whois) {
 		return nil
@@ -1089,6 +1088,18 @@ func persistBuffer(ev irc.Event, c Conn, replay bool, batch *histBatch, queryOpe
 		(ev.Msg.Command == "PRIVMSG" || ev.Msg.Command == "NOTICE") {
 		return replayTarget(ev.Msg, batch.target, c)
 	}
+	if replay && batch != nil && batch.target != batch.named {
+		// The batch's channel was renamed after its history was asked for.
+		// A replayed channel event (draft/event-playback) that still names
+		// the channel as the BATCH line did goes with the batch — filed by
+		// its own parameter it would recreate the buffer the rename moved.
+		switch ev.Msg.Command {
+		case "JOIN", "PART", "TOPIC", "KICK", "MODE":
+			if batch.named != "" && c.Fold(ev.Msg.Param(0)) == c.Fold(batch.named) && c.IsChannel(batch.target) {
+				return batch.target, true
+			}
+		}
+	}
 	return persistTarget(ev.Msg, c.Nick(), c.IsChannel, c.Fold, c.StatusPrefixes(), queryOpen)
 }
 
@@ -1471,10 +1482,11 @@ type histBatch struct {
 	// of one). The batch-close hint names only `target`, so "*" needs its own
 	// history_changed or the client's cached "*" list is never invalidated.
 	starTouched bool
-	// asOf is when the request this batch answers was sent (the batch's
-	// opening, for one nobody asked for). A rename AFTER that moment applies
-	// to the batch; an earlier one does not — see renamedTarget.
-	asOf time.Time
+	// named is the target on the BATCH line. It differs from target only
+	// when the channel was renamed after the history was asked for: target
+	// then follows the channel (noteRenamed, retargetBatches), while the
+	// server may go on using this name on the batch's lines.
+	named string
 	// touched lists the OTHER buffers a replayed event of this batch landed
 	// in (canonical names): a +channel-context message filed in its
 	// channel. Each needs its own history_changed at the close. Bounded by
@@ -1981,7 +1993,14 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 	switch {
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "chathistory":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
-			b.kind, b.asOf = h.claimHistoryAt(ev.Network, c.Fold(b.target))
+			// The reply names the channel as the request did. If the
+			// channel was renamed in between, the request knows.
+			var to string
+			b.kind, to = h.claimHistoryFor(ev.Network, c.Fold(b.target))
+			b.named = b.target
+			if to != "" {
+				b.target = to
+			}
 		}
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "draft/chathistory-targets":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
@@ -2023,7 +2042,6 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
-	b.target = h.renamedTarget(ev.Network, c, b.target, b.asOf) // renamed while the batch was open
 	h.announceTouched(ctx, ev.Network, c, b)
 	switch b.kind {
 	case histTargets:
