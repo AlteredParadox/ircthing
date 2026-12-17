@@ -758,7 +758,8 @@ export function groupMembers(members) {
 //     from an idle timer);
 //   - "done" once when the field is cleared or composing is abandoned —
 //     unless that falls inside the 3 seconds, in which case it is not sent
-//     (it is optional; the remote indicator expires by itself).
+//     (it is optional; the remote indicator expires by itself: 6 seconds
+//     after an "active", 30 after a "paused").
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
@@ -811,9 +812,13 @@ export class TypingSender {
 	// handlers MUST be throttled so that any typing notification is not sent
 	// within 3 seconds of another one for a given target", and done itself
 	// only "MAY be sent" — so inside the window it is simply not sent. The
-	// remote indicator then expires by itself (6s after an active). No
-	// timer: a deferred done could fire after the user had resumed typing,
-	// or after another sender for the same target had taken over.
+	// remote indicator then expires by itself: 6 seconds after an "active",
+	// but 30 after a "paused" — so a draft cleared within 3 seconds of its
+	// pause notification can show as paused remotely for up to half a
+	// minute. That is the accepted cost of having no timer: a deferred done
+	// could fire after the user had resumed typing, or after another sender
+	// for the same target had taken over, and clear an indicator that was
+	// true. A stale "paused" overstates; a wrong "done" hides real typing.
 	done() {
 		if (this.state === "none") return;
 		this.state = "none";
