@@ -177,3 +177,80 @@ func TestHistoryAroundMsgID(t *testing.T) {
 		t.Fatalf("unknown msgid: error code = %q", got.Code)
 	}
 }
+
+// A private message filed in a channel by +channel-context must still be
+// reachable by its redaction — a private REDACT, like the message — or the
+// deleted text stays readable in the channel. An ordinary channel message
+// is never redacted by a private REDACT that merely names its msgid.
+func TestChannelContextMessageCanBeRedacted(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}, {Nick: "alice"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	feed := func(line string) {
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+
+	feed("@msgid=ctx1;+channel-context=#go :bot!b@h NOTICE AlteredParadox :the secret answer")
+	if ev := decode[EventData](t, recv(t, s, "event")); ev.Buffer != "#go" {
+		t.Fatalf("context message filed in %q, want #go", ev.Buffer)
+	}
+	feed("@msgid=plain1 :alice!a@h PRIVMSG #go :an ordinary channel message")
+	recv(t, s, "event")
+
+	feed(":bot!b@h REDACT AlteredParadox ctx1 :oops")
+	red := decode[RedactData](t, recv(t, s, "redact"))
+	if red.Buffer != "#go" || red.MsgID != "ctx1" {
+		t.Fatalf("redact push = %+v, want it for #go", red)
+	}
+	msgs, err := h.store.Latest(ctx, "libera", "#go", 10)
+	if err != nil || len(msgs) != 2 || !msgs[0].Redacted || msgs[0].Raw != "" {
+		t.Fatalf("stored after the redaction: %+v (err %v), want the context message scrubbed", msgs, err)
+	}
+
+	// A private REDACT naming an ordinary message's msgid reaches nothing.
+	feed(":bot!b@h REDACT AlteredParadox plain1 :not mine to delete")
+	expectSilence(t, s)
+	if msgs, _ := h.store.Latest(ctx, "libera", "#go", 10); msgs[1].Redacted {
+		t.Fatal("a private REDACT scrubbed an ordinary channel message")
+	}
+}
+
+// Whether the tag is honoured depends on who is in the channel right now.
+// If the sender has left by the time history is replayed, the replayed
+// line must rejoin the copy stored when it arrived live — not be filed a
+// second time under the sender's query or the server buffer.
+func TestChannelContextReplayStaysWithTheLiveCopy(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	line := "@msgid=ctx1;time=2026-07-15T00:00:01.000Z;+channel-context=#go :bot!b@h NOTICE AlteredParadox :I'm helping."
+	ev := irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+
+	then := &fakeConn{name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}, {Nick: "alice"}}}}
+	if err := h.persistEvent(ctx, then, ev, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The bot has since left #go; the same line comes back in the history of
+	// our conversation with it.
+	now := &fakeConn{name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "alice"}}}}
+	if _, honoured := channelContext(ev.Msg, now); honoured {
+		t.Fatal("test setup: the tag should no longer be honoured by membership")
+	}
+	if err := h.persistEvent(ctx, now, ev, true, &histBatch{target: "bot"}); err != nil {
+		t.Fatal(err)
+	}
+	for buffer, want := range map[string]int{"#go": 1, "bot": 0, "*": 0} {
+		if msgs, _ := h.store.Latest(ctx, "libera", buffer, 10); len(msgs) != want {
+			t.Fatalf("%q holds %d rows after the replay, want %d", buffer, len(msgs), want)
+		}
+	}
+}
