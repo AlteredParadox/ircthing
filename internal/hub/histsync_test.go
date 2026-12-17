@@ -748,3 +748,115 @@ func TestFetchOlderRetrievalErrorIsRetryable(t *testing.T) {
 	recv(t, sh.s, "ok", "server_info")
 	sh.other(2, "second attempt goes out")
 }
+
+// A purge cutoff outlives the discovery watermark passing it: the watermark
+// only filters TARGETS entries, and when the correspondent writes again the
+// conversation must still be re-opened from the cutoff, not with LATEST.
+func TestPurgeCutoffOutlivesTheWatermark(t *testing.T) {
+	sh := newSyncHarness(t)
+	lastAt := time.Date(2026, 7, 15, 0, 0, 30, 0, time.UTC)
+	sh.seed("Frank", "f1", lastAt.UnixMilli())
+	purge := true
+	sh.s.Handle(sh.ctx, request(t, "close_buffer", 1, BufferRef{Network: "libera", Buffer: "Frank", Purge: &purge}))
+	recv(t, sh.s, "ok", "buffer_closed")
+	stamp := func(d time.Duration) string { return lastAt.Add(d).Format("2006-01-02T15:04:05.000Z") }
+
+	// Round one: frank is listed with nothing new; the watermark moves to
+	// (and past) his cutoff.
+	sh.register()
+	sh.other(1, "registration")
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS frank "+stamp(0),
+		":srv BATCH -t1",
+	)
+	want := strconv.FormatInt(lastAt.UnixMilli(), 10)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v == want {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if v, _ := sh.h.store.Setting(sh.ctx, purgedSettingKey("libera")); !strings.Contains(v, "frank") {
+		t.Fatalf("purge cutoffs = %q after the watermark passed frank's: the cutoff was dropped", v)
+	}
+
+	// Round two, later: frank has written. Still AFTER the cutoff, no LATEST.
+	sh.h.mu.Lock()
+	clear(sh.h.recentClose)
+	sh.h.mu.Unlock()
+	sh.conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting}
+	sh.register()
+	sh.other(2, "second registration")
+	sh.feed(
+		":srv BATCH +t2 draft/chathistory-targets",
+		"@batch=t2 :srv CHATHISTORY TARGETS frank "+stamp(time.Hour),
+		":srv BATCH -t2",
+	)
+	wantReq := fmt.Sprintf("frank@%d@", lastAt.UnixMilli())
+	deadline = time.Now().Add(5 * time.Second)
+	for !slices.Contains(sh.conn.histReqs(), wantReq) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := sh.conn.histReqs(); !slices.Contains(got, wantReq) {
+		t.Fatalf("AFTER requests = %v, want %q", got, wantReq)
+	}
+	sh.other(2, "no LATEST for the purged conversation")
+}
+
+// A FAIL names the subcommand it answers and is matched to a request of
+// that kind: with an unanswered BEFORE still queued, a failed AFTER must
+// not finish the BEFORE (and stay pending itself).
+func TestHistoryFailureIsMatchedBySubcommand(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.seed("#go", "old", 5000)
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 1, FetchOlderReq{Network: "libera", Buffer: "#go"}))
+	recv(t, sh.s, "ok")
+	sh.other(1, "fetch_older")
+	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+
+	sh.feed(":srv FAIL CHATHISTORY MESSAGE_ERROR AFTER #go :Messages could not be retrieved")
+	recv(t, sh.s, "server_info")
+	expectSilence(t, sh.s) // no history_older: the BEFORE is still waiting
+	if more, pending := sh.h.upstreamOlder("libera", "#go"); !more || !pending {
+		t.Fatalf("after a failed AFTER: more=%v pending=%v, want the BEFORE still in flight", more, pending)
+	}
+	// The BEFORE's own reply is then read as a BEFORE.
+	sh.feed(
+		":srv BATCH +b1 chathistory #go",
+		"@batch=b1;msgid=o1;time=1970-01-01T00:00:01.000Z :bob!u@h PRIVMSG #go :older",
+		":srv BATCH -b1",
+	)
+	if older := decode[HistoryOlderData](t, recv(t, sh.s, "history_older")); older.Count != 1 {
+		t.Fatalf("history_older = %+v", older)
+	}
+	// A failure for a kind nothing is waiting for changes nothing.
+	sh.feed(":srv FAIL CHATHISTORY MESSAGE_ERROR LATEST #go :Messages could not be retrieved")
+	recv(t, sh.s, "server_info")
+	expectSilence(t, sh.s)
+}
+
+// A REDACT replayed in an older-history page can scrub a row of the server
+// buffer; clients with the lobby loaded must be told, although the page
+// itself is announced as history_older for its own buffer only.
+func TestOlderHistoryPageInvalidatesTheLobby(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.seed("carol", "c9", 9000)
+	// A private NOTICE from carol sits in the server buffer.
+	if _, err := sh.h.store.Append(sh.ctx, "libera", serverBufferTarget, store.Message{
+		Time: time.UnixMilli(100), MsgID: "n1", Sender: "carol", Command: "NOTICE", Raw: ":carol!c@h NOTICE AlteredParadox :psst",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 1, FetchOlderReq{Network: "libera", Buffer: "carol"}))
+	recv(t, sh.s, "ok")
+	sh.feed(
+		":srv BATCH +b1 chathistory carol",
+		"@batch=b1;time=1970-01-01T00:00:01.000Z :carol!c@h REDACT AlteredParadox n1 :oops",
+		":srv BATCH -b1",
+	)
+	if got := decode[HistoryChangedData](t, recv(t, sh.s, "history_changed", "history_older")).Buffer; got != serverBufferTarget {
+		t.Fatalf("history_changed for %q, want the server buffer whose row an older page scrubbed", got)
+	}
+}
