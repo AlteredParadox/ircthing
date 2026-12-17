@@ -118,6 +118,11 @@ type Member struct {
 	// the server doesn't advertise them.
 	User string
 	Host string
+	// DisplayName and Avatar are the user's draft/metadata-2 "display-name"
+	// and "avatar" values, when the server has told us (metadata.go). They
+	// are kept once per user, not per membership, and filled in on read.
+	DisplayName string
+	Avatar      string
 }
 
 type channelState struct {
@@ -178,10 +183,11 @@ type roster struct {
 
 	mu    sync.Mutex
 	chans map[string]*channelState // folded channel -> state
+	meta  map[string]userMeta      // folded nick -> metadata we show (metadata.go)
 }
 
 func newRoster(isup *isupport) *roster {
-	return &roster{isup: isup, chans: make(map[string]*channelState)}
+	return &roster{isup: isup, chans: make(map[string]*channelState), meta: make(map[string]userMeta)}
 }
 
 // renameChannel moves a channel's state to its new name (draft/channel-rename,
@@ -206,6 +212,7 @@ func (r *roster) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.chans = make(map[string]*channelState)
+	r.meta = make(map[string]userMeta)
 }
 
 // channelsWith returns the (sorted) channels nick is currently in.
@@ -265,7 +272,7 @@ func (r *roster) channel(name string) (topic string, members []Member, ok bool) 
 	})
 	members = make([]Member, len(keyed))
 	for i := range keyed {
-		members[i] = keyed[i].m
+		members[i] = r.withMeta(keyed[i].fold, keyed[i].m)
 	}
 	return st.topic, members, true
 }
@@ -335,7 +342,7 @@ func (r *roster) channelPage(name string, limit int, after string) (topic string
 	sort.Strings(keys)
 	members = make([]Member, 0, len(keys))
 	for _, key := range keys {
-		members = append(members, st.members[key])
+		members = append(members, r.withMeta(key, st.members[key]))
 	}
 	return st.topic, members, eligible > len(members), true
 }
@@ -373,6 +380,8 @@ func (r *roster) handle(ourNick string, m *ircv4.Message) {
 		r.membersKick(m, ourNick)
 	case "QUIT":
 		r.memberQuit(sender)
+	case "METADATA", "761", "766": // draft/metadata-2: a key's value (metadataLine)
+		r.setMeta(m)
 	case "NICK":
 		r.rename(sender, m.Param(0))
 	case "CHGHOST": // chghost: ":nick!user@host CHGHOST <newuser> <newhost>"
@@ -441,6 +450,7 @@ func (r *roster) memberQuit(sender string) {
 		st.del(st.members, qk)
 		st.del(st.pending, qk)
 	}
+	delete(r.meta, qk)
 }
 
 // channelMode applies a channel MODE change to member status prefixes, if the
@@ -472,12 +482,17 @@ func (r *roster) setTopic(channel, topic string) {
 func (r *roster) memberLeft(channel, nick string, ours bool) {
 	if ours {
 		delete(r.chans, r.foldKey(channel))
+		// Whoever we only saw in that channel is out of sight now.
+		for k := range r.meta {
+			r.dropMetaIfGone(k)
+		}
 		return
 	}
 	if st := r.chans[r.foldKey(channel)]; st != nil {
 		fk := r.foldKey(nick)
 		st.del(st.members, fk)
 		st.del(st.pending, fk)
+		r.dropMetaIfGone(fk)
 	}
 }
 
@@ -678,6 +693,13 @@ func (r *roster) rename(from, to string) {
 	for _, st := range r.chans {
 		rekey(st, st.members)
 		rekey(st, st.pending) // keep an in-flight NAMES snapshot consistent
+	}
+	// The user's metadata follows them to the new nick.
+	if meta, ok := r.meta[fromKey]; ok && fromKey != toKey {
+		delete(r.meta, fromKey)
+		if r.visibleLocked(toKey) {
+			r.meta[toKey] = meta
+		}
 	}
 }
 

@@ -578,3 +578,56 @@ func TestAccountRegistration(t *testing.T) {
 	})
 	s2.waitRegistered()
 }
+
+// TestMetadataDisplayNameAndAvatar: someone we share a channel with sets a
+// display name and an avatar (draft/metadata-2, which Ergo offers); both
+// must reach the member list — values set before we could see them (sent
+// when they join) and changes afterwards — and clearing one removes it.
+func TestMetadataDisplayNameAndAvatar(t *testing.T) {
+	addr := startErgo(t)
+	st, h := newStoreAndHub(t)
+	s := startStack(t, st, h, irc.Config{
+		Name: "ergo", Addr: addr, Nick: "webuser", Channels: []string{"#meta"},
+	})
+	s.waitRegistered()
+	s.waitJoined("webuser", "#meta")
+
+	pal := dialRaw(t, addr, "pal")
+	pal.send("CAP REQ :draft/metadata-2")
+	pal.waitFor(func(m *ircv4.Message) bool { return m.Command == "CAP" && m.Param(1) == "ACK" })
+	pal.send("METADATA * SET display-name :Pal the Friendly")
+	pal.waitFor(func(m *ircv4.Message) bool { return m.Command == "761" && m.Param(2) == "display-name" })
+	pal.send("JOIN #meta")
+	pal.waitFor(func(m *ircv4.Message) bool { return m.Command == "JOIN" })
+
+	member := func() hub.MemberData {
+		for _, m := range s.channelRoster("ergo", "#meta") {
+			if m.Nick == "pal" {
+				return m
+			}
+		}
+		return hub.MemberData{}
+	}
+	expect := func(what string, ok func(hub.MemberData) bool) {
+		t.Helper()
+		deadline := time.Now().Add(testTimeout)
+		for {
+			m := member()
+			if ok(m) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: pal in the roster is %+v", what, m)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	expect("display name set before joining", func(m hub.MemberData) bool { return m.DisplayName == "Pal the Friendly" })
+
+	pal.send("METADATA * SET avatar :https://example.org/avatars/pal-{size}.png")
+	expect("avatar set while we watch", func(m hub.MemberData) bool {
+		return strings.HasPrefix(m.Avatar, "https://example.org/avatars/pal-") && !strings.Contains(m.Avatar, "{size}")
+	})
+	pal.send("METADATA * SET display-name")
+	expect("display name cleared", func(m hub.MemberData) bool { return m.Nick == "pal" && m.DisplayName == "" && m.Avatar != "" })
+}

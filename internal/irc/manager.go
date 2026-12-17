@@ -163,9 +163,16 @@ type Manager struct {
 	// reconnect cannot stamp its request into the fresh connection's map.
 	namesMu sync.Mutex
 	// away is our own away status on the current connection (preaway.go).
-	away     awayTracker
-	namesReq map[string]bool
-	namesGen uint64
+	away awayTracker
+	// metaSyncs are postponed METADATA SYNC requests (metadata.go); owned by
+	// the connection goroutine, reset per connection.
+	metaSyncs map[string]*metaSync
+	// metaJoinTokens/metaJoinAt are the budget for syncing the metadata of
+	// users who join (see joinSync); connection goroutine only.
+	metaJoinTokens int
+	metaJoinAt     time.Time
+	namesReq       map[string]bool
+	namesGen       uint64
 
 	// whoxDone tracks channels already WHOX-queried this connection (see
 	// maybeWHOX). Only the read loop touches it.
@@ -1814,6 +1821,12 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	// Attendance may have changed while we were registering, or the pre-
 	// registration AWAY was not possible (draft/pre-away).
 	m.SyncPresence()
+	if m.CapEnabled(metadataCap) {
+		// Subscriptions start empty: ask for the keys we show.
+		if err := lc.send([]*ircv4.Message{metadataSubscribe()}); err != nil {
+			return err
+		}
+	}
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -1864,6 +1877,8 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 	hs := newHandshake(&m.cfg)
 	hs.secure = lc.secure
 	m.resetAway()
+	m.metaSyncs = make(map[string]*metaSync)
+	m.metaJoinTokens, m.metaJoinAt = 0, time.Time{}
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err
 	}
@@ -1969,6 +1984,15 @@ func (m *Manager) processLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		var err error
 		if affected, err = m.onLiveLine(in, lc.send); err != nil {
 			return err
+		}
+		// Someone joined a channel we are in: ask for the metadata they
+		// already have (draft/metadata-2; see joinSync).
+		if in.Command == "JOIN" && in.Prefix != nil && !m.isup.FoldEqual(in.Prefix.Name, m.Nick()) {
+			if req := m.joinSync(in.Prefix.Name, in.Param(0), time.Now()); req != nil {
+				if err := lc.send([]*ircv4.Message{req}); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	m.emit(ctx, Event{Kind: EventMessage, Msg: in, Affected: affected})
@@ -2083,6 +2107,16 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
 			return err
+		}
+	}
+	if in.Command == "774" { // RPL_METADATASYNCLATER
+		m.noteSyncLater(in, time.Now())
+	}
+	if len(m.metaSyncs) > 0 {
+		if out := m.dueMetadataSyncs(time.Now()); len(out) > 0 {
+			if err := lc.send(out); err != nil {
+				return err
+			}
 		}
 	}
 	if m.reauthDeferred {

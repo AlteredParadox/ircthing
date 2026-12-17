@@ -45,6 +45,13 @@ scrollback runs in ~32 MB of RSS.
   given or withdrawn). CTCP
   VERSION/PING/TIME/CLIENTINFO are answered;
   DCC is deliberately out of scope.
+- **Display names and avatars**: on networks offering
+  `draft/metadata-2`, the member list shows the display name people
+  have set next to their nick, and their avatar. Read-only for now —
+  setting your own is not built yet. Avatars are remote images, so they
+  follow the link-previews switch: fetched by the server through the
+  network's proxy, never by the browser, and not at all while previews
+  are off.
 - **Account registration**: on networks offering
   `draft/account-registration`, the network form has "Register one…"
   next to the SASL fields: it creates a services account from a small

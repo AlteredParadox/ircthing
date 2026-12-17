@@ -1,0 +1,238 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package irc
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	ircv4 "gopkg.in/irc.v4"
+)
+
+func metaOf(t *testing.T, r *roster, channel, nick string) (display, avatar string) {
+	t.Helper()
+	_, ms, ok := r.channel(channel)
+	if !ok {
+		t.Fatalf("channel %s not tracked", channel)
+	}
+	for _, m := range ms {
+		if m.Nick == nick {
+			return m.DisplayName, m.Avatar
+		}
+	}
+	t.Fatalf("%s is not in %s", nick, channel)
+	return "", ""
+}
+
+// METADATA for the two keys we show lands on the member, once per user and
+// visible in every channel we share; other keys, channel targets and people
+// we cannot see are ignored; an empty value unsets.
+func TestRosterMetadata(t *testing.T) {
+	r := testRoster()
+	feed(t, r,
+		joinGo,
+		":srv 353 AlteredParadox = #go :@alice bob AlteredParadox",
+		":srv 366 AlteredParadox #go :end",
+		":AlteredParadox!u@h JOIN #rust",
+		":srv 353 AlteredParadox = #rust :alice AlteredParadox",
+		":srv 366 AlteredParadox #rust :end",
+		":srv METADATA Alice display-name * :Alice Liddell",
+		":srv METADATA alice avatar * :https://example.org/a/{size}.png",
+		":srv METADATA alice pronouns * :she/her",                // not a key we show
+		":srv METADATA #go display-name * :The Go Channel",       // a channel target
+		":srv METADATA stranger display-name * :Nobody We Know",  // shares no channel with us
+		":srv METADATA bob display-name * :\x0304Red\x03 Bob",    // formatting: refused
+		":srv METADATA bob avatar * :"+strings.Repeat("x", 2000), // over-long: refused
+	)
+	for _, ch := range []string{"#go", "#rust"} {
+		if d, a := metaOf(t, r, ch, "alice"); d != "Alice Liddell" || a != "https://example.org/a/{size}.png" {
+			t.Fatalf("alice in %s: display %q avatar %q", ch, d, a)
+		}
+	}
+	if d, a := metaOf(t, r, "#go", "bob"); d != "" || a != "" {
+		t.Fatalf("bob: display %q avatar %q, want neither", d, a)
+	}
+	if len(r.meta) != 1 {
+		t.Fatalf("%d metadata entries kept, want only alice's: %v", len(r.meta), r.meta)
+	}
+
+	// Paging reads the same values.
+	_, page, _, _ := r.channelPage("#go", 10, "")
+	found := false
+	for _, m := range page {
+		found = found || (m.Nick == "alice" && m.DisplayName == "Alice Liddell")
+	}
+	if !found {
+		t.Fatalf("channelPage lacks alice's display name: %+v", page)
+	}
+
+	// It follows a nick change, survives leaving one of two shared channels,
+	// and goes when the last shared channel does.
+	feed(t, r, ":alice!a@h NICK alice2")
+	if d, _ := metaOf(t, r, "#go", "alice2"); d != "Alice Liddell" {
+		t.Fatalf("after NICK: display %q", d)
+	}
+	feed(t, r, ":alice2!a@h PART #rust")
+	if d, _ := metaOf(t, r, "#go", "alice2"); d != "Alice Liddell" {
+		t.Fatalf("after leaving one shared channel: display %q", d)
+	}
+	feed(t, r, ":srv METADATA alice2 display-name * :", ":srv METADATA alice2 avatar *")
+	if d, a := metaOf(t, r, "#go", "alice2"); d != "" || a != "" || len(r.meta) != 0 {
+		t.Fatalf("after unsetting both: display %q avatar %q entries %d", d, a, len(r.meta))
+	}
+	feed(t, r, ":srv METADATA bob display-name * :Bob", ":bob!b@h QUIT :bye")
+	if len(r.meta) != 0 {
+		t.Fatalf("a user who quit still has metadata: %v", r.meta)
+	}
+	feed(t, r, ":srv METADATA alice2 display-name * :Alice", ":AlteredParadox!u@h PART #go")
+	if len(r.meta) != 0 {
+		t.Fatalf("metadata kept for someone we no longer share a channel with: %v", r.meta)
+	}
+}
+
+// 774 RPL_METADATASYNCLATER: the sync is asked for after the stated delay,
+// once per notice, and not forever if the server keeps putting us off.
+func TestMetadataSyncLater(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	now := time.Unix(1000, 0)
+	later := func(line string) { m.noteSyncLater(ircv4.MustParseMessage(line), now) }
+	due := func(after time.Duration) string { return wireOf(m.dueMetadataSyncs(now.Add(after))) }
+
+	later(":srv 774 AlteredParadox #bigchan 4")
+	if got := due(3 * time.Second); got != "" {
+		t.Fatalf("asked before the delay: %q", got)
+	}
+	if got := due(4 * time.Second); got != "METADATA #bigchan SYNC" {
+		t.Fatalf("after the delay: %q", got)
+	}
+	if got := due(time.Minute); got != "" {
+		t.Fatalf("asked twice for one notice: %q", got)
+	}
+	// No delay given: a second. A huge one is capped.
+	later(":srv 774 AlteredParadox #other")
+	if got := due(time.Second); got != "METADATA #other SYNC" {
+		t.Fatalf("without RetryAfter: %q", got)
+	}
+	later(":srv 774 AlteredParadox #slow 99999999")
+	if got := due(maxMetaSyncDelay); got != "METADATA #slow SYNC" {
+		t.Fatalf("capped delay: %q", got)
+	}
+	// A server that answers every SYNC with another 774 is asked a bounded
+	// number of times.
+	asked := 1
+	for i := 0; i < 20; i++ {
+		later(":srv 774 AlteredParadox #bigchan 1")
+		if due(time.Second) != "" {
+			asked++
+		}
+	}
+	if asked != metaSyncAttempts {
+		t.Fatalf("asked %d times, want %d", asked, metaSyncAttempts)
+	}
+}
+
+// The numerics carry a key's value just as the METADATA message does: the
+// published draft notifies with the message, servers on the next revision
+// (Ergo 2.19) with 761/766.
+func TestRosterMetadataFromNumerics(t *testing.T) {
+	r := testRoster()
+	feed(t, r,
+		joinGo,
+		":srv 353 AlteredParadox = #go :alice AlteredParadox",
+		":srv 366 AlteredParadox #go :end",
+		":srv 761 * alice display-name * :Alice Liddell",
+		":srv 761 AlteredParadox alice avatar * :https://example.org/a.png",
+		":srv 761 * alice",                   // malformed: ignored
+		":srv 766 * alice pronouns :not set", // a key we do not keep
+	)
+	if d, a := metaOf(t, r, "#go", "alice"); d != "Alice Liddell" || a != "https://example.org/a.png" {
+		t.Fatalf("from 761: display %q avatar %q", d, a)
+	}
+	feed(t, r, ":srv 766 * alice display-name :Key deleted")
+	if d, a := metaOf(t, r, "#go", "alice"); d != "" || a == "" {
+		t.Fatalf("after 766: display %q avatar %q, want the display name gone and the avatar kept", d, a)
+	}
+	for line, want := range map[string]bool{
+		":srv METADATA alice avatar * :x":      true,
+		":srv 761 * alice display-name * :x":   true,
+		":srv 766 * alice avatar :Key deleted": true,
+		":srv 761 * alice pronouns * :x":       false,
+		":srv 762 * alice avatar":              false,
+		":srv METADATA alice":                  false,
+	} {
+		if got := MetadataShown(ircv4.MustParseMessage(line)); got != want {
+			t.Errorf("MetadataShown(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// A newcomer's existing metadata is asked for, within a budget; a flood of
+// joins falls back to one sync of the channel.
+func TestMetadataJoinSyncBudget(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.metaSyncs = make(map[string]*metaSync)
+	now := time.Unix(1000, 0)
+	if m.joinSync("pal", "#go", now) != nil {
+		t.Fatal("a sync was requested without the capability")
+	}
+	m.caps.Store(map[string]bool{metadataCap: true})
+	if got := m.joinSync("pal", "#go", now); got == nil || got.String() != "METADATA pal SYNC" {
+		t.Fatalf("first join: %v", got)
+	}
+	asked := 1
+	for i := 0; i < 200; i++ {
+		if m.joinSync("n"+string(rune('a'+i%26)), "#go", now) != nil {
+			asked++
+		}
+	}
+	if asked != metaJoinBurst {
+		t.Fatalf("%d per-user syncs in a join flood, want the budget of %d", asked, metaJoinBurst)
+	}
+	if got := wireOf(m.dueMetadataSyncs(now.Add(metaChannelDelay))); got != "METADATA #go SYNC" {
+		t.Fatalf("after the flood: %q, want one sync of the channel", got)
+	}
+	// The budget refills with time.
+	if m.joinSync("late", "#go", now.Add(3*metaJoinRefill)) == nil {
+		t.Fatal("no per-user sync after the budget had time to refill")
+	}
+}
+
+func TestCleanDisplayName(t *testing.T) {
+	for in, want := range map[string]string{
+		"  Alice Liddell ":        "Alice Liddell",
+		"Zoë 🦊":                   "Zoë 🦊",
+		"":                        "",
+		"line\nbreak":             "",
+		"\x02bold\x02":            "",
+		"evil\u202egnp.exe":       "", // right-to-left override
+		strings.Repeat("x", 129):  "",
+		string([]byte{0xff, 'a'}): "",
+		strings.Repeat("y", 128):  strings.Repeat("y", 128),
+	} {
+		if got := cleanDisplayName(in); got != want {
+			t.Errorf("cleanDisplayName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

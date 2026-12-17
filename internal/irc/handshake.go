@@ -43,6 +43,8 @@ var wantedCaps = []string{
 	// network form's "Register account" dialog (hub/accountreg.go).
 	"draft/account-registration",
 	"draft/chathistory",
+	// draft/metadata-2, read side: display names and avatars (metadata.go).
+	"draft/metadata-2",
 	"draft/multiline",
 	"draft/event-playback",
 	"draft/message-redaction",

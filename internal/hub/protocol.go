@@ -375,6 +375,11 @@ type MemberData struct {
 	Bot     bool   `json:"bot,omitempty"`     // bot mode (ISUPPORT BOT letter in WHOX flags)
 	User    string `json:"user,omitempty"`    // ident, from userhost-in-names / JOIN / CHGHOST
 	Host    string `json:"host,omitempty"`    // hostname, same sources
+	// DisplayName and Avatar come from draft/metadata-2. Avatar is an image
+	// URL ({size} filled in); the browser never fetches it directly — it
+	// goes through the thumbnail proxy like any other remote image.
+	DisplayName string `json:"display_name,omitempty"`
+	Avatar      string `json:"avatar,omitempty"`
 }
 
 // ChannelData answers "get_channel": topic and membership as currently
