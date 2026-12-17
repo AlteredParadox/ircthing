@@ -809,7 +809,10 @@ func (h *Hub) adoptReplayedOwn(ctx context.Context, c Conn, ev irc.Event, target
 	sender := ev.Msg.Prefix.Name
 	own := store.OwnMsg{
 		Network: ev.Network, Target: target, Sender: sender,
-		Text: searchText(ev.Msg), MsgID: mid, SinceMs: since,
+		// The text as STORED: what was said to services is kept as a
+		// placeholder (services.go), by our own send and by this replay
+		// alike, and the match below is exact.
+		Text: searchText(scrubServices(ev.Msg)), MsgID: mid, SinceMs: since,
 	}
 	if _, aerr := h.store.AdoptOwnMsgID(ctx, own, c.Fold); aerr != nil {
 		h.errLog.adopt.printf("irc[%s]: own-message dedup for %q: %v", ev.Network, target, aerr)
