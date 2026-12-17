@@ -534,3 +534,47 @@ func TestPreAway(t *testing.T) {
 	}
 	expect(true, "the last browser left")
 }
+
+// TestAccountRegistration: the "Register account" dialog's requests against
+// a real server (draft/account-registration, which Ergo offers). The account
+// registered with REGISTER must then be good for a SASL login — which is
+// what the dialog fills into the network form.
+func TestAccountRegistration(t *testing.T) {
+	addr := startErgo(t)
+	st, h := newStoreAndHub(t)
+	s := startStack(t, st, h, irc.Config{Name: "ergo", Addr: addr, Nick: "newcomer"})
+	s.waitRegistered()
+
+	s.sess.Handle(context.Background(), envelope(t, "register_account", 1, hub.RegisterAccountReq{
+		Network: "ergo", Password: "sekrit-pw-2",
+	}))
+	got := s.waitEnvelope("account_registration", func(d json.RawMessage) bool { return true })
+	var res hub.AccountRegistrationData
+	if err := json.Unmarshal(got.Data, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Step != "register" || res.Result != "success" || !strings.EqualFold(res.Account, "newcomer") {
+		t.Fatalf("registration answer = %+v, want success for newcomer", res)
+	}
+
+	// A second registration of the same account is refused, and says so.
+	s.sess.Handle(context.Background(), envelope(t, "register_account", 2, hub.RegisterAccountReq{
+		Network: "ergo", Password: "another-pw",
+	}))
+	got = s.waitEnvelope("account_registration", func(d json.RawMessage) bool { return true })
+	if err := json.Unmarshal(got.Data, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Result != "failed" || res.Code == "" {
+		t.Fatalf("second registration answer = %+v, want a failure with a code", res)
+	}
+	s.stop()
+
+	// The credentials work for SASL on a fresh connection.
+	st2, h2 := newStoreAndHub(t)
+	s2 := startStack(t, st2, h2, irc.Config{
+		Name: "ergo", Addr: addr, Nick: "newcomer",
+		SASL: &irc.SASLConfig{Login: res.Account, Password: "sekrit-pw-2"},
+	})
+	s2.waitRegistered()
+}

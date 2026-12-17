@@ -39,6 +39,9 @@ var wantedCaps = []string{
 	"batch",
 	"cap-notify",
 	"chghost",
+	// draft/account-registration: REGISTER / VERIFY, driven from the
+	// network form's "Register account" dialog (hub/accountreg.go).
+	"draft/account-registration",
 	"draft/chathistory",
 	"draft/multiline",
 	"draft/event-playback",

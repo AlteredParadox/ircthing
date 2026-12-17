@@ -304,6 +304,10 @@ func (s *Session) Handle(ctx context.Context, env Envelope) {
 		s.handleGetHistory(ctx, env)
 	case "fetch_older":
 		s.handleFetchOlder(ctx, env)
+	case "register_account":
+		s.handleRegisterAccount(ctx, env)
+	case "verify_account":
+		s.handleVerifyAccount(ctx, env)
 	case "react":
 		s.handleReact(ctx, env)
 	case "search":
@@ -1150,6 +1154,9 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 			info.ChanTypes = c.ChanTypes()
 			info.AccountExtban = clampServerInfo(c.AccountExtban())
 			info.Icon = networkIcon(c.ISupport("draft/ICON"))
+			if h.states[name] == irc.StateRegistered.String() {
+				info.Registration = registrationInfo(c)
+			}
 		}
 		encoded, _ := json.Marshal(info)
 		extra := len(encoded)

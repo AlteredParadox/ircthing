@@ -787,6 +787,7 @@ func (f *fakeConn) InChannel(string, string) (member, known, joined bool) {
 func (f *fakeConn) SyncPresence() {}
 
 func (f *fakeConn) CapEnabled(string) bool       { return false }
+func (f *fakeConn) CapValue(string) string       { return "" }
 func (f *fakeConn) ClientTagAllowed(string) bool { return true }
 
 func (f *fakeConn) IsChannel(t string) bool {

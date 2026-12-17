@@ -1,0 +1,51 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+// The logic of the "Register account" dialog (register.jsx), kept free of
+// markup so it can be tested: draft/account-registration,
+// https://ircv3.net/specs/extensions/account-registration.
+
+// registrationProblem says why a registration form cannot be sent yet, or
+// "" when it can. info is the network's draft/account-registration offer
+// ({ custom_name, email_required, min_password, max_password }); password
+// limits are in BYTES, as the capability states them.
+export function registrationProblem(info, { account, email, password }) {
+	const bytes = new TextEncoder().encode(password).length;
+	if (!password) return "Choose a password.";
+	if (info?.min_password && bytes < info.min_password) return `The password must be at least ${info.min_password} bytes long.`;
+	if (info?.max_password && bytes > info.max_password) return `The password can be at most ${info.max_password} bytes long.`;
+	if (/[\r\n]/.test(password)) return "The password cannot contain a line break.";
+	if (info?.email_required && !email.trim()) return "This network requires an email address.";
+	if (/\s/.test(email.trim())) return "The email address cannot contain spaces.";
+	if (info?.custom_name && (!account.trim() || /\s/.test(account.trim()))) return "The account name cannot be empty or contain spaces.";
+	return "";
+}
+
+// registrationStep folds one "account_registration" push into the dialog's
+// state: { phase, note, error }. Phases: "form" (fill in and send),
+// "sending", "verify" (the server wants a code), "verifying", "done".
+// A push only counts while we are waiting for one.
+export function registrationStep(state, ev) {
+	if (state.phase !== "sending" && state.phase !== "verifying") return state;
+	const said = ev.message || "";
+	if (ev.result === "success") return { phase: "done", note: said, error: "" };
+	if (ev.result === "verification_required") return { phase: "verify", note: said, error: "" };
+	if (ev.result === "failed") {
+		const error = (said || "The server refused the request.") + (ev.code ? ` (${ev.code})` : "");
+		return { phase: state.phase === "verifying" ? "verify" : "form", note: state.note, error };
+	}
+	return state;
+}

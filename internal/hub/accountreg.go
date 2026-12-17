@@ -1,0 +1,223 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+
+	"ircthing/internal/irc"
+
+	ircv4 "gopkg.in/irc.v4"
+)
+
+// draft/account-registration (https://ircv3.net/specs/extensions/
+// account-registration, work in progress, fetched 2026-12-17): registering a
+// services account with a command instead of a conversation with NickServ.
+//
+//	REGISTER {<account> | "*"} {<email> | "*"} <password>
+//	VERIFY {<account> | "*"} <code>
+//
+// answered by "REGISTER SUCCESS|VERIFICATION_REQUIRED <account> <message>",
+// "VERIFY SUCCESS <account> <message>" or "FAIL REGISTER|VERIFY <code> …".
+//
+// The browser's "Register account" dialog (in the network form) drives it:
+// the request goes out on the network's live connection and the answer is
+// pushed to clients as "account_registration". On success the dialog fills
+// the form's SASL fields, so the account is used from the next connect on.
+// Only registration on an established connection is offered — not the
+// before-connect variant for servers that refuse unauthenticated clients.
+//
+// The password passes through to the IRC connection and nowhere else: these
+// commands are not messages, so nothing is stored or echoed, and the debug
+// wire log prints command names only.
+
+const accountRegistrationCap = "draft/account-registration"
+
+// maxRegistrationField bounds what we accept for an account name, email
+// address, password or code before putting it on the wire.
+const maxRegistrationField = 300
+
+// registrationInfo reads the capability's value: a comma-separated list of
+// keys, some with values. "Clients MUST ignore every token with a key that
+// they don't understand, and MUST ignore any value in these tokens" (other
+// than the ones defined to carry one).
+func registrationInfo(c Conn) *RegistrationInfo {
+	if !c.CapEnabled(accountRegistrationCap) {
+		return nil
+	}
+	info := &RegistrationInfo{}
+	for _, tok := range strings.Split(c.CapValue(accountRegistrationCap), ",") {
+		key, val, _ := strings.Cut(tok, "=")
+		switch key {
+		case "custom-account-name":
+			info.CustomName = true
+		case "email-required":
+			info.EmailRequired = true
+		case "min-password-length":
+			info.MinPassword = positiveInt(val)
+		case "max-password-length":
+			info.MaxPassword = positiveInt(val)
+		}
+	}
+	return info
+}
+
+// positiveInt parses a small positive number, 0 for anything else.
+func positiveInt(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 || n > 1<<20 {
+		return 0
+	}
+	return n
+}
+
+// registrationToken reports whether s can be one middle parameter of a
+// command: non-empty, bounded, no spaces or control characters, and not
+// starting with ':' (which would make it a trailing parameter).
+func registrationToken(s string) bool {
+	if s == "" || len(s) > maxRegistrationField || s[0] == ':' {
+		return false
+	}
+	return !strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r == 0x7f })
+}
+
+func orStar(s string) string {
+	if s == "" {
+		return "*"
+	}
+	return s
+}
+
+// registrationConn resolves the request's network to a connection that has
+// the capability, or answers the request with an error.
+func (s *Session) registrationConn(seq int64, network string) (Conn, bool) {
+	c, ok := s.conn(seq, network)
+	if !ok {
+		return nil, false
+	}
+	if !c.CapEnabled(accountRegistrationCap) {
+		s.push(errEnvelope(seq, "unavailable", "this network does not offer account registration"))
+		return nil, false
+	}
+	return c, true
+}
+
+func (s *Session) handleRegisterAccount(_ context.Context, env Envelope) {
+	var d RegisterAccountReq
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.Network == "" {
+		s.push(errEnvelope(env.Seq, "bad_request", "register_account needs a network"))
+		return
+	}
+	account, email := orStar(d.Account), orStar(d.Email)
+	if !registrationToken(account) || !registrationToken(email) {
+		s.push(errEnvelope(env.Seq, "bad_request", "account name and email address cannot contain spaces"))
+		return
+	}
+	// The password is the last parameter, so it may contain spaces — but it
+	// must be something, and a line break would end the command early.
+	if d.Password == "" || len(d.Password) > maxRegistrationField || strings.ContainsAny(d.Password, "\r\n\x00") {
+		s.push(errEnvelope(env.Seq, "bad_request", "a password is required"))
+		return
+	}
+	c, ok := s.registrationConn(env.Seq, d.Network)
+	if !ok {
+		return
+	}
+	s.sendRegistration(env.Seq, c, &ircv4.Message{Command: "REGISTER", Params: []string{account, email, d.Password}})
+}
+
+func (s *Session) handleVerifyAccount(_ context.Context, env Envelope) {
+	var d VerifyAccountReq
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.Network == "" {
+		s.push(errEnvelope(env.Seq, "bad_request", "verify_account needs a network"))
+		return
+	}
+	account := orStar(d.Account)
+	if !registrationToken(account) || !registrationToken(d.Code) {
+		s.push(errEnvelope(env.Seq, "bad_request", "a verification code without spaces is required"))
+		return
+	}
+	c, ok := s.registrationConn(env.Seq, d.Network)
+	if !ok {
+		return
+	}
+	s.sendRegistration(env.Seq, c, &ircv4.Message{Command: "VERIFY", Params: []string{account, d.Code}})
+}
+
+// sendRegistration sends the command and acks the request. The error text
+// never includes the message: it carries the password.
+func (s *Session) sendRegistration(seq int64, c Conn, msg *ircv4.Message) {
+	if err := c.Send(msg); err != nil {
+		s.push(errEnvelope(seq, "send_failed", "could not send the request to the server; try again"))
+		return
+	}
+	s.push(envelope("ok", seq, nil))
+}
+
+// relayRegistration pushes the server's answer to a REGISTER or VERIFY:
+//
+//	REGISTER SUCCESS <account> <message>
+//	REGISTER VERIFICATION_REQUIRED <account> <message>
+//	VERIFY SUCCESS <account> <message>
+//	FAIL REGISTER|VERIFY <code> [<account>] <message>
+//
+// It reports whether the line was one of these.
+func (h *Hub) relayRegistration(ev irc.Event) bool {
+	m := ev.Msg
+	d := AccountRegistrationData{Network: ev.Network}
+	command, rest := m.Command, m.Params
+	if command == "FAIL" {
+		if len(rest) < 2 {
+			return false
+		}
+		command, rest = rest[0], rest[1:]
+		d.Result, d.Code = "failed", clampServerInfo(rest[0])
+		rest = rest[1:]
+	} else if len(rest) > 0 {
+		switch rest[0] {
+		case "SUCCESS":
+			d.Result = "success"
+		case "VERIFICATION_REQUIRED":
+			d.Result = "verification_required"
+		default:
+			return false
+		}
+		rest = rest[1:]
+	} else {
+		return false
+	}
+	switch command {
+	case "REGISTER":
+		d.Step = "register"
+	case "VERIFY":
+		d.Step = "verify"
+	default:
+		return false
+	}
+	// What is left is [<account>] <message>: the message is last.
+	if len(rest) > 0 {
+		d.Message = clampServerInfo(rest[len(rest)-1])
+	}
+	if len(rest) > 1 {
+		d.Account = clampServerInfo(rest[0])
+	}
+	h.broadcast(envelope("account_registration", 0, d))
+	return true
+}

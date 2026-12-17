@@ -1,0 +1,185 @@
+// ircthing — a self-hosted, always-connected web IRC client.
+// Copyright (C) 2026 AlteredParadox
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+// for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+package hub
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"ircthing/internal/irc"
+
+	ircv4 "gopkg.in/irc.v4"
+)
+
+func regHarness(t *testing.T, caps map[string]bool, capVal string) (*Hub, *fakeConn, *Session, func(string)) {
+	t.Helper()
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		caps: caps, capVals: map[string]string{accountRegistrationCap: capVal},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	t.Cleanup(s.Close)
+	feed := func(line string) {
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	return h, conn, s, feed
+}
+
+// The capability's value says what registration needs; unknown keys and
+// stray values are ignored.
+func TestRegistrationInfo(t *testing.T) {
+	c := &fakeConn{caps: map[string]bool{}, capVals: map[string]string{}}
+	if registrationInfo(c) != nil {
+		t.Fatal("registration offered without the capability")
+	}
+	c.caps[accountRegistrationCap] = true
+	if got := registrationInfo(c); got == nil || *got != (RegistrationInfo{}) {
+		t.Fatalf("no value: %+v, want an empty offer", got)
+	}
+	c.capVals[accountRegistrationCap] = "before-connect,custom-account-name=ignored,email-required,min-password-length=8,max-password-length=300,future-key=x,min-password-length"
+	want := RegistrationInfo{CustomName: true, EmailRequired: true, MaxPassword: 300}
+	// The repeated, valueless min-password-length wins the last word here;
+	// "Keys specified in this document MUST only occur at most once", so
+	// what a malformed value yields only has to be harmless.
+	if got := registrationInfo(c); got == nil || got.CustomName != want.CustomName || got.EmailRequired != want.EmailRequired || got.MaxPassword != want.MaxPassword {
+		t.Fatalf("parsed %+v, want at least %+v", got, want)
+	}
+	c.capVals[accountRegistrationCap] = "min-password-length=-3,max-password-length=abc"
+	if got := registrationInfo(c); got.MinPassword != 0 || got.MaxPassword != 0 {
+		t.Fatalf("nonsense lengths parsed as %+v", got)
+	}
+}
+
+// register_account and verify_account put exactly REGISTER / VERIFY on the
+// wire, with "*" for "my nick" and "no email", and refuse what would not
+// survive as a command.
+func TestRegisterAndVerifyRequests(t *testing.T) {
+	_, conn, s, _ := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	ctx := context.Background()
+	last := func() string {
+		t.Helper()
+		sent := conn.sentMsgs()
+		if len(sent) == 0 {
+			t.Fatal("nothing sent")
+		}
+		return sent[len(sent)-1].String()
+	}
+
+	s.Handle(ctx, request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "correct horse battery"}))
+	recv(t, s, "ok")
+	if got := last(); got != "REGISTER * * :correct horse battery" {
+		t.Fatalf("sent %q", got)
+	}
+	s.Handle(ctx, request(t, "register_account", 2, RegisterAccountReq{Network: "libera", Account: "tester", Email: "t@example.org", Password: "hunter2"}))
+	recv(t, s, "ok")
+	if got := last(); got != "REGISTER tester t@example.org hunter2" {
+		t.Fatalf("sent %q", got)
+	}
+	s.Handle(ctx, request(t, "verify_account", 3, VerifyAccountReq{Network: "libera", Account: "tester", Code: "39gvc"}))
+	recv(t, s, "ok")
+	if got := last(); got != "VERIFY tester 39gvc" {
+		t.Fatalf("sent %q", got)
+	}
+
+	before := len(conn.sentMsgs())
+	for i, bad := range []any{
+		RegisterAccountReq{Network: "libera"},                                         // no password
+		RegisterAccountReq{Network: "libera", Account: "two words", Password: "x"},    // a space in a middle parameter
+		RegisterAccountReq{Network: "libera", Email: ":colon@example", Password: "x"}, // would become the trailing parameter
+		RegisterAccountReq{Network: "libera", Password: "line\nbreak"},
+		RegisterAccountReq{Network: "libera", Password: strings.Repeat("x", maxRegistrationField+1)},
+	} {
+		s.Handle(ctx, request(t, "register_account", int64(10+i), bad))
+		if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "bad_request" {
+			t.Fatalf("bad request %d: error %+v", i, e)
+		}
+	}
+	s.Handle(ctx, request(t, "verify_account", 20, VerifyAccountReq{Network: "libera", Code: "has space"}))
+	recv(t, s, "error")
+	if got := len(conn.sentMsgs()); got != before {
+		t.Fatalf("%d command(s) sent for refused requests", got-before)
+	}
+
+	// A send failure is reported without the command (it holds the password).
+	conn.mu.Lock()
+	conn.sendErr = irc.ErrSendQueueFull
+	conn.mu.Unlock()
+	s.Handle(ctx, request(t, "register_account", 30, RegisterAccountReq{Network: "libera", Password: "s3cret-pw"}))
+	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "send_failed" || strings.Contains(e.Message, "s3cret") {
+		t.Fatalf("send failure: %+v", e)
+	}
+}
+
+// Without the capability the request is refused, and the network info
+// offers no registration.
+func TestRegisterNeedsTheCapability(t *testing.T) {
+	_, conn, s, _ := regHarness(t, map[string]bool{}, "")
+	s.Handle(context.Background(), request(t, "register_account", 1, RegisterAccountReq{Network: "libera", Password: "x"}))
+	if e := decode[ErrorData](t, recv(t, s, "error")); e.Code != "unavailable" {
+		t.Fatalf("error = %+v", e)
+	}
+	if len(conn.sentMsgs()) != 0 {
+		t.Fatal("REGISTER sent without the capability")
+	}
+}
+
+// The server's answers reach clients as account_registration pushes — and a
+// FAIL is still shown as a server-buffer line as well.
+func TestRegistrationAnswersAreRelayed(t *testing.T) {
+	_, _, s, feed := regHarness(t, map[string]bool{accountRegistrationCap: true}, "")
+	for _, tc := range []struct {
+		line string
+		want AccountRegistrationData
+	}{
+		{":srv REGISTER SUCCESS tester :Account successfully registered",
+			AccountRegistrationData{Network: "libera", Step: "register", Result: "success", Account: "tester", Message: "Account successfully registered"}},
+		{":srv REGISTER VERIFICATION_REQUIRED tester :Check your email for a code",
+			AccountRegistrationData{Network: "libera", Step: "register", Result: "verification_required", Account: "tester", Message: "Check your email for a code"}},
+		{":srv VERIFY SUCCESS tester :Account successfully registered",
+			AccountRegistrationData{Network: "libera", Step: "verify", Result: "success", Account: "tester", Message: "Account successfully registered"}},
+		{":srv FAIL REGISTER ACCOUNT_EXISTS tester :Account already exists",
+			AccountRegistrationData{Network: "libera", Step: "register", Result: "failed", Code: "ACCOUNT_EXISTS", Account: "tester", Message: "Account already exists"}},
+		{":srv FAIL VERIFY INVALID_CODE tester :Invalid verification code",
+			AccountRegistrationData{Network: "libera", Step: "verify", Result: "failed", Code: "INVALID_CODE", Account: "tester", Message: "Invalid verification code"}},
+		{":srv FAIL REGISTER TEMPORARILY_UNAVAILABLE :Try again later",
+			AccountRegistrationData{Network: "libera", Step: "register", Result: "failed", Code: "TEMPORARILY_UNAVAILABLE", Message: "Try again later"}},
+	} {
+		feed(tc.line)
+		if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got != tc.want {
+			t.Errorf("%s:\n got %+v\nwant %+v", tc.line, got, tc.want)
+		}
+	}
+	// Nothing else is taken for an answer.
+	for _, line := range []string{
+		":srv FAIL JOIN CHANNEL_RENAMED #a #b :moved",
+		":srv REGISTER SOMETHING_ELSE tester :?",
+		":srv REGISTER",
+	} {
+		feed(line)
+	}
+	feed(":srv REGISTER SUCCESS last :done")
+	if got := decode[AccountRegistrationData](t, recv(t, s, "account_registration", "server_info")); got.Account != "last" {
+		t.Fatalf("an unrelated line was relayed as %+v", got)
+	}
+}

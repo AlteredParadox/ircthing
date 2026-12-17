@@ -73,6 +73,8 @@ type Conn interface {
 	// whether anybody is attached (draft/pre-away; see presence.go).
 	SyncPresence()
 	CapEnabled(name string) bool
+	// CapValue is the advertised value of an enabled capability, or "".
+	CapValue(name string) string
 	// ClientTagAllowed reports whether the server relays the client-only
 	// tag name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 	ClientTagAllowed(name string) bool
@@ -514,6 +516,7 @@ func (h *Hub) handleControlNumeric(ctx context.Context, c Conn, ev irc.Event) bo
 	case "FAIL", "WARN", "NOTE":
 		if ev.Msg.Command == "FAIL" {
 			h.onServerFailure(ctx, c, ev)
+			h.relayRegistration(ev) // FAIL REGISTER / FAIL VERIFY: also to the dialog
 		}
 		if txt := strings.TrimSpace(strings.Join(ev.Msg.Params, " ")); txt != "" {
 			h.broadcast(envelope("server_info", 0, ServerInfoData{
@@ -622,6 +625,10 @@ func (h *Hub) handledWithoutPersist(ctx context.Context, c Conn, ev irc.Event, r
 	case "RENAME": // draft/channel-rename: the buffer follows the channel
 		if !replay {
 			h.applyRename(ctx, c, ev)
+		}
+	case "REGISTER", "VERIFY": // draft/account-registration answers, never persisted
+		if !replay {
+			h.relayRegistration(ev)
 		}
 	case "MARKREAD": // marker state, never persisted
 		if !replay {

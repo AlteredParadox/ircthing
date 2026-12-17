@@ -504,6 +504,7 @@ export function App() {
 	// Reaction pushes captured while a history request for their buffer is
 	// in flight, to be replayed over its page (see captureReactions).
 	const reactionLog = useRef(new Map());
+	const [regEvent, setRegEvent] = useState(null); // latest "account_registration" push
 	// Nicks we ran /whois on, keyed network+"\n"+lowercased-nick, so ONLY a
 	// client-initiated whois opens and selects a query buffer. An unsolicited
 	// server-pushed 311/318 must not spawn a buffer per nick or steal focus.
@@ -896,7 +897,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "", icon: n.icon || "", registration: n.registration || null };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -1137,7 +1138,7 @@ export function App() {
 				[d.network]: {
 					...n[d.network], state: d.state,
 					...(d.nick ? { nick: d.nick } : {}),
-					...(d.state === "registered" ? {} : { icon: "" }),
+					...(d.state === "registered" ? {} : { icon: "", registration: null }),
 				},
 			}));
 			// A (re)registered network's ISUPPORT (chantypes, nick) lands
@@ -1418,6 +1419,11 @@ export function App() {
 				return { ...m, [key]: { ...cur, list: t.list, bytes: t.bytes, reachedTop: t.reachedTop } };
 			});
 		});
+
+		// The server's answer to a REGISTER / VERIFY, for the dialog in the
+		// network form. A fresh object per push, so the same answer twice
+		// (two wrong codes) is still two events.
+		on("account_registration", (d) => setRegEvent({ ...d }));
 
 		on("typing", (d) => {
 			const key = bufKey(d.network, d.buffer);
@@ -2325,6 +2331,18 @@ export function App() {
 		);
 	}
 
+	// registrationFor is what the network form needs to offer "Register an
+	// account" (draft/account-registration): only for an existing network
+	// whose live connection has the capability.
+	function registrationFor(network) {
+		const net = network && networks[network];
+		if (!net?.registration || !sock.current) return null;
+		return {
+			info: net.registration, nick: net.nick, event: regEvent,
+			request: (type, data) => sock.current.request(type, data),
+		};
+	}
+
 	// armOlderExpiry bounds how long a buffer shows "fetching older history":
 	// a server that never answers must not leave it up forever. It is armed
 	// by the browser that asks AND by one that merely adopts the state from
@@ -2629,6 +2647,7 @@ export function App() {
 					error={netFormError} busy={netFormBusy}
 					onSave={saveNetwork} onDelete={deleteNetwork}
 					onClose={closeNetworkForm}
+					registration={registrationFor(netForm.oldName)}
 				/>
 			)}
 			{chanPrompt && (

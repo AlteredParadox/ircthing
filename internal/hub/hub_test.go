@@ -647,24 +647,26 @@ type fakeConn struct {
 	mu            sync.Mutex
 	sent          []*ircv4.Message
 	sendErr       error
-	partialNames  map[string]bool // channels whose NAMES has not come in (see InChannel)
-	presenceSyncs int             // SyncPresence calls
-	hist          []string        // RequestChatHistory calls as "target@sinceMs"
-	histOther     []string        // BEFORE / LATEST / TARGETS requests
-	histWire      []string        // every queued request as "<SUB> <target>", in send order
-	afterDelay    time.Duration   // RequestChatHistory dawdles this long before sending
-	histRefuse    bool            // CHATHISTORY requests report "not queued"
-	names         []string        // EnsureNames calls
-	multiline     []string        // SendMultiline calls
-	mlTags        []ircv4.Tags    // their tags, in step with multiline
-	monitored     []string        // last ReconcileMonitored desired list
-	monRejected   []string        // MonitorRejected
+	partialNames  map[string]bool   // channels whose NAMES has not come in (see InChannel)
+	presenceSyncs int               // SyncPresence calls
+	capVals       map[string]string // CapValue
+	hist          []string          // RequestChatHistory calls as "target@sinceMs"
+	histOther     []string          // BEFORE / LATEST / TARGETS requests
+	histWire      []string          // every queued request as "<SUB> <target>", in send order
+	afterDelay    time.Duration     // RequestChatHistory dawdles this long before sending
+	histRefuse    bool              // CHATHISTORY requests report "not queued"
+	names         []string          // EnsureNames calls
+	multiline     []string          // SendMultiline calls
+	mlTags        []ircv4.Tags      // their tags, in step with multiline
+	monitored     []string          // last ReconcileMonitored desired list
+	monRejected   []string          // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
 func (f *fakeConn) Name() string                { return f.name }
 func (f *fakeConn) Nick() string                { return f.nick }
 func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
+func (f *fakeConn) CapValue(name string) string { return f.capVals[name] }
 
 // ClientTagAllowed: every client-only tag except those in denyTags.
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }

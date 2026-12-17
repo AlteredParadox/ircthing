@@ -45,6 +45,13 @@ scrollback runs in ~32 MB of RSS.
   given or withdrawn). CTCP
   VERSION/PING/TIME/CLIENTINFO are answered;
   DCC is deliberately out of scope.
+- **Account registration**: on networks offering
+  `draft/account-registration`, the network form has "Register one…"
+  next to the SASL fields: it creates a services account from a small
+  dialog (asking for a verification code if the network sends one) and
+  fills the account name and password into the form, ready to save.
+  Networks that refuse unauthenticated connections altogether are not
+  covered — there is no connection to register over.
 - **Presence**: the IRC connections stay up when you close the page, so
   on networks offering `draft/pre-away` the server is told nobody is
   here (`AWAY *`) while no browser is connected — about a minute after

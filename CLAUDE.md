@@ -92,6 +92,7 @@ Client sync protocol (browser <-> server WebSocket):
 - `draft/multiline`
 - `draft/message-redaction` (render deletions)
 - `draft/no-implicit-names` (optimization)
+- `draft/account-registration` — `REGISTER`/`VERIFY` on an established connection, driven by the "Register account" dialog in the network form, which then fills in SASL (`internal/hub/accountreg.go`, `web/src/register.jsx`); the before-connect variant is not implemented
 - `draft/pre-away` — `AWAY *` while no browser session is attached (pre-registration too), with a 60 s grace and a settings switch; never over a manual `/away` (`internal/irc/preaway.go`, `internal/hub/presence.go`)
 
 When implementing any of these, fetch and follow the current spec at ircv3.net/specs — do not implement from memory. Note in a code comment which spec version/date was implemented.

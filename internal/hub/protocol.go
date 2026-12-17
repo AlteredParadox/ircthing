@@ -269,6 +269,50 @@ type NetworkInfo struct {
 	// in). The browser never fetches it directly: it goes through the
 	// thumbnail proxy like any other remote image.
 	Icon string `json:"icon,omitempty"`
+	// Registration is set when the connection can register an account
+	// (draft/account-registration is enabled), with what the server says
+	// about it. Nil otherwise.
+	Registration *RegistrationInfo `json:"registration,omitempty"`
+}
+
+// RegistrationInfo is what a network's draft/account-registration
+// capability value says about registering an account.
+type RegistrationInfo struct {
+	CustomName    bool `json:"custom_name,omitempty"`    // the account may be named other than our nick
+	EmailRequired bool `json:"email_required,omitempty"` // an email address is needed
+	MinPassword   int  `json:"min_password,omitempty"`   // bytes; 0 = not stated
+	MaxPassword   int  `json:"max_password,omitempty"`
+}
+
+// RegisterAccountReq asks the network to register an account
+// ("register_account"; REGISTER). Account "" means our current nick, Email
+// "" none. Acked with "ok" once sent; the outcome arrives as an
+// "account_registration" push.
+type RegisterAccountReq struct {
+	Network  string `json:"network"`
+	Account  string `json:"account,omitempty"`
+	Email    string `json:"email,omitempty"`
+	Password string `json:"password"`
+}
+
+// VerifyAccountReq completes a registration that needs a code
+// ("verify_account"; VERIFY).
+type VerifyAccountReq struct {
+	Network string `json:"network"`
+	Account string `json:"account,omitempty"`
+	Code    string `json:"code"`
+}
+
+// AccountRegistrationData is the "account_registration" push: the server's
+// answer to a REGISTER or VERIFY. Result is "success",
+// "verification_required" or "failed" (then Code is the FAIL code).
+type AccountRegistrationData struct {
+	Network string `json:"network"`
+	Step    string `json:"step"` // "register" | "verify"
+	Result  string `json:"result"`
+	Code    string `json:"code,omitempty"`
+	Account string `json:"account,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").
