@@ -205,3 +205,59 @@ func TestChannelRenameUpdatesAutojoin(t *testing.T) {
 		t.Fatalf("autojoin after a second JOIN = %q", got)
 	}
 }
+
+// A redirect whose JOIN could not be sent, or was never confirmed in time
+// (refused: banned, invite-only…), must not linger: a later, unrelated join
+// of that channel would be taken for its confirmation and replace the old
+// saved channel.
+func TestChannelRenameRedirectDoesNotOutliveItsJoin(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{
+		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox",
+		Channels: []string{"#foo", "#qux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	channels := func() string {
+		got, _, err := h.store.NetworkConfig(ctx, "libera")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed netconf.Network
+		if err := json.Unmarshal([]byte(got.Config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(parsed.Channels, ",")
+	}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+
+	// The JOIN cannot be queued: no redirect is left behind.
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}, sendErr: irc.ErrSendQueueFull}
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #foo #bar :The channel has been renamed"))
+	c.mu.Lock()
+	c.sendErr = nil
+	c.mu.Unlock()
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #bar")) // an ordinary join, later
+	if got := channels(); got != "#foo,#qux,#bar" {
+		t.Fatalf("autojoin = %q: a join after a redirect that was never sent must not replace #foo", got)
+	}
+
+	// The JOIN went out but was never confirmed within the TTL.
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #qux #quux :The channel has been renamed"))
+	h.mu.Lock()
+	r := h.renameRedirects["libera"]["#quux"]
+	r.at = r.at.Add(-renameRedirectTTL - time.Second)
+	h.renameRedirects["libera"]["#quux"] = r
+	h.mu.Unlock()
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #quux"))
+	if got := channels(); got != "#foo,#qux,#bar,#quux" {
+		t.Fatalf("autojoin = %q: a join after an expired redirect must not replace #qux", got)
+	}
+}

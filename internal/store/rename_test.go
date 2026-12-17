@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -226,6 +227,64 @@ func TestRenameBufferMergeKeepsRedactionsEitherDirection(t *testing.T) {
 }
 
 // Two buffers that are both over the bound are not merged; nothing changes.
+// Where both buffers hold the same (message, sender, reaction), the merge
+// keeps the NEWER event — a withdrawal on a tie — whichever buffer survives.
+func TestRenameBufferMergeReactionsNewestWins(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		oldAt, newAt     int64
+		oldAdd, newAdd   bool
+		oldBigger, alive bool
+	}{
+		{"newer withdrawal in the moved buffer", 20, 10, false, true, false, false},
+		{"newer withdrawal in the surviving buffer", 20, 10, false, true, true, false},
+		{"newer addition in the moved buffer", 30, 20, true, false, false, true},
+		{"newer addition in the surviving buffer", 30, 20, true, false, true, true},
+		{"tie: the withdrawal wins (moved)", 10, 10, false, true, false, false},
+		{"tie: the withdrawal wins (surviving)", 10, 10, false, true, true, false},
+	} {
+		s, ctx := renameStore(t)
+		addMsg(t, s, "#old", "dup", 2000)
+		addMsg(t, s, "#new", "dup", 2000)
+		bigger := "#new"
+		if tc.oldBigger {
+			bigger = "#old"
+		}
+		for i := 0; i < 4; i++ {
+			addMsg(t, s, bigger, "x"+string(rune('a'+i)), int64(3000+i))
+		}
+		set := func(buffer string, at int64, add bool) {
+			t.Helper()
+			if !add { // a withdrawal needs something to withdraw to be worth recording live; record the add first
+				s.SetReaction(ctx, "libera", buffer, "dup", "alice", "👍", time.UnixMilli(at-1), true)
+			}
+			if _, err := s.SetReaction(ctx, "libera", buffer, "dup", "alice", "👍", time.UnixMilli(at), add); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		}
+		set("#old", tc.oldAt, tc.oldAdd)
+		set("#new", tc.newAt, tc.newAdd)
+		// A reaction only one side has is carried over as it is.
+		s.SetReaction(ctx, "libera", "#old", "dup", "bob", "🎉", time.UnixMilli(5), true)
+
+		if renamed, err := s.RenameBuffer(ctx, "libera", "#old", "#new", strings.ToLower); err != nil || !renamed {
+			t.Fatalf("%s: rename = %v, %v", tc.name, renamed, err)
+		}
+		got, err := s.ReactionsFor(ctx, "libera", "#new", []string{"dup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alive, bob := false, false
+		for _, r := range got["dup"] {
+			alive = alive || (r.Reaction == "👍" && slices.Contains(r.Senders, "alice"))
+			bob = bob || (r.Reaction == "🎉" && slices.Contains(r.Senders, "bob"))
+		}
+		if alive != tc.alive || !bob {
+			t.Fatalf("%s: after the merge alice's 👍 live=%v (want %v), bob's 🎉 carried=%v: %+v", tc.name, alive, tc.alive, bob, got["dup"])
+		}
+	}
+}
+
 func TestRenameBufferRefusesAnOversizedMerge(t *testing.T) {
 	saved := renameMergeMaxRows
 	renameMergeMaxRows = 2

@@ -95,18 +95,24 @@ func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold
 // that held more messages; the other's rows move into it). Caller holds
 // s.mu and evicts the caches.
 func (s *Store) mergeBuffersLocked(ctx context.Context, a, b int64, name string) (int64, error) {
+	// Sizes are counted only as far as they matter — up to one past the
+	// cap — so deciding costs no more than the merge is allowed to: a
+	// rename involving a huge history, merged or refused, never scans it.
 	var na, nb int
 	if err := s.db.QueryRowContext(ctx, `
-		SELECT (SELECT COUNT(*) FROM messages WHERE buffer_id = ?1),
-		       (SELECT COUNT(*) FROM messages WHERE buffer_id = ?2)`, a, b).Scan(&na, &nb); err != nil {
+		SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE buffer_id = ?1 LIMIT ?3)),
+		       (SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE buffer_id = ?2 LIMIT ?3))`,
+		a, b, renameMergeMaxRows+1).Scan(&na, &nb); err != nil {
 		return 0, err
 	}
+	// A side counted past the cap is "large", whatever its true size; the
+	// other, if within the cap, is exactly counted and is the one to move.
 	big, small, moved := a, b, nb
 	if nb > na {
 		big, small, moved = b, a, na
 	}
 	if moved > renameMergeMaxRows {
-		return 0, fmt.Errorf("%w (%d and %d messages)", ErrRenameTooLarge, na, nb)
+		return 0, fmt.Errorf("%w (both hold more than %d messages)", ErrRenameTooLarge, renameMergeMaxRows)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -122,10 +128,17 @@ func (s *Store) mergeBuffersLocked(ctx context.Context, a, b int64, name string)
 		`DELETE FROM messages WHERE buffer_id = ?2 AND msgid IS NOT NULL AND EXISTS (
 			SELECT 1 FROM messages t WHERE t.buffer_id = ?1 AND t.msgid = messages.msgid)`,
 		`UPDATE messages SET buffer_id = ?1 WHERE buffer_id = ?2`,
-		// Reactions and their tombstones follow; where both sides have the
-		// pair, the survivor's row stands.
-		`INSERT OR IGNORE INTO reactions (buffer_id, msgid, sender, reaction, ts, removed)
-		 SELECT ?1, msgid, sender, reaction, ts, removed FROM reactions WHERE buffer_id = ?2`,
+		// Reactions and their tombstones follow. Where both sides hold the
+		// same (message, sender, reaction), the NEWER event stands and a
+		// withdrawal wins a tie — SetReaction's rule, so which buffer happens
+		// to survive cannot bring a withdrawn reaction back or lose a later
+		// one. (A message both held can come out with up to twice the usual
+		// bound of reaction rows; SetReaction holds the line from there.)
+		`INSERT INTO reactions (buffer_id, msgid, sender, reaction, ts, removed)
+		 SELECT ?1, msgid, sender, reaction, ts, removed FROM reactions WHERE buffer_id = ?2
+		 ON CONFLICT (buffer_id, msgid, sender, reaction) DO UPDATE
+		 SET ts = excluded.ts, removed = excluded.removed
+		 WHERE excluded.ts > reactions.ts OR (excluded.ts = reactions.ts AND excluded.removed = 1)`,
 		`INSERT INTO read_markers (buffer_id, ts) SELECT ?1, ts FROM read_markers WHERE buffer_id = ?2
 		 ON CONFLICT (buffer_id) DO UPDATE SET ts = MAX(ts, excluded.ts)`,
 		// Hidden only if both were: a live conversation resurfaces the pair.
