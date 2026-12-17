@@ -1119,6 +1119,7 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 			info.Nick = c.Nick()
 			info.ChanTypes = c.ChanTypes()
 			info.Casemapping = casemappingOf(c.Fold)
+			info.AccountExtban = clampServerInfo(c.AccountExtban())
 		}
 		encoded, _ := json.Marshal(info)
 		extra := len(encoded)

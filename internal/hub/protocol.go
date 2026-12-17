@@ -271,6 +271,10 @@ type NetworkInfo struct {
 	// "rfc1459-strict"), for the browser's own comparisons — who gave a
 	// reaction, say. Empty means the rfc1459 default.
 	Casemapping string `json:"casemapping,omitempty"`
+	// AccountExtban is the ban-mask prefix that matches a services account
+	// on this network ("$R:", "~account:"); the client appends the account
+	// name to offer "ban account". Empty when the server advertises none.
+	AccountExtban string `json:"account_extban,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").

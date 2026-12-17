@@ -217,6 +217,7 @@ function RowBody({ r, color, sender, onNick, nicks, colorOf }) {
 				<span class="has-menu" style={{ color, fontWeight: 600 }} {...menuTrigger((x, y) => onNick(sender, x, y))}>{sender} </span>
 			)}
 			{r.bot && <span class="bot-chip" title="flagged as a bot">bot</span>}
+			{r.oper && <span class="bot-chip" title={"IRC operator" + (r.oper === true ? "" : ` (${r.oper})`)}>oper</span>}
 			{r.private && <span class="bot-chip" title="Sent to you privately; shown here because the sender tagged it as belonging to this channel">private</span>}
 			<Body text={r.text} nicks={nicks} colorOf={colorOf} onNick={onNick} />
 		</div>

@@ -236,6 +236,33 @@ func (s *isupport) Raw(name string) (string, bool) {
 	return v, ok
 }
 
+// AccountExtban returns the ban-mask prefix that matches a services
+// account on this server — "$R:" or "~account:", to which the account name
+// is appended — or "" when the server does not advertise one. It combines
+// two ISUPPORT tokens (account-extban, ratified 2026-03-18,
+// https://ircv3.net/specs/extensions/account-extban, fetched 2026-12-17):
+// EXTBAN=<prefix>,<types> gives the character extended bans start with
+// (possibly none), and ACCOUNTEXTBAN "is a comma-separated list of names for
+// the extended ban type which matches account names" — any of them works,
+// so the first is used. "Servers publishing the ACCOUNTEXTBAN token MUST
+// also publish the EXTBAN token"; without it there is no prefix to trust.
+func (s *isupport) AccountExtban() string {
+	names, ok := s.Raw("ACCOUNTEXTBAN")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(names, ",")
+	extban, ok := s.Raw("EXTBAN")
+	if !ok || name == "" || strings.ContainsAny(name, " :") {
+		return ""
+	}
+	prefix, _, _ := strings.Cut(extban, ",")
+	if len(prefix) > 1 || strings.ContainsAny(prefix, " :") {
+		return ""
+	}
+	return prefix + name + ":"
+}
+
 // ClientTagAllowed reports whether the server relays the client-only tag
 // name (given WITHOUT its "+" prefix, e.g. "typing"), per the CLIENTTAGDENY
 // ISUPPORT token (message-tags,
