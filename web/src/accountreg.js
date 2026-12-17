@@ -79,10 +79,45 @@ export function registrationTimeout(state) {
 	};
 }
 
+// A request to the hub ends one of three ways, and they are not alike:
+//
+//	"accepted"  — the hub acknowledged it: the command went to the server.
+//	"refused"   — the hub answered with an error (busy, not available, not
+//	              sent): the command did NOT go to the server.
+//	"uncertain" — no answer from the hub in time (the browser's connection
+//	              stalled or dropped). The command may well have gone out,
+//	              and the server may have accepted it.
+export function requestOutcome(error) {
+	if (!error) return "accepted";
+	return error.code ? "refused" : "uncertain";
+}
+
 // heldCredentials is the rule for which credentials a finished registration
-// installs: those of the request the hub ACCEPTED. A request it refused
-// (busy: an earlier one is still owed its answer) never reached the server,
-// so what was typed for it replaces nothing.
-export function heldCredentials(held, attempt, accepted) {
-	return accepted ? attempt : held;
+// installs: those of the request that reached the server. An accepted
+// request's replace what was held; a refused one's replace nothing; an
+// uncertain one's are kept only if nothing is held yet — an earlier request
+// that is still owed its answer keeps its own.
+export function heldCredentials(held, attempt, outcome) {
+	if (outcome === "accepted") return attempt;
+	if (outcome === "uncertain" && !held.password) return attempt;
+	return held;
+}
+
+// registrationSendFailed folds a request that was not acknowledged into the
+// dialog's state. An explicit refusal settles it — nothing is owed (unless
+// it was "busy": then an EARLIER exchange is, and stays so). No answer at
+// all settles nothing: the exchange stays pending, so that the server's
+// outcome, if it comes, still completes it.
+export function registrationSendFailed(state, error) {
+	const waiting = state.phase === "sending" || state.phase === "verifying";
+	const outcome = requestOutcome(error);
+	const owed = state.pending || (state.phase === "verifying" ? "verify" : state.phase === "sending" ? "register" : "");
+	return {
+		...state,
+		phase: waiting ? (state.phase === "verifying" ? "verify" : "form") : state.phase,
+		error: outcome === "refused"
+			? error.message || "The request could not be sent."
+			: "No acknowledgment of the request. It may still have gone out — if the server answers, this dialog will pick it up.",
+		pending: outcome === "refused" && error.code !== "busy" ? "" : owed,
+	};
 }

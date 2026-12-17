@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { heldCredentials, registrationProblem, registrationStep, registrationTimeout } from "../src/accountreg.js";
+import { heldCredentials, registrationProblem, registrationSendFailed, registrationStep, registrationTimeout, requestOutcome } from "../src/accountreg.js";
 
 test("registrationProblem applies what the capability says", () => {
 	const ok = { account: "me", email: "", password: "hunter2" };
@@ -84,13 +84,51 @@ test("an answer that comes after the dialog stopped waiting still completes the 
 // success: the dialog finishes with the credentials the server received.
 test("a refused retry does not replace the credentials of the accepted request", () => {
 	const first = { account: "me", password: "first-pw" };
-	let held = heldCredentials({ account: "", password: "" }, first, true); // accepted
+	let held = heldCredentials({ account: "", password: "" }, first, "accepted");
 	let state = registrationTimeout({ phase: "sending", note: "", error: "", pending: "register" });
 	// The user edits the password and submits again; the hub answers busy.
-	held = heldCredentials(held, { account: "me", password: "edited-pw" }, false);
+	held = heldCredentials(held, { account: "me", password: "edited-pw" }, requestOutcome({ code: "busy" }));
 	eq(held, first);
 	// The first request's answer arrives and completes the exchange.
 	state = registrationStep(state, { step: "register", result: "success", message: "ok" });
 	is(state.phase, "done");
 	is(held.password, "first-pw");
+});
+
+// The hub's acknowledgment never arrives (the browser's connection stalled)
+// — but the command went out and the server accepted it. That is not a
+// refusal: the exchange stays pending with its credentials, and the outcome
+// still completes it. An explicit refusal does settle it.
+test("an acknowledgment that times out keeps the exchange; a refusal ends it", () => {
+	is(requestOutcome(undefined), "accepted");
+	is(requestOutcome({ code: "unavailable", message: "no" }), "refused");
+	is(requestOutcome(new Error("timeout")), "uncertain");
+
+	const sending = { phase: "sending", note: "", error: "", pending: "register" };
+	const attempt = { account: "me", password: "sent-pw" };
+	// No acknowledgment.
+	let state = registrationSendFailed(sending, new Error("timeout"));
+	let held = heldCredentials({ account: "", password: "" }, attempt, requestOutcome(new Error("timeout")));
+	is(state.phase, "form");
+	is(state.pending, "register");
+	is(/No acknowledgment/.test(state.error), true);
+	eq(held, attempt);
+	// The server did get it, and wants a code: the dialog gets there.
+	state = registrationStep(state, { step: "register", result: "verification_required", message: "Check your mail" });
+	eq(state, { phase: "verify", note: "Check your mail", error: "", pending: "" });
+	// Same for a VERIFY whose acknowledgment is lost.
+	const v = registrationSendFailed({ phase: "verifying", note: "Check your mail", error: "", pending: "verify" }, new Error("timeout"));
+	is(v.phase, "verify");
+	is(v.pending, "verify");
+	is(registrationStep(v, { step: "verify", result: "success", message: "ok" }).phase, "done");
+
+	// An explicit refusal: nothing is owed, and its credentials are not kept.
+	const refused = registrationSendFailed(sending, { code: "unavailable", message: "needs TLS" });
+	is(refused.pending, "");
+	is(refused.error, "needs TLS");
+	eq(heldCredentials({ account: "", password: "" }, attempt, "refused"), { account: "", password: "" });
+	// "busy" leaves the EARLIER exchange owed.
+	is(registrationSendFailed({ phase: "sending", note: "", error: "", pending: "register" }, { code: "busy", message: "wait" }).pending, "register");
+	// An uncertain retry does not displace credentials already held.
+	eq(heldCredentials(attempt, { account: "me", password: "retry-pw" }, "uncertain"), attempt);
 });
