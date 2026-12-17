@@ -1832,7 +1832,16 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover || b.kind == histReopen {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target, true)
+		// "Fetched" means retained, not merely received: a page that had
+		// messages but left no buffer behind — the network is at its
+		// buffer limit, the store failed — was not stored, and the
+		// conversation must stay below the watermark so that a later
+		// connection asks for it again.
+		retained := b.count == 0
+		if !retained {
+			_, retained, _ = h.store.FindBuffer(ctx, c.Name(), b.target, c.Fold)
+		}
+		h.resolveDiscovery(ctx, c, b.target, retained)
 		h.fetchDiscoveredMarker(ctx, c, b.target)
 	}
 	key := c.Fold(b.target)
