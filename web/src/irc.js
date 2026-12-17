@@ -645,9 +645,13 @@ function nickArgCmd(command) {
 			: { type: "cmd", command, params: [rest] };
 }
 
+// parseTopicCmd: /topic <text> sets the topic; /topic -delete clears it
+// (an empty TOPIC parameter — the irssi spelling, since a bare "/topic" is
+// more likely a slip than a wish to wipe the topic).
 function parseTopicCmd(rest, buffer, chantypes, err) {
 	if (!isChannelName(buffer, chantypes)) return err("/topic: not in a channel");
-	if (!rest) return err("usage: /topic <text>");
+	if (!rest) return err("usage: /topic <text>, or /topic -delete to clear it");
+	if (rest === "-delete") return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
 	return { type: "cmd", command: "TOPIC", params: [buffer, rest] };
 }
 
