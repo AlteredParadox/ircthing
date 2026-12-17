@@ -18,14 +18,20 @@ package store
 
 import (
 	"context"
-	"time"
+	"errors"
+	"fmt"
 )
 
-// renameMergeChunk bounds how many rows one step of a rename-merge moves
-// while holding s.mu. Moving a row touches two indexes but no FTS data (the
-// FTS triggers fire on INSERT and DELETE only), so it is much cheaper than a
-// delete and the chunk can be larger than pruneChunk.
-const renameMergeChunk = 2000
+// renameMergeMaxRows bounds the rows a rename may move between two buffers
+// (the smaller of the two — see RenameBuffer). The move is one transaction
+// under s.mu; it touches two indexes per row and no FTS data (the FTS
+// triggers fire on INSERT and DELETE only), so this many rows is well under
+// a second. Above it the two histories are left as they are.
+var renameMergeMaxRows = 50000 // a variable so tests can lower it
+
+// ErrRenameTooLarge reports a rename that would have to merge two buffers
+// which both hold more than renameMergeMaxRows messages.
+var ErrRenameTooLarge = errors.New("store: both buffers are too large to merge")
 
 // RenameBuffer gives the stored buffer `from` the name `to` — a channel
 // rename (draft/channel-rename): the history, read marker and reactions
@@ -35,102 +41,107 @@ const renameMergeChunk = 2000
 //
 // If no other buffer holds `to` (or `to` is the same buffer in another
 // casing) the row is simply renamed. If a DIFFERENT buffer already holds
-// it — the user was in a channel of that name before — the two are merged
-// into that one: messages move across (a message both already hold, by
-// msgid, is kept once), reactions follow, the newer read marker wins, and
-// the `from` row is removed. The merge runs in bounded chunks with the lock
-// released between them, like a purge, so it cannot stall other buffers.
+// it — the user was in a channel of that name before — the two become one
+// buffer named `to`: each message once (when both hold a msgid, a redacted
+// copy is the one kept, so a merge never brings deleted text back),
+// reactions from both, the newer read marker.
+//
+// The merge is ONE transaction, with the cache eviction under the same
+// lock acquisition: there is no half-merged state to be interrupted in, and
+// no moment at which a reader sees cached rows for a buffer whose row is
+// gone. To keep that transaction short it always moves the SMALLER buffer
+// into the larger one and renames the survivor, so the cost is bounded by
+// the smaller side — which also means a server cannot make each rename of
+// a large channel cost its whole history by first creating a small buffer
+// under the new name. Only when both sides exceed renameMergeMaxRows is the
+// merge refused (ErrRenameTooLarge) and nothing changed.
 func (s *Store) RenameBuffer(ctx context.Context, network, from, to string, fold func(string) string) (bool, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	fromName, fromID, err := s.resolveBufferLocked(ctx, network, from, fold)
 	if err != nil || fromID == 0 {
-		s.mu.Unlock()
 		return false, err
 	}
-	_, toID, err := s.resolveBufferLocked(ctx, network, to, fold)
+	toName, toID, err := s.resolveBufferLocked(ctx, network, to, fold)
 	if err != nil {
-		s.mu.Unlock()
 		return false, err
 	}
 	if toID == 0 || toID == fromID {
-		_, err := s.db.ExecContext(ctx, `UPDATE buffers SET name = ? WHERE id = ?`, to, fromID)
-		if err == nil {
-			delete(s.buffers, bufKey{network: network, target: fromName})
-			s.buffers[bufKey{network: network, target: to}] = fromID
-			// The hot ring's rows carry the buffer name they were cached
-			// under; drop it so nothing is served labelled with the old one.
-			s.dropRingLocked(fromID)
+		if _, err := s.db.ExecContext(ctx, `UPDATE buffers SET name = ? WHERE id = ?`, to, fromID); err != nil {
+			return false, err
 		}
-		s.mu.Unlock()
-		return err == nil, err
+		delete(s.buffers, bufKey{network: network, target: fromName})
+		s.buffers[bufKey{network: network, target: to}] = fromID
+		// The hot ring's rows carry the buffer name they were cached
+		// under; drop it so nothing is served labelled with the old one.
+		s.dropRingLocked(fromID)
+		return true, nil
 	}
-	s.mu.Unlock()
 
-	if err := s.mergeBufferRows(ctx, fromID, toID); err != nil {
+	survivor, err := s.mergeBuffersLocked(ctx, fromID, toID, to)
+	if err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.dropRingLocked(fromID)
 	s.dropRingLocked(toID)
 	delete(s.buffers, bufKey{network: network, target: fromName})
+	delete(s.buffers, bufKey{network: network, target: toName})
+	s.buffers[bufKey{network: network, target: to}] = survivor
 	return true, nil
 }
 
-// mergeBufferRows moves everything buffer fromID holds into buffer toID and
-// removes the fromID row: messages (in bounded chunks, s.mu released
-// between them), then reactions, the read marker and the row itself in one
-// transaction. Caller must NOT hold s.mu.
-func (s *Store) mergeBufferRows(ctx context.Context, fromID, toID int64) error {
-	// First drop from `from` what `to` already holds (the unique
-	// (buffer, msgid) index would refuse those moves), then move the rest.
-	if _, err := s.deleteChunked(ctx, nil,
-		`DELETE FROM messages WHERE id IN (
-			SELECT m.id FROM messages m
-			WHERE m.buffer_id = ?1 AND m.msgid IS NOT NULL
-			  AND EXISTS (SELECT 1 FROM messages t WHERE t.buffer_id = ?2 AND t.msgid = m.msgid)
-			LIMIT ?3)`, fromID, toID); err != nil {
-		return err
+// mergeBuffersLocked folds the buffers a and b into one named name, in a
+// single transaction, and returns the id of the row that survives (the one
+// that held more messages; the other's rows move into it). Caller holds
+// s.mu and evicts the caches.
+func (s *Store) mergeBuffersLocked(ctx context.Context, a, b int64, name string) (int64, error) {
+	var na, nb int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM messages WHERE buffer_id = ?1),
+		       (SELECT COUNT(*) FROM messages WHERE buffer_id = ?2)`, a, b).Scan(&na, &nb); err != nil {
+		return 0, err
 	}
-	for {
-		s.mu.Lock()
-		res, err := s.db.ExecContext(ctx,
-			`UPDATE messages SET buffer_id = ?1 WHERE id IN (SELECT id FROM messages WHERE buffer_id = ?2 LIMIT ?3)`,
-			toID, fromID, renameMergeChunk)
-		s.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n < renameMergeChunk {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pruneChunkPause):
-		}
+	big, small, moved := a, b, nb
+	if nb > na {
+		big, small, moved = b, a, na
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if moved > renameMergeMaxRows {
+		return 0, fmt.Errorf("%w (%d and %d messages)", ErrRenameTooLarge, na, nb)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
-		`INSERT OR IGNORE INTO reactions (buffer_id, msgid, sender, reaction, ts)
-		 SELECT ?1, msgid, sender, reaction, ts FROM reactions WHERE buffer_id = ?2`,
+		// A msgid both hold is kept once. If the copy about to be dropped is
+		// the redacted one, drop the OTHER instead: a redaction scrubbed that
+		// text for good and the merge must not bring it back.
+		`DELETE FROM messages WHERE buffer_id = ?1 AND redacted = 0 AND msgid IN (
+			SELECT msgid FROM messages WHERE buffer_id = ?2 AND redacted = 1 AND msgid IS NOT NULL)`,
+		`DELETE FROM messages WHERE buffer_id = ?2 AND msgid IS NOT NULL AND EXISTS (
+			SELECT 1 FROM messages t WHERE t.buffer_id = ?1 AND t.msgid = messages.msgid)`,
+		`UPDATE messages SET buffer_id = ?1 WHERE buffer_id = ?2`,
+		// Reactions and their tombstones follow; where both sides have the
+		// pair, the survivor's row stands.
+		`INSERT OR IGNORE INTO reactions (buffer_id, msgid, sender, reaction, ts, removed)
+		 SELECT ?1, msgid, sender, reaction, ts, removed FROM reactions WHERE buffer_id = ?2`,
 		`INSERT INTO read_markers (buffer_id, ts) SELECT ?1, ts FROM read_markers WHERE buffer_id = ?2
 		 ON CONFLICT (buffer_id) DO UPDATE SET ts = MAX(ts, excluded.ts)`,
-		// A live conversation moving in resurfaces an archived target.
-		`UPDATE buffers SET archived = 0 WHERE id = ?1 AND (SELECT archived FROM buffers WHERE id = ?2) = 0`,
-		// Cascades anything appended to `from` since the last chunk.
+		// Hidden only if both were: a live conversation resurfaces the pair.
+		`UPDATE buffers SET archived = MIN(archived, (SELECT archived FROM buffers WHERE id = ?2)) WHERE id = ?1`,
 		`DELETE FROM buffers WHERE id = ?2`,
 	} {
-		if _, err := tx.ExecContext(ctx, q, toID, fromID); err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, q, big, small); err != nil {
+			return 0, err
 		}
 	}
-	return tx.Commit()
+	// The other row is gone, so the name is free for the survivor.
+	if _, err := tx.ExecContext(ctx, `UPDATE buffers SET name = ? WHERE id = ?`, name, big); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return big, nil
 }

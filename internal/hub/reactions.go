@@ -91,24 +91,21 @@ func (h *Hub) applyReaction(ctx context.Context, c Conn, ev irc.Event, replay bo
 	}
 }
 
-// attachReactions fills in the reactions of a history page's messages with
-// one lookup for the whole page.
-func (h *Hub) attachReactions(ctx context.Context, page *HistoryData) {
-	ids := make([]string, 0, len(page.Messages))
-	for _, m := range page.Messages {
+// reactionsFor looks up the reactions of a batch of messages about to be
+// built into a history page, with one query. A lookup error only costs the
+// page its reactions.
+func (h *Hub) reactionsFor(ctx context.Context, network, buffer string, msgs []store.Message) map[string][]store.Reaction {
+	ids := make([]string, 0, len(msgs))
+	for _, m := range msgs {
 		if m.MsgID != "" && !m.Redacted {
 			ids = append(ids, m.MsgID)
 		}
 	}
-	found, err := h.store.ReactionsFor(ctx, page.Network, page.Buffer, ids)
-	if err != nil || len(found) == 0 {
-		return
+	found, err := h.store.ReactionsFor(ctx, network, buffer, ids)
+	if err != nil {
+		return nil
 	}
-	for i := range page.Messages {
-		for _, r := range found[page.Messages[i].MsgID] {
-			page.Messages[i].Reactions = append(page.Messages[i].Reactions, ReactionData{Reaction: r.Reaction, Nicks: r.Senders})
-		}
-	}
+	return found
 }
 
 // handleReact sends our reaction (or its withdrawal) to a message as a

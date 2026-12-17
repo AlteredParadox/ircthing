@@ -63,81 +63,116 @@ func validRename(c Conn, from, to string) bool {
 // applyRename handles a live RENAME: it renames (or merges) the stored
 // buffer, records the rename as a line of the channel's scrollback, tells
 // clients, and swaps the names in the stored autojoin list.
+//
+// The store work happens under bufferMutationMu — one observable mutation,
+// serialized with close_buffer like persistEvent — and that is affordable
+// because it is bounded: a rename onto a free name is one row update, and a
+// merge is one transaction that moves the SMALLER of the two buffers, capped
+// (store.RenameBuffer). A server cannot make it cost a large channel's
+// history by first creating a small buffer under the new name: the small
+// one is what moves.
 func (h *Hub) applyRename(ctx context.Context, c Conn, ev irc.Event) {
 	from, to := ev.Msg.Param(0), ev.Msg.Param(1)
 	if !validRename(c, from, to) {
 		return
 	}
-	// One observable mutation, like persistEvent: serialized with
-	// close_buffer so a client never sees the rename interleaved with one.
 	h.bufferMutationMu.Lock()
 	oldName := h.store.CanonicalBuffer(ctx, ev.Network, from, c.Fold)
 	renamed, err := h.store.RenameBuffer(ctx, ev.Network, from, to, c.Fold)
 	if err != nil {
-		h.bufferMutationMu.Unlock()
+		// Including two histories too large to merge: they stay as they
+		// are, and the channel carries on in the buffer of its new name.
 		h.errLog.persist.printf("irc[%s]: rename buffer %q to %q: %v", ev.Network, from, to, err)
-		return
 	}
-	stored, err := h.store.AppendFolded(ctx, ev.Network, to, c.Fold, storeMessage(ev))
-	if err != nil {
-		h.errLog.persist.printf("irc[%s]: persist RENAME to %q: %v", ev.Network, to, err)
+	stored, aerr := h.store.AppendFolded(ctx, ev.Network, to, c.Fold, storeMessage(ev))
+	if aerr != nil {
+		h.errLog.persist.printf("irc[%s]: persist RENAME to %q: %v", ev.Network, to, aerr)
 	}
 	newName := h.store.CanonicalBuffer(ctx, ev.Network, to, c.Fold)
 	if renamed && oldName != newName {
 		h.broadcast(envelope("buffer_renamed", 0, BufferRenamedData{Network: ev.Network, From: oldName, To: newName}))
 	}
-	if err == nil && stored.ID != 0 {
+	if aerr == nil && stored.ID != 0 {
 		h.broadcast(envelope("event", 0, eventData(stored)))
 	}
 	h.bufferMutationMu.Unlock()
 
-	h.renameAutojoin(ctx, c, ev.Network, []string{from}, to)
+	h.swapAutojoin(ctx, c, ev.Network, from, to)
 }
 
-// renameAutojoin drops channels from the stored autojoin list and, when
-// `to` is given, adds that one — a restart must rejoin the channel under
-// the name it has now. Best-effort and TryLock for the reasons spelled out
-// in persistAutojoin.
-func (h *Hub) renameAutojoin(ctx context.Context, c Conn, network string, drop []string, to string) {
+// swapAutojoin replaces a channel by another in the stored autojoin list,
+// in ONE read-modify-write: a restart must rejoin the channel under the
+// name it has now, and a failed write must leave the old entry (and its
+// key) in place rather than neither. The key of the old entry is carried
+// over unless the connection knows one for the new name. Best-effort and
+// TryLock for the reasons spelled out in persistAutojoin.
+func (h *Hub) swapAutojoin(ctx context.Context, c Conn, network, from, to string) {
 	if !h.netOps.TryLock() {
 		return
 	}
 	defer h.netOps.Unlock()
-	if err := h.updateAutojoinLocked(ctx, network, drop, nil, false, c.Fold); err != nil {
-		log.Printf("irc[%s]: persist autojoin RENAME (drop): %v", network, err)
-		return
+	key := c.ChannelKey(to)
+	if !netconf.ValidChannelKey(key) {
+		key = ""
 	}
-	if to == "" {
-		return
-	}
-	var keys map[string]string
-	if key := c.ChannelKey(to); key != "" && netconf.ValidChannelKey(key) {
-		keys = map[string]string{to: key}
-	}
-	if err := h.updateAutojoinLocked(ctx, network, []string{to}, keys, true, c.Fold); err != nil {
-		log.Printf("irc[%s]: persist autojoin RENAME (add): %v", network, err)
+	if err := h.swapAutojoinLocked(ctx, network, from, to, key, c.Fold); err != nil {
+		log.Printf("irc[%s]: persist autojoin %q -> %q: %v", network, from, to, err)
 	}
 }
+
+// maxRenameRedirects bounds the redirects remembered per connection.
+const maxRenameRedirects = 32
 
 // followRename handles "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the
 // channel we tried to join has a new name ("server implementations MAY keep
 // track of renames and send a FAIL JOIN CHANNEL_RENAMED message to clients
 // attempting to join the old channel name"). Join the new name, as the
-// spec's example does, and stop asking for the old one at every restart.
-// One JOIN per FAIL the server sends, so it cannot be turned into a loop of
-// our own making; a channel we are already in is left alone.
-func (h *Hub) followRename(ctx context.Context, c Conn, ev irc.Event) {
+// spec's example does. One JOIN per FAIL the server sends, so it cannot be
+// turned into a loop of our own making; a channel we are already in is left
+// alone.
+//
+// The stored autojoin entry is NOT touched yet: the JOIN may fail (a full
+// queue, a disconnect, a ban), and dropping the old name now would leave
+// neither saved. The redirect is remembered instead, and the old entry is
+// replaced by the new one when our own JOIN of the new name comes back
+// (takeRedirect, from persistAutojoin).
+func (h *Hub) followRename(_ context.Context, c Conn, ev irc.Event) {
 	from, to := ev.Msg.Param(2), ev.Msg.Param(3)
 	if len(ev.Msg.Params) < 5 || !validRename(c, from, to) || c.Fold(from) == c.Fold(to) {
 		return
 	}
-	h.renameAutojoin(ctx, c, ev.Network, []string{from}, "")
 	if _, _, joined := c.Channel(to); joined {
 		return
 	}
+	h.mu.Lock()
+	redirects := h.renameRedirects[ev.Network]
+	if redirects == nil {
+		redirects = make(map[string]string)
+		h.renameRedirects[ev.Network] = redirects
+	}
+	if _, known := redirects[c.Fold(to)]; known || len(redirects) < maxRenameRedirects {
+		redirects[c.Fold(to)] = strings.Clone(from)
+	}
+	h.mu.Unlock()
 	params := []string{to}
 	if key := c.ChannelKey(from); key != "" && netconf.ValidChannelKey(key) {
 		params = append(params, key)
 	}
 	_ = c.Send(&ircv4.Message{Command: "JOIN", Params: params})
+}
+
+// takeRedirect returns (and forgets) the old channel name whose
+// CHANNEL_RENAMED redirect led to our JOIN of channel, or "".
+func (h *Hub) takeRedirect(network, folded string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	old := h.renameRedirects[network][folded]
+	delete(h.renameRedirects[network], folded)
+	return old
+}
+
+func (h *Hub) clearRedirects(network string) {
+	h.mu.Lock()
+	delete(h.renameRedirects, network)
+	h.mu.Unlock()
 }

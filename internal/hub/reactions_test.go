@@ -18,7 +18,10 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,5 +219,67 @@ func TestReactRequestRefused(t *testing.T) {
 		if sent := rh.conn.sentMsgs(); len(sent) != 0 {
 			t.Fatalf("%s: sent %v", tc.name, sent)
 		}
+	}
+}
+
+// A reaction withdrawn live stays withdrawn when history is replayed
+// afterwards and the replayed page holds only the older "react".
+func TestReactionsReplayDoesNotUndoAWithdrawal(t *testing.T) {
+	rh := newReactHarness(t, nil)
+	rh.feed(
+		"@time=2026-07-15T00:00:10.000Z;+reply=m1;+draft/react=👍 :alice!u@h TAGMSG #go",
+		"@time=2026-07-15T00:00:20.000Z;+reply=m1;+draft/unreact=👍 :alice!u@h TAGMSG #go",
+	)
+	recv(t, rh.s, "reaction")
+	if push := decode[ReactionPush](t, recv(t, rh.s, "reaction")); !push.Removed {
+		t.Fatalf("second push = %+v, want the withdrawal", push)
+	}
+	rh.feed(
+		":srv BATCH +r1 chathistory #go",
+		"@batch=r1;time=2026-07-15T00:00:10.000Z;+reply=m1;+draft/react=👍 :alice!u@h TAGMSG #go",
+		":srv BATCH -r1",
+	)
+	recv(t, rh.s, "history_changed")
+	if got := rh.stored("#go", "m1"); len(got) != 0 {
+		t.Fatalf("after the replay: %+v, want the reaction still withdrawn", got)
+	}
+}
+
+// A history page is bounded by what it weighs WITH its reactions: a page of
+// heavily reacted messages is cut short (keeping the newest), not sent
+// oversized.
+func TestHistoryPayloadBoundCountsReactions(t *testing.T) {
+	const n = 40
+	var msgs []store.Message
+	reactions := make(map[string][]store.Reaction)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("m%02d", i)
+		msgs = append(msgs, store.Message{ID: int64(i + 1), Network: "libera", Target: "#go", Time: time.UnixMilli(int64(1000 + i)), MsgID: id, Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #go :hi"})
+		var senders []string
+		for j := 0; j < 64; j++ {
+			senders = append(senders, strings.Repeat("n", 120)+fmt.Sprintf("%02d%02d", i, j))
+		}
+		// 64 distinct reactions, each from 64 long nicks: ~0.5 MiB a message.
+		for j := 0; j < 64; j++ {
+			reactions[id] = append(reactions[id], store.Reaction{Reaction: fmt.Sprintf("r%02d", j), Senders: senders})
+		}
+	}
+	bare := boundedHistoryPage("libera", "#go", msgs, n, historyBackward, nil, nil)
+	if len(bare.Messages) != n {
+		t.Fatalf("without reactions the page holds %d messages, want all %d", len(bare.Messages), n)
+	}
+	page := boundedHistoryPage("libera", "#go", msgs, n, historyBackward, nil, reactions)
+	enc, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc) > maxHistoryPayloadBytes+4096 {
+		t.Fatalf("page with reactions encodes to %d bytes, over the %d bound", len(enc), maxHistoryPayloadBytes)
+	}
+	if len(page.Messages) >= n || !page.HasMore {
+		t.Fatalf("page kept %d of %d messages (has_more=%v), want it cut short", len(page.Messages), n, page.HasMore)
+	}
+	if k := len(page.Messages); k > 0 && page.Messages[k-1].MsgID != fmt.Sprintf("m%02d", n-1) {
+		t.Fatalf("a backward page must keep the NEWEST messages; last is %q", page.Messages[k-1].MsgID)
 	}
 }

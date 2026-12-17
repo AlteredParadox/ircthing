@@ -158,14 +158,21 @@ type Hub struct {
 	// fault would otherwise emit one log line per message (see logLimiter).
 	errLog storeErrLogs
 
+	// histSendMu makes "record the kind of a CHATHISTORY request, then
+	// enqueue it" one step across goroutines (the hub loop and sessions both
+	// issue them), so the per-target FIFO of kinds is in wire order. Taken
+	// before mu, never the other way round. See histsync.go.
+	histSendMu sync.Mutex
+
 	mu                sync.Mutex
 	networks          map[string]Conn
-	states            map[string]string          // last known connection state per network
-	presence          map[string]map[string]bool // network -> monitored nick -> online (MONITOR)
-	motdWanted        map[string][]string        // queued explicit /motd targets per network ("" = untargeted)
-	histSync          map[string]*histSync       // connection-scoped chathistory bookkeeping per network
-	procs             map[string]*netProc        // running network lifecycles
-	recoveryRows      map[string]int64           // synthetic stopped label -> invalid DB rowid
+	states            map[string]string            // last known connection state per network
+	presence          map[string]map[string]bool   // network -> monitored nick -> online (MONITOR)
+	motdWanted        map[string][]string          // queued explicit /motd targets per network ("" = untargeted)
+	histSync          map[string]*histSync         // connection-scoped chathistory bookkeeping per network
+	renameRedirects   map[string]map[string]string // network -> folded new channel -> old name (see followRename)
+	procs             map[string]*netProc          // running network lifecycles
+	recoveryRows      map[string]int64             // synthetic stopped label -> invalid DB rowid
 	sessions          map[*Session]struct{}
 	queuedBytes       atomic.Int64
 	sessionQueueBytes int64
@@ -237,6 +244,7 @@ func New(st *store.Store) *Hub {
 		presence:          make(map[string]map[string]bool),
 		motdWanted:        make(map[string][]string),
 		histSync:          make(map[string]*histSync),
+		renameRedirects:   make(map[string]map[string]string),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -315,6 +323,7 @@ func (h *Hub) Run(ctx context.Context, c Conn) error {
 					h.clearPresence(ev.Network)
 					h.clearMOTD(ev.Network)
 					h.clearHistSync(ev.Network)
+					h.clearRedirects(ev.Network)
 				}
 				h.onState(ctx, c, ev, reg)
 			case irc.EventMessage:
@@ -550,7 +559,7 @@ func (h *Hub) onMessage(ctx context.Context, c Conn, ev irc.Event, histBatches m
 		// <name> <time>" lines. Anything else in it is not history of any
 		// buffer and is dropped rather than filed under an empty target.
 		if ev.Msg.Command == "CHATHISTORY" {
-			h.onHistoryTarget(ctx, c, ev, batch)
+			h.onHistoryTarget(ctx, c, ev)
 		}
 		return nil
 	}
@@ -845,6 +854,17 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) {
 	if len(chans) == 0 {
 		return
 	}
+	if add && len(chans) == 1 {
+		// Our JOIN of a channel a CHANNEL_RENAMED redirect sent us to: the
+		// destination is confirmed, so the old entry is replaced by it in
+		// one write (see followRename).
+		if old := h.takeRedirect(ev.Network, c.Fold(chans[0])); old != "" {
+			if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
+				log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
+			}
+			return
+		}
+	}
 	if err := h.updateAutojoinLocked(ctx, ev.Network, chans, keys, add, c.Fold); err != nil {
 		log.Printf("irc[%s]: persist autojoin %s %d chans: %v", ev.Network, ev.Msg.Command, len(chans), err)
 	}
@@ -930,6 +950,26 @@ func replayTarget(m *ircv4.Message, batchTarget string, c Conn) (string, bool) {
 	return t, true
 }
 
+// contextBufferOnReplay keeps a replayed +channel-context message with the
+// copy stored when it arrived live. Whether the tag is honoured depends on
+// who is in the channel at that moment (channelContext), and that can
+// differ between live delivery and a later history replay: the sender has
+// left, say, so the replay would now be filed under their query — a second
+// copy, since msgids are only unique per buffer. If the line carries the
+// tag and its msgid is already stored on this network, it goes wherever
+// that copy is (and is dropped there as a duplicate).
+func (h *Hub) contextBufferOnReplay(ctx context.Context, c Conn, ev irc.Event, target string) string {
+	msgid := ev.Msg.Tags["msgid"]
+	if msgid == "" || clientTag(ev.Msg, contextTagNames) == "" {
+		return target
+	}
+	stored, found, err := h.store.MessageByMsgID(ctx, ev.Network, msgid)
+	if err != nil || !found {
+		return target
+	}
+	return stored.Target
+}
+
 // persistBuffer resolves the buffer an event persists into. During replay
 // the buffer is the batch target, which is authoritative and independent of
 // the nick we used when these messages were sent — re-deriving from the
@@ -964,6 +1004,9 @@ func (h *Hub) persistEvent(ctx context.Context, c Conn, ev irc.Event, replay boo
 	target, ok := persistBuffer(ev, c, replay, batch, h.queryOpenFn(ctx, ev.Network, c))
 	if !ok {
 		return nil
+	}
+	if replay {
+		target = h.contextBufferOnReplay(ctx, c, ev, target)
 	}
 	// A buffer just closed from the UI must not be re-created by traffic
 	// that was already in flight (our own PART echo, or any straggler
@@ -1320,6 +1363,28 @@ type histBatch struct {
 	starTouched bool
 }
 
+// moreHistory decides whether a finished replay batch may be followed by
+// more history. The spec (2026-05): servers "MAY return more or fewer
+// [messages than the limit] due to implementation constraints. The
+// draft/chathistory-end tag indicates whether more messages are available."
+//
+//   - The batch carried the tag: no.
+//   - It was empty: no — there is nothing to anchor a next request on, and
+//     nothing came back.
+//   - Otherwise yes, whatever its size. A short page is not the end: a
+//     server that sends the tag sends it on the LAST page only, so the
+//     absence of the tag on a short page is the one signal we get that more
+//     follows — and a server that never sends the tag at all may still cut a
+//     page short. Stopping on a short page leaves a gap nothing ever
+//     revisits (later resumes anchor on newer rows).
+//
+// The price is one extra request, answered by an empty batch, per target
+// that had anything new, on servers that do not send the tag. Paging stays
+// bounded by maxBackfillPages either way.
+func moreHistory(b *histBatch) bool {
+	return !b.end && b.count > 0
+}
+
 // maxBackfillPages bounds paginated backfill per target per connection:
 // at the default 100-message pages a reconnect catches up on 1000
 // messages, the hot-scrollback scale. Older remainders stay reachable by
@@ -1458,6 +1523,16 @@ func clampBatchRef(s string) string {
 // state is per connection (reset on registration in Run).
 func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData) bool {
 	m := ev.Msg
+	// An accumulation for THIS nick that outlived whoisTimeout is dropped
+	// before anything looks it up — otherwise a WHOIS whose 318 never came
+	// would be reused by the next reply for the same nick: its account,
+	// flags and extra lines would leak into the new card, a WHOWAS would be
+	// swallowed by it, and a late 318 would flush stale data. (sweepWhois
+	// covers the other nicks, but only when a new slot is being opened.)
+	switch m.Command {
+	case "311", "312", "313", "314", "317", "318", "319", "330", "335", "338", "369", "378", "671", "276", "320", "379", "301":
+		expireWhois(whois, c.Fold(clampServerInfo(m.Param(1))), ev.Time)
+	}
 	switch m.Command {
 	case "314": // RPL_WHOWASUSER: a WHOWAS entry for this nick begins
 		// A WHOWAS entry is 314 "optionally followed by other numerics
@@ -1530,6 +1605,14 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 // replies that never end (maxOpenWhois) would silently swallow every later
 // WHOIS until the next reconnect.
 const whoisTimeout = time.Minute
+
+// expireWhois drops the accumulation under key if it is older than
+// whoisTimeout.
+func expireWhois(whois map[string]*WhoisData, key string, now time.Time) {
+	if w := whois[key]; w != nil && !now.IsZero() && !w.opened.IsZero() && now.Sub(w.opened) > whoisTimeout {
+		delete(whois, key)
+	}
+}
 
 // sweepWhois drops accumulations older than whoisTimeout. It runs when a
 // new one is about to open, which is the only time the bound matters.
@@ -1754,9 +1837,6 @@ func (h *Hub) trackHistoryBatch(ctx context.Context, ev irc.Event, c Conn, batch
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "chathistory":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
 			b.kind = h.claimHistory(ev.Network, c.Fold(b.target))
-			if b.end {
-				h.noteHistEndTag(ev.Network)
-			}
 		}
 	case strings.HasPrefix(ref, "+") && ev.Msg.Param(1) == "draft/chathistory-targets":
 		if b := openHistoryBatch(ev, ref[1:], batches); b != nil {
@@ -1800,7 +1880,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	delete(batches, id)
 	switch b.kind {
 	case histTargets:
-		h.finishTargets(ctx, c, b)
+		h.finishTargets(ctx, c)
 		return
 	case histBefore:
 		// Strictly older rows: nothing a client has loaded is invalidated,
@@ -1811,6 +1891,11 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
 		h.markJoinHistoryRead(ctx, c, b)
 	}
+	if b.kind == histDiscover {
+		// The conversation TARGETS pointed at is stored now (or the server
+		// had nothing after all): it no longer holds the watermark back.
+		h.resolveDiscovery(ctx, c, b.target)
+	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
 	// target: a hostile server can close a chathistory batch for an
@@ -1819,7 +1904,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	_, known := pages[key]
 	if !known && len(pages) >= maxBackfillTargets {
 		// Drop the follow-up rather than track a new target.
-	} else if b.kind == histAfter && h.moreHistory(ev.Network, b, c.HistoryPageSize()) && b.lastTS > 0 && pages[key] < maxBackfillPages {
+	} else if b.kind == histAfter && moreHistory(b) && b.lastTS > 0 && pages[key] < maxBackfillPages {
 		// Only a resume (AFTER) page is followed forward. A LATEST page is
 		// already the newest there is; what lies before it is fetched on
 		// request (see fetchOlder).
@@ -2157,7 +2242,40 @@ func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, r
 	if ok && starBatch != nil {
 		starBatch.starTouched = true
 	}
-	return ok, buffer
+	if ok {
+		return true, buffer
+	}
+	// Neither the correspondent's buffer nor "*": a private message carrying
+	// +channel-context was filed in the channel it named (channelContext),
+	// and its redaction — a private REDACT like the message — must find it
+	// there, or the deleted text stays readable and searchable in the
+	// channel. Only a row that was relocated that way qualifies: a private
+	// REDACT is never allowed to reach an ordinary message of some buffer
+	// just because the msgid matches.
+	if relocated, found := h.relocatedByContext(ctx, ev.Network, msgid); found {
+		ok, err = h.store.SetRedacted(ctx, ev.Network, relocated, msgid, reason)
+		if err != nil {
+			h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, relocated, err)
+			return false, relocated
+		}
+		return ok, relocated
+	}
+	return false, buffer
+}
+
+// relocatedByContext finds the buffer of a stored message that was filed
+// there because of its +channel-context tag (its stored line still carries
+// the tag and its wire target is not that buffer).
+func (h *Hub) relocatedByContext(ctx context.Context, network, msgid string) (string, bool) {
+	stored, found, err := h.store.MessageByMsgID(ctx, network, msgid)
+	if err != nil || !found || stored.Redacted {
+		return "", false
+	}
+	line, perr := ircv4.ParseMessage(stored.Raw)
+	if perr != nil || clientTag(line, contextTagNames) == "" || line.Param(0) == stored.Target {
+		return "", false
+	}
+	return stored.Target, true
 }
 
 func eventData(m store.Message) EventData {
@@ -2412,8 +2530,17 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 // parseServerTime parses a server-time tag value. It also accepts a leap
 // second — the server-time spec's own example is
 // "@time=2012-06-30T23:59:60.419Z" — which Go's parser rejects as "second
-// out of range": such a stamp is read as the same instant one second past
-// :59, instead of being discarded for the receipt time.
+// out of range", so that such a message is not discarded for the receipt
+// time.
+//
+// A leap second has no instant of its own in Unix time, so it is pinned to
+// the LAST millisecond before the minute rolls over (23:59:59.999), not
+// pushed one second forward. Forward would put it after real messages from
+// the first second of the next day, and — used as the exclusive cursor of a
+// timestamp-only CHATHISTORY AFTER — make the resume skip them. Pinned back,
+// everything that really came later still sorts and resumes after it; the
+// cost is that messages within the leap second share one timestamp and keep
+// their arrival order.
 func parseServerTime(v string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err == nil {
@@ -2422,7 +2549,7 @@ func parseServerTime(v string) (time.Time, error) {
 	// YYYY-MM-DDThh:mm:60…: the seconds field sits at bytes 17–18.
 	if len(v) >= 20 && v[10] == 'T' && v[16] == ':' && v[17:19] == "60" {
 		if t, lerr := time.Parse(time.RFC3339Nano, v[:17]+"59"+v[19:]); lerr == nil {
-			return t.Add(time.Second), nil
+			return t.Truncate(time.Second).Add(999 * time.Millisecond), nil
 		}
 	}
 	return time.Time{}, err

@@ -20,6 +20,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,8 +155,9 @@ func (sh *syncHarness) register() {
 
 // CHATHISTORY TARGETS at registration discovers a direct-message
 // conversation we hold no buffer for and fetches its latest page; channels,
-// known buffers and our own nick are left alone. The window's upper bound is
-// persisted as the next window's start only once the server has answered.
+// known buffers and our own nick are left alone. The watermark is saved only
+// when the reply has ended AND the discovered page has arrived, and it is
+// the SERVER's time of the newest target dealt with.
 func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 	sh := newSyncHarness(t)
 	sh.seed("bob", "pm", 4000)
@@ -169,11 +171,9 @@ func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 	}
 	from, _ := strconv.ParseInt(f[1], 10, 64)
 	to, _ := strconv.ParseInt(f[2], 10, 64)
-	if to < before || from != to-targetsLookback.Milliseconds() {
-		t.Fatalf("first-ever window = [%d, %d], want a %v lookback ending now", from, to, targetsLookback)
-	}
-	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != "" {
-		t.Fatalf("watermark saved before the server answered: %q", v)
+	wantFrom := before - targetsLookback.Milliseconds()
+	if from < wantFrom || from > wantFrom+5000 || to < before {
+		t.Fatalf("first-ever window = [%d, %d], want a %v lookback from now and an end not before now", from, to, targetsLookback)
 	}
 
 	sh.feed(
@@ -188,14 +188,17 @@ func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 	if got := sh.other(2, "targets reply"); got[1] != "LATEST carol" {
 		t.Fatalf("discovery request = %q, want LATEST carol", got[1])
 	}
-	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != f[2] {
-		t.Fatalf("watermark = %q, want the window's upper bound %s", v, f[2])
+	// carol's page has not arrived: nothing may be saved yet, or a drop now
+	// would leave her conversation outside every later window.
+	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != "" {
+		t.Fatalf("watermark saved while a discovery is still in flight: %q", v)
 	}
 	if m, _ := sh.h.store.Latest(sh.ctx, "libera", "AlteredParadox", 5); len(m) != 0 {
 		t.Fatalf("a stray line in the targets batch was persisted: %+v", m)
 	}
 
-	// The LATEST reply creates the query buffer and stays unread.
+	// The LATEST reply creates the query buffer, stays unread, and
+	// completes the round.
 	sh.feed(
 		":srv BATCH +l1 chathistory carol",
 		"@batch=l1;msgid=c1;time=2026-07-15T00:00:04.000Z :carol!u@h PRIVMSG AlteredParadox :are you there?",
@@ -212,50 +215,158 @@ func TestTargetsDiscoversUnknownQueries(t *testing.T) {
 	if mk, _ := sh.h.store.ReadMarker(sh.ctx, "libera", "carol"); !mk.IsZero() {
 		t.Fatalf("a discovered direct message was marked read (%v)", mk)
 	}
+	carolAt := time.Date(2026, 7, 15, 0, 0, 4, 0, time.UTC).UnixMilli()
+	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != strconv.FormatInt(carolAt, 10) {
+		t.Fatalf("watermark = %q, want the newest target time %d", v, carolAt)
+	}
 
-	// The next registration's window starts at the saved watermark (minus
-	// the skew overlap), not at the lookback.
+	// The next registration's window starts exactly at the watermark.
 	sh.conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting}
 	sh.register()
 	got = sh.other(3, "second registration")
-	f2 := strings.Fields(got[2])
-	from2, _ := strconv.ParseInt(f2[1], 10, 64)
-	if from2 != to-targetsOverlap.Milliseconds() {
-		t.Fatalf("second window starts at %d, want watermark %d minus the overlap", from2, to)
+	if f2 := strings.Fields(got[2]); f2[1] != strconv.FormatInt(carolAt, 10) {
+		t.Fatalf("second window starts at %s, want the watermark %d", f2[1], carolAt)
 	}
 }
 
-// A TARGETS reply that filled the page without draft/chathistory-end may
-// have been cut short (the listing runs oldest-first), so the watermark
-// only advances to the newest target time it covered; the next registration
-// continues from there instead of skipping the rest.
-func TestTargetsWatermarkStopsAtATruncatedReply(t *testing.T) {
-	sh := newSyncHarness(t)
-	set := func(until int64) {
-		sh.h.mu.Lock()
-		sh.h.histStateLocked("libera").targetsUntil = until
-		sh.h.mu.Unlock()
-	}
-	watermark := func() string {
+// The watermark never passes a conversation that was not fetched: a
+// discovery that cannot be queued holds it just below that target, and a
+// connection lost before a discovery's page arrives saves nothing at all —
+// either way the next registration still has that conversation in its window.
+func TestTargetsWatermarkWaitsForUnfetchedConversations(t *testing.T) {
+	watermark := func(sh *syncHarness) string {
 		v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera"))
 		return v
 	}
-	ps := sh.conn.HistoryPageSize()
+	at := func(sec int) string {
+		return strconv.FormatInt(time.Date(2026, 7, 15, 0, 0, sec, 0, time.UTC).UnixMilli(), 10)
+	}
 
-	set(9000)
-	sh.h.finishTargets(sh.ctx, sh.conn, &histBatch{kind: histTargets, count: ps, lastTS: 4000})
-	if got := watermark(); got != "4000" {
-		t.Fatalf("full page, no end tag: watermark = %q, want 4000", got)
+	// LATEST for dave cannot be queued (order in the reply does not matter).
+	sh := newSyncHarness(t)
+	sh.register()
+	sh.other(1, "registration")
+	sh.conn.mu.Lock()
+	sh.conn.histRefuse = true
+	sh.conn.mu.Unlock()
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS #late 2026-07-15T00:00:09.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS dave 2026-07-15T00:00:05.000Z",
+		"@batch=t1 :srv CHATHISTORY TARGETS #early 2026-07-15T00:00:02.000Z",
+		":srv BATCH -t1",
+	)
+	sh.other(2, "refused discovery")
+	want := strconv.FormatInt(time.Date(2026, 7, 15, 0, 0, 5, 0, time.UTC).UnixMilli()-1, 10)
+	deadline := time.Now().Add(5 * time.Second)
+	for watermark(sh) != want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
 	}
-	set(9000)
-	sh.h.finishTargets(sh.ctx, sh.conn, &histBatch{kind: histTargets, count: ps, lastTS: 4000, end: true})
-	if got := watermark(); got != "9000" {
-		t.Fatalf("full page with end tag: watermark = %q, want 9000", got)
+	if got := watermark(sh); got != want {
+		t.Fatalf("watermark = %q, want %s: just below dave (%s), although #late is newer", got, want, at(5))
 	}
-	// A targets batch we did not ask for moves nothing.
-	sh.h.finishTargets(sh.ctx, sh.conn, &histBatch{kind: histTargets, count: 1, lastTS: 100})
-	if got := watermark(); got != "9000" {
-		t.Fatalf("unsolicited batch: watermark = %q, want 9000", got)
+
+	// The connection drops with erin's page still outstanding.
+	sh = newSyncHarness(t)
+	sh.register()
+	sh.other(1, "registration")
+	sh.feed(
+		":srv BATCH +t1 draft/chathistory-targets",
+		"@batch=t1 :srv CHATHISTORY TARGETS erin 2026-07-15T00:00:05.000Z",
+		":srv BATCH -t1",
+	)
+	sh.other(2, "discovery sent")
+	sh.conn.ch <- irc.Event{Network: "libera", Kind: irc.EventState, State: irc.StateConnecting}
+	sh.register()
+	sh.other(3, "re-registration")
+	if got := watermark(sh); got != "" {
+		t.Fatalf("watermark = %q after a drop mid-discovery, want none saved", got)
+	}
+	// A refused discovery (FAIL) does not hold the watermark back for good.
+	sh.feed(
+		":srv BATCH +t2 draft/chathistory-targets",
+		"@batch=t2 :srv CHATHISTORY TARGETS erin 2026-07-15T00:00:05.000Z",
+		":srv BATCH -t2",
+	)
+	sh.other(4, "second discovery")
+	sh.feed(":srv FAIL CHATHISTORY INVALID_TARGET LATEST erin :Messages could not be retrieved")
+	for watermark(sh) != at(5) && time.Now().Before(deadline.Add(5*time.Second)) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := watermark(sh); got != at(5) {
+		t.Fatalf("watermark = %q after the discovery was refused, want %s", got, at(5))
+	}
+}
+
+// Closing a query with purge must not have the next TARGETS reply re-open
+// it: the watermark moves past its last message, so only something said
+// AFTER that brings the conversation back.
+func TestPurgedQueryIsNotRediscovered(t *testing.T) {
+	sh := newSyncHarness(t)
+	lastAt := time.Date(2026, 7, 15, 0, 0, 30, 0, time.UTC).UnixMilli()
+	sh.seed("frank", "f1", lastAt)
+	purge := true
+	sh.s.Handle(sh.ctx, request(t, "close_buffer", 1, BufferRef{Network: "libera", Buffer: "frank", Purge: &purge}))
+	recv(t, sh.s, "ok", "buffer_closed")
+	if v, _ := sh.h.store.Setting(sh.ctx, targetsSettingKey("libera")); v != strconv.FormatInt(lastAt, 10) {
+		t.Fatalf("watermark after the purge = %q, want the conversation's last message time %d", v, lastAt)
+	}
+	sh.register()
+	got := sh.other(1, "registration")
+	if f := strings.Fields(got[0]); f[1] != strconv.FormatInt(lastAt, 10) {
+		t.Fatalf("window starts at %s, want %d — the purged conversation falls outside it", f[1], lastAt)
+	}
+	// A channel close, or an archive, moves nothing.
+	sh2 := newSyncHarness(t)
+	sh2.seed("#chan", "c1", lastAt)
+	sh2.seed("gina", "g1", lastAt)
+	keep := false
+	sh2.s.Handle(sh2.ctx, request(t, "close_buffer", 1, BufferRef{Network: "libera", Buffer: "#chan", Purge: &purge}))
+	recv(t, sh2.s, "ok", "buffer_closed")
+	sh2.s.Handle(sh2.ctx, request(t, "close_buffer", 2, BufferRef{Network: "libera", Buffer: "gina", Purge: &keep}))
+	recv(t, sh2.s, "ok", "buffer_closed")
+	if v, _ := sh2.h.store.Setting(sh2.ctx, targetsSettingKey("libera")); v != "" {
+		t.Fatalf("watermark = %q after closing a channel and archiving a query, want none", v)
+	}
+}
+
+// Requests are issued from the hub loop and from sessions at once; the
+// per-target FIFO of kinds must nevertheless be in the order the requests
+// reached the wire, or replies would be finished as the wrong kind.
+func TestHistoryRequestOrderMatchesWireOrder(t *testing.T) {
+	sh := newSyncHarness(t)
+	// The AFTER sender is slow between being recorded and reaching the wire
+	// — the window in which, unserialized, the LATEST sender overtakes it.
+	sh.conn.afterDelay = 2 * time.Millisecond
+	recorded := func() int {
+		sh.h.mu.Lock()
+		defer sh.h.mu.Unlock()
+		hs := sh.h.histSync["libera"]
+		if hs == nil {
+			return 0
+		}
+		return len(hs.pending["#go"])
+	}
+	kindOf := map[string]histKind{"AFTER #go": histAfter, "LATEST #go": histLatest}
+	for round := 0; round < 20; round++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); sh.h.requestAfter(sh.conn, "#go", 1000, "") }()
+		// Let the AFTER get recorded (it is now dawdling before its send),
+		// then issue the LATEST.
+		for recorded() == 0 {
+			time.Sleep(50 * time.Microsecond)
+		}
+		go func() { defer wg.Done(); sh.h.requestLatest(sh.conn, "#go") }()
+		wg.Wait()
+
+		wire := sh.conn.histWireOrder()
+		wire = wire[len(wire)-2:]
+		for i, sent := range wire {
+			if got := sh.h.claimHistory("libera", "#go"); got != kindOf[sent] {
+				t.Fatalf("round %d: reply %d would be finished as kind %d, but the request on the wire was %q", round, i, got, sent)
+			}
+		}
 	}
 }
 
@@ -388,5 +499,40 @@ func TestHistoryRepliesPairWithRequestsInOrder(t *testing.T) {
 	)
 	if older := decode[HistoryOlderData](t, recv(t, sh.s, "history_older")); older.Count != 1 {
 		t.Fatalf("second reply: history_older = %+v", older)
+	}
+}
+
+// A BEFORE the server never answers must not leave "load older history"
+// acknowledged but dead until the next reconnect: once beforeBusyTTL has
+// passed, the next request goes out again (and the stale one is no longer
+// waited for).
+func TestFetchOlderRetriesAfterAnUnansweredRequest(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.seed("#go", "old", 5000)
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 1, FetchOlderReq{Network: "libera", Buffer: "#go"}))
+	recv(t, sh.s, "ok")
+	sh.other(1, "first fetch_older")
+
+	// Inside the TTL a repeat is acknowledged without sending.
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 2, FetchOlderReq{Network: "libera", Buffer: "#go"}))
+	recv(t, sh.s, "ok")
+	sh.other(1, "repeat inside the TTL")
+
+	// No reply ever comes; the TTL passes.
+	sh.h.mu.Lock()
+	sh.h.histStateLocked("libera").beforeBusy["#go"] = time.Now().Add(-beforeBusyTTL - time.Second)
+	sh.h.mu.Unlock()
+	if more, pending := sh.h.upstreamOlder("libera", "#go"); !more || pending {
+		t.Fatalf("after the TTL: more=%v pending=%v, want the offer back and nothing pending", more, pending)
+	}
+	sh.s.Handle(sh.ctx, request(t, "fetch_older", 3, FetchOlderReq{Network: "libera", Buffer: "#go"}))
+	recv(t, sh.s, "ok")
+	sh.other(2, "retry after the TTL")
+	// Exactly one BEFORE is awaited, not two.
+	if got := sh.h.claimHistory("libera", "#go"); got != histBefore {
+		t.Fatalf("first claim = %d, want the BEFORE", got)
+	}
+	if got := sh.h.claimHistory("libera", "#go"); got != histAfter {
+		t.Fatalf("second claim = %d, want nothing outstanding", got)
 	}
 }

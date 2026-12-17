@@ -787,6 +787,9 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 	if c := s.hub.network(d.Network); c != nil {
 		fold = c.Fold
 	}
+	// The newest row of a conversation about to be purged, so the TARGETS
+	// watermark can be moved past it afterwards (see purgedWatermark).
+	purgedUpTo := s.hub.purgedWatermark(ctx, d.Network, d.Buffer, purge, fold)
 	if purge {
 		// The bulk of the history goes first, WITHOUT bufferMutationMu: every
 		// network's live appends hold that mutex, and the store releases its
@@ -825,6 +828,7 @@ func (s *Session) handleCloseBuffer(ctx context.Context, env Envelope) {
 		return
 	}
 	d.Buffer = canonical
+	s.hub.raiseTargetsWatermark(ctx, d.Network, purgedUpTo)
 	s.push(envelope("ok", env.Seq, d))
 	s.hub.broadcast(envelope("buffer_closed", 0, d))
 	// A pending push for a buffer the user just closed (either mode)
@@ -899,6 +903,53 @@ func (h *Hub) updateAutojoinLocked(ctx context.Context, network string, channels
 	}
 	nc.Channels = out
 	nc.ChannelKeys = outKeys
+	canonical, err := json.Marshal(nc)
+	if err != nil {
+		return err
+	}
+	return h.store.PutNetworkConfig(ctx, network, string(canonical))
+}
+
+// swapAutojoinLocked replaces the channel `from` by `to` in a network's
+// stored autojoin list with ONE read-modify-write; the caller holds netOps.
+// `to` is added even if `from` was not stored (we are in it now). Its key is
+// `key` when given, else the key stored for `from`, else whatever `to`
+// already had.
+func (h *Hub) swapAutojoinLocked(ctx context.Context, network, from, to, key string, fold func(string) string) error {
+	stored, found, err := h.store.NetworkConfig(ctx, network)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("no stored definition")
+	}
+	if stored.Oversized {
+		return fmt.Errorf("stored definition exceeds the safe size limit")
+	}
+	nc, err := netconf.Parse([]byte(stored.Config))
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		for ch, k := range nc.ChannelKeys {
+			if fold(ch) == fold(from) {
+				key = k
+				break
+			}
+		}
+	}
+	chans, dropped := editChannelList(nc.Channels, []string{from}, false, fold)
+	keys, keysDropped := editChannelKeys(nc.ChannelKeys, chans, []string{from}, nil, false, fold)
+	chans, added := editChannelList(chans, []string{to}, true, fold)
+	var newKeys map[string]string
+	if key != "" {
+		newKeys = map[string]string{to: key}
+	}
+	keys, keysAdded := editChannelKeys(keys, chans, []string{to}, newKeys, true, fold)
+	if !dropped && !added && !keysDropped && !keysAdded {
+		return nil
+	}
+	nc.Channels, nc.ChannelKeys = chans, keys
 	canonical, err := json.Marshal(nc)
 	if err != nil {
 		return err

@@ -1233,8 +1233,10 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 		return
 	}
 
-	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around)
-	s.hub.attachReactions(ctx, &page)
+	// Reactions are looked up BEFORE the page is cut to its payload bound,
+	// so their bytes count towards it (see historyPageBuilder).
+	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around,
+		s.hub.reactionsFor(ctx, d.Network, d.Buffer, msgs))
 	if direction == historyBackward && !page.HasMore {
 		// The local store ends here; the server may not (see fetch_older).
 		page.UpstreamMore, page.UpstreamPending = s.hub.upstreamOlder(d.Network, d.Buffer)
@@ -1278,7 +1280,7 @@ const (
 // enforcing an encoded payload limit. That detail is essential for Before:
 // retaining the oldest prefix would create a permanent gap between the page
 // and its anchor on the next request.
-func boundedHistoryPage(network, buffer string, msgs []store.Message, limit int, direction historyDirection, around *Cursor) HistoryData {
+func boundedHistoryPage(network, buffer string, msgs []store.Message, limit int, direction historyDirection, around *Cursor, reactions map[string][]store.Reaction) HistoryData {
 	page := HistoryData{Network: network, Buffer: buffer, Messages: []EventData{}}
 	countMore := len(msgs) > limit
 	if countMore {
@@ -1289,7 +1291,7 @@ func boundedHistoryPage(network, buffer string, msgs []store.Message, limit int,
 			msgs = msgs[:limit]
 		}
 	}
-	b := newHistoryPageBuilder(&page, msgs)
+	b := newHistoryPageBuilder(&page, msgs, reactions)
 	switch direction {
 	case historyBackward:
 		b.selectBackward()
@@ -1311,7 +1313,11 @@ type historyPageBuilder struct {
 	used   int   // encoded bytes admitted so far
 }
 
-func newHistoryPageBuilder(page *HistoryData, msgs []store.Message) *historyPageBuilder {
+// reactions (by msgid, may be nil) are attached to their events here, before
+// each event's encoded cost is taken: a page is bounded by what it weighs
+// WITH its reactions, and stays a correctly directed prefix or suffix of
+// the history when they make it shorter.
+func newHistoryPageBuilder(page *HistoryData, msgs []store.Message, reactions map[string][]store.Reaction) *historyPageBuilder {
 	b := &historyPageBuilder{
 		page:   page,
 		events: make([]EventData, len(msgs)),
@@ -1321,6 +1327,11 @@ func newHistoryPageBuilder(page *HistoryData, msgs []store.Message) *historyPage
 	b.used = len(base)
 	for i, m := range msgs {
 		b.events[i] = eventData(m)
+		if !m.Redacted {
+			for _, r := range reactions[m.MsgID] {
+				b.events[i].Reactions = append(b.events[i].Reactions, ReactionData{Reaction: r.Reaction, Nicks: r.Senders})
+			}
+		}
 		enc, _ := json.Marshal(b.events[i])
 		b.costs[i] = len(enc)
 	}

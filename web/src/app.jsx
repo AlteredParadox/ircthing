@@ -1199,6 +1199,15 @@ export function App() {
 		on("buffer_renamed", (d) => {
 			const wasActive = activeKeyRef.current === bufKey(d.network, d.from);
 			forgetBuffer(d.network, d.from);
+			// The destination may already be loaded here (a buffer of that
+			// name existed and the two were merged): its cached history is
+			// stale too, and an in-flight load of it would install the
+			// pre-merge page. Drop it so it reloads.
+			const toKey = bufKey(d.network, d.to);
+			historyGen.current[toKey] = (historyGen.current[toKey] || 0) + 1;
+			failedHistory.current.delete(toKey);
+			setMsgs((m) => dropBufferMsgs(m, toKey));
+			setLoadTick((t) => t + 1);
 			if (wasActive) {
 				// forgetBuffer moved the selection to a neighbour; the
 				// selection that matters is the renamed buffer, made last.
