@@ -184,9 +184,13 @@ type Hub struct {
 	motdWanted      map[string][]string                  // queued explicit /motd targets per network ("" = untargeted)
 	histSync        map[string]*histSync                 // connection-scoped chathistory bookkeeping per network
 	renameRedirects map[string]map[string]renameRedirect // network -> folded new channel -> pending redirect (see followRename)
-	procs           map[string]*netProc                  // running network lifecycles
-	recoveryRows    map[string]int64                     // synthetic stopped label -> invalid DB rowid
-	sessions        map[*Session]struct{}
+	// renamedTo is, per network, folded old channel name -> current name,
+	// for history batches that were open when the rename arrived (see
+	// renamedTarget). Guarded by mu; cleared with renameRedirects.
+	renamedTo    map[string]map[string]string
+	procs        map[string]*netProc // running network lifecycles
+	recoveryRows map[string]int64    // synthetic stopped label -> invalid DB rowid
+	sessions     map[*Session]struct{}
 	// Presence (presence.go): absent is "no browser attached, grace over";
 	// awayTimer (guarded by mu) is the grace running; awayOn is the setting,
 	// loaded once.
@@ -272,6 +276,7 @@ func newHub(st *store.Store) *Hub {
 		motdWanted:        make(map[string][]string),
 		histSync:          make(map[string]*histSync),
 		renameRedirects:   make(map[string]map[string]renameRedirect),
+		renamedTo:         make(map[string]map[string]string),
 		procs:             make(map[string]*netProc),
 		recoveryRows:      make(map[string]int64),
 		sessions:          make(map[*Session]struct{}),
@@ -1041,6 +1046,11 @@ func (h *Hub) persistEvent(ctx context.Context, c Conn, ev irc.Event, replay boo
 	if !replay {
 		h.bufferMutationMu.Lock()
 		defer h.bufferMutationMu.Unlock()
+	}
+	if replay && batch != nil {
+		// The channel this history batch is for may have been renamed since
+		// the batch opened: its remaining lines belong under the new name.
+		batch.target = h.renamedTarget(ev.Network, c, batch.target)
 	}
 	target, ok := persistBuffer(ev, c, replay, batch, h.queryOpenFn(ctx, ev.Network, c))
 	if !ok {
@@ -1958,6 +1968,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		return
 	}
 	delete(batches, id)
+	b.target = h.renamedTarget(ev.Network, c, b.target) // renamed while the batch was open
 	h.announceTouched(ctx, ev.Network, c, b)
 	switch b.kind {
 	case histTargets:

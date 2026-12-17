@@ -87,6 +87,7 @@ func (h *Hub) applyReaction(ctx context.Context, c Conn, ev irc.Event, replay bo
 		h.broadcast(envelope("reaction", 0, ReactionPush{
 			Network: ev.Network, Buffer: buffer, MsgID: clampDetach(parent),
 			Nick: clampDetach(m.Prefix.Name), Reaction: strings.Clone(value), Removed: !add,
+			Casemapping: casemappingOf(c.Fold),
 		}))
 	}
 }
@@ -150,6 +151,7 @@ func (s *Session) handleReact(ctx context.Context, env Envelope) {
 		if changed, err := s.hub.store.SetReactionFolded(ctx, d.Network, buffer, d.MsgID, conn.Nick(), d.Reaction, time.Now(), !d.Remove, conn.Fold); err == nil && changed {
 			s.hub.broadcast(envelope("reaction", 0, ReactionPush{
 				Network: d.Network, Buffer: buffer, MsgID: d.MsgID, Nick: conn.Nick(), Reaction: d.Reaction, Removed: d.Remove,
+				Casemapping: casemappingOf(conn.Fold),
 			}))
 		}
 	}

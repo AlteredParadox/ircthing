@@ -1415,8 +1415,11 @@ export function App() {
 
 		// Someone (possibly us, via the echo) added or withdrew a reaction.
 		on("reaction", (raw) => {
-			// Who reacted is compared as THIS network compares nicks.
-			const d = { ...raw, fold: foldFor(networksRef.current[raw.network]?.casemapping) };
+			// Who reacted is compared as THIS network compares nicks. The
+			// push says how (casemapping): the buffer-list snapshot that also
+			// carries it can lag a (re)connect, and a change applied with a
+			// guessed mapping could remove the wrong person for good.
+			const d = { ...raw, fold: foldFor(raw.casemapping ?? networksRef.current[raw.network]?.casemapping) };
 			const key = bufKey(d.network, d.buffer);
 			rememberReaction(reactionLog.current, key, d);
 			setMsgs((m) => {
