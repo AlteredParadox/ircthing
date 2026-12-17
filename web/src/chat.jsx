@@ -279,6 +279,24 @@ function displayText(ev, statusHost) {
 	return t;
 }
 
+// topNote is what sits above the first row. Once the locally stored
+// history is exhausted it either offers to fetch more from the IRC server
+// (draft/chathistory BEFORE — an explicit action, never tied to scrolling),
+// reports that fetch in progress, or marks the true beginning.
+function topNote(msgs, count, onFetchOlder) {
+	if (!msgs?.loaded) return <div class="top-note">loading…</div>;
+	if (!msgs.reachedTop || !count) return null;
+	if (msgs.olderPending) return <div class="top-note">fetching older history from the server…</div>;
+	if (msgs.upstreamMore) {
+		return (
+			<div class="top-note">
+				<button type="button" class="top-more" onClick={onFetchOlder}>Load older history from the server</button>
+			</div>
+		);
+	}
+	return <div class="top-note">beginning of history</div>;
+}
+
 // makeEstimate builds the row-height estimator for the current preferences.
 // `metrics` is the row geometry the list measured off the live stylesheet
 // (width, line height, padding, glyph advance, prefix width), so the estimate
@@ -614,9 +632,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		handleComposerEnter(e);
 	}
 
-	const header = msgs?.loaded
-		? (msgs.reachedTop && list.length > 0 && <div class="top-note">beginning of history</div>)
-		: <div class="top-note">loading…</div>;
+	const header = topNote(msgs, list.length, () => onLoadOlder({ upstream: true }));
 
 	return (
 		<>

@@ -295,6 +295,8 @@ func (s *Session) Handle(ctx context.Context, env Envelope) {
 		s.handleTyping(ctx, env)
 	case "get_history":
 		s.handleGetHistory(ctx, env)
+	case "fetch_older":
+		s.handleFetchOlder(ctx, env)
 	case "search":
 		s.handleSearch(ctx, env)
 	case "get_read_marker":
@@ -1177,7 +1179,35 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 	}
 
 	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around)
+	if direction == historyBackward && !page.HasMore {
+		// The local store ends here; the server may not (see fetch_older).
+		page.UpstreamMore, page.UpstreamPending = s.hub.upstreamOlder(d.Network, d.Buffer)
+	}
 	s.push(envelope("history", env.Seq, page))
+}
+
+// handleFetchOlder starts an upstream CHATHISTORY BEFORE for a buffer whose
+// local history is exhausted — an explicit user action, never automatic
+// (see Hub.fetchOlder). The page itself arrives via "history_older".
+func (s *Session) handleFetchOlder(ctx context.Context, env Envelope) {
+	var d FetchOlderReq
+	if err := json.Unmarshal(env.Data, &d); err != nil || d.Network == "" || d.Buffer == "" {
+		s.push(errEnvelope(env.Seq, "bad_request", "fetch_older needs network and buffer"))
+		return
+	}
+	if _, ok := s.conn(env.Seq, d.Network); !ok {
+		return
+	}
+	switch s.hub.fetchOlder(ctx, d.Network, d.Buffer) {
+	case olderRequested:
+		s.push(envelope("ok", env.Seq, nil))
+	case olderExhausted:
+		s.push(errEnvelope(env.Seq, "no_more_history", "the server has no older history for this buffer"))
+	case olderSendFailed:
+		s.push(errEnvelope(env.Seq, "send_failed", "could not request older history; try again"))
+	default:
+		s.push(errEnvelope(env.Seq, "unavailable", "this network does not offer server-side history for this buffer"))
+	}
 }
 
 type historyDirection uint8
