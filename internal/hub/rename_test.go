@@ -337,3 +337,72 @@ func TestChannelRenameRedirectEdgeCases(t *testing.T) {
 		t.Fatalf("malformed redirects changed something: autojoin %q, sent %v", got, c.sentMsgs())
 	}
 }
+
+// Two saved names that redirect to the same channel, and a chain whose
+// middle name is saved as well: all of them leave the saved list when the
+// JOIN is confirmed, so parting the channel is not undone at the next start
+// by a leftover old name. A muted channel stays muted under its new name.
+func TestChannelRenameAliasesAndMute(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{
+		Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox",
+		Channels: []string{"#alias1", "#alias2", "#first", "#middle", "#other"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	channels := func() string {
+		got, _, err := h.store.NetworkConfig(ctx, "libera")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed netconf.Network
+		if err := json.Unmarshal([]byte(got.Config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(parsed.Channels, ",")
+	}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}}
+
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #alias1 #real :renamed"))
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #alias2 #real :renamed"))
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #real"))
+	if got := channels(); got != "#first,#middle,#other,#real" {
+		t.Fatalf("autojoin after two aliases converged = %q, want both gone and #real saved", got)
+	}
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #first #middle :renamed"))
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #middle #last :renamed again"))
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h JOIN #last"))
+	if got := channels(); got != "#other,#real,#last" {
+		t.Fatalf("autojoin after a chain with a saved middle name = %q, want #first and #middle both gone", got)
+	}
+	// Parting then leaves nothing that would reopen either channel.
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h PART #real"))
+	h.persistAutojoin(ctx, c, msg(":AlteredParadox!u@h PART #last"))
+	if got := channels(); got != "#other" {
+		t.Fatalf("autojoin after parting = %q, want only #other", got)
+	}
+
+	// The mute follows a rename.
+	blob, _ := json.Marshal(FiltersData{Ignores: map[string][]string{}, Mutes: []string{"libera\n#quiet", "libera\n#else"}})
+	if err := h.store.SetSetting(ctx, filtersKey, string(blob)); err != nil {
+		t.Fatal(err)
+	}
+	h.renameMute(ctx, "libera", "#quiet", "#hush")
+	h.renameMute(ctx, "libera", "#never-muted", "#x") // nothing to move
+	v, _ := h.store.Setting(ctx, filtersKey)
+	var d FiltersData
+	if err := json.Unmarshal([]byte(v), &d); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(d.Mutes, ","); got != "libera\n#else,libera\n#hush" {
+		t.Fatalf("mutes after the rename = %q, want #quiet's mute under #hush", got)
+	}
+}
