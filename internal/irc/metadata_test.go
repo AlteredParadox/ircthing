@@ -203,19 +203,55 @@ func TestMetadataSyncWhenNamesComplete(t *testing.T) {
 	if got := wireOf(m.dueMetadataSyncs(now.Add(time.Hour))); got != "" {
 		t.Fatalf("synced twice for one NAMES: %q", got)
 	}
-	asked := 1
+	// Each later completion is a fresh reason to sync, however many came
+	// before: the retry limit is for a server answering "later" in a row.
 	for i := 0; i < 20; i++ {
 		m.noteNamesComplete("#meta", now)
-		if wireOf(m.dueMetadataSyncs(now)) != "" {
-			asked++
+		if wireOf(m.dueMetadataSyncs(now)) != "METADATA #meta SYNC" {
+			t.Fatalf("NAMES completion %d did not sync the channel", i+2)
 		}
 	}
-	if asked != metaSyncAttempts {
-		t.Fatalf("%d syncs of one channel on one connection, want at most %d", asked, metaSyncAttempts)
+	// ...and such a run of deferrals ends, then starts over with the next one.
+	for i := 0; i < 20; i++ {
+		m.noteSyncLater(ircv4.MustParseMessage(":srv 774 AlteredParadox #meta 1"), now)
+		m.dueMetadataSyncs(now.Add(time.Second))
+	}
+	if m.metaSyncs["#meta"].attempts != metaSyncAttempts {
+		t.Fatalf("attempts = %d after repeated deferrals, want the limit %d", m.metaSyncs["#meta"].attempts, metaSyncAttempts)
+	}
+	m.noteNamesComplete("#meta", now)
+	if wireOf(m.dueMetadataSyncs(now)) != "METADATA #meta SYNC" || m.metaSyncs["#meta"].attempts != 0 {
+		t.Fatal("a fresh NAMES completion after exhausted retries did not start over")
 	}
 	m.noteNamesComplete("", now)
 	if len(m.metaSyncs) != 1 {
 		t.Fatalf("%d sync entries, want just the channel's", len(m.metaSyncs))
+	}
+}
+
+// The subscription is sent whenever the capability is on and we have not
+// subscribed on this connection — also when the server introduces the
+// capability after registration, or takes it away and brings it back.
+func TestMetadataSubscribesWhenTheCapabilityAppears(t *testing.T) {
+	m, err := NewManager(Config{Addr: "irc.test:6697", TLS: true, Nick: "AlteredParadox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := wireOf(m.ensureMetadataSub()); got != "" {
+		t.Fatalf("subscribed without the capability: %q", got)
+	}
+	m.caps.Store(map[string]bool{metadataCap: true}) // CAP NEW ... ACK after registration
+	if got := wireOf(m.ensureMetadataSub()); got != "METADATA * SUB avatar display-name" {
+		t.Fatalf("capability enabled: %q", got)
+	}
+	if got := wireOf(m.ensureMetadataSub()); got != "" {
+		t.Fatalf("subscribed twice: %q", got)
+	}
+	m.caps.Store(map[string]bool{}) // CAP DEL
+	m.ensureMetadataSub()
+	m.caps.Store(map[string]bool{metadataCap: true})
+	if got := wireOf(m.ensureMetadataSub()); got == "" {
+		t.Fatal("no subscription after the capability came back")
 	}
 }
 

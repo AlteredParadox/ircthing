@@ -64,10 +64,28 @@ type userMeta struct {
 	avatar      string
 }
 
-// metadataSubscribe is sent once registered: without a subscription the
-// server tells us nothing ("By default, this subscription list is empty").
+// metadataSubscribe is sent once the capability is on: without a
+// subscription the server tells us nothing ("By default, this subscription
+// list is empty").
 func metadataSubscribe() *ircv4.Message {
 	return newMsg("METADATA", "*", "SUB", metaAvatar, metaDisplayName)
+}
+
+// ensureMetadataSub returns the subscription to send when the capability
+// is enabled and we have not subscribed on this connection — at
+// registration, and also when the server introduces the capability later
+// (CAP NEW, acknowledged after registration). A capability that went away
+// (CAP DEL) is subscribed to again if it returns. Connection goroutine only.
+func (m *Manager) ensureMetadataSub() []*ircv4.Message {
+	if !m.CapEnabled(metadataCap) {
+		m.metaSubscribed = false
+		return nil
+	}
+	if m.metaSubscribed {
+		return nil
+	}
+	m.metaSubscribed = true
+	return []*ircv4.Message{metadataSubscribe()}
 }
 
 // clampMeta bounds and detaches a value; an over-long one is dropped whole
@@ -213,8 +231,8 @@ func (r *roster) withMeta(key string, m Member) Member {
 // (dueMetadataSyncs), like the other deferred work of the connection.
 
 // maxMetaSyncs bounds the targets waiting for a sync, maxMetaSyncDelay how
-// far ahead a server may push one, and metaSyncAttempts how often one
-// target is retried per connection.
+// far ahead a server may push one, and metaSyncAttempts how many times in a
+// row one sync is retried when the server keeps answering "later".
 const (
 	maxMetaSyncs     = 256
 	maxMetaSyncDelay = 10 * time.Minute
@@ -246,9 +264,12 @@ func (m *Manager) noteSyncLater(in *ircv4.Message, now time.Time) {
 		s = &metaSync{}
 		m.metaSyncs[key] = s
 	}
+	// attempts counts the times in a row the server has put this sync off;
+	// a fresh reason to sync (noteNamesComplete, a join flood) starts over.
 	if s.attempts >= metaSyncAttempts {
 		return // the server keeps putting us off: stop asking
 	}
+	s.attempts++
 	s.due, s.waiting = now.Add(delay), true
 }
 
@@ -285,8 +306,8 @@ func (m *Manager) joinSync(nick, channel string, now time.Time) *ircv4.Message {
 	}
 	key := m.isup.Fold(clampRoster(channel))
 	if s, known := m.metaSyncs[key]; known {
-		if !s.waiting && s.attempts < metaSyncAttempts {
-			s.due, s.waiting = now.Add(metaChannelDelay), true
+		if !s.waiting {
+			s.due, s.waiting, s.attempts = now.Add(metaChannelDelay), true, 0
 		}
 	} else if len(m.metaSyncs) < maxMetaSyncs {
 		m.metaSyncs[key] = &metaSync{due: now.Add(metaChannelDelay), waiting: true}
@@ -315,8 +336,8 @@ func (m *Manager) noteNamesComplete(channel string, now time.Time) {
 		s = &metaSync{}
 		m.metaSyncs[key] = s
 	}
-	if !s.waiting && s.attempts < metaSyncAttempts {
-		s.due, s.waiting = now, true
+	if !s.waiting {
+		s.due, s.waiting, s.attempts = now, true, 0
 	}
 }
 
@@ -326,7 +347,6 @@ func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 	for target, s := range m.metaSyncs {
 		if s.waiting && !now.Before(s.due) {
 			s.waiting = false
-			s.attempts++
 			out = append(out, newMsg("METADATA", target, "SYNC"))
 		}
 	}

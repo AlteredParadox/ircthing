@@ -171,6 +171,8 @@ type Manager struct {
 	// users who join (see joinSync); connection goroutine only.
 	metaJoinTokens int
 	metaJoinAt     time.Time
+	// metaSubscribed: METADATA SUB has been sent on this connection.
+	metaSubscribed bool
 	namesReq       map[string]bool
 	namesGen       uint64
 
@@ -1823,11 +1825,9 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	// Attendance may have changed while we were registering, or the pre-
 	// registration AWAY was not possible (draft/pre-away).
 	m.SyncPresence()
-	if m.CapEnabled(metadataCap) {
-		// Subscriptions start empty: ask for the keys we show.
-		if err := lc.send([]*ircv4.Message{metadataSubscribe()}); err != nil {
-			return err
-		}
+	// Subscriptions start empty: ask for the keys we show (draft/metadata-2).
+	if err := lc.send(m.ensureMetadataSub()); err != nil {
+		return err
 	}
 
 	readDone := make(chan error, 1)
@@ -1881,6 +1881,7 @@ func (m *Manager) register(ctx context.Context, lc *liveConn) (*handshake, error
 	m.resetAway()
 	m.metaSyncs = make(map[string]*metaSync)
 	m.metaJoinTokens, m.metaJoinAt = 0, time.Time{}
+	m.metaSubscribed = false
 	if err := lc.send(hs.start()); err != nil {
 		return nil, err
 	}
@@ -2108,6 +2109,11 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 			}
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
+			return err
+		}
+		// draft/metadata-2 may have just been acknowledged (CAP NEW after
+		// registration): subscribe then, not only at registration.
+		if err := lc.send(m.ensureMetadataSub()); err != nil {
 			return err
 		}
 	}
