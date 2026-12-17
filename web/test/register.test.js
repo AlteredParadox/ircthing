@@ -16,7 +16,7 @@
 
 import { deepStrictEqual as eq, strictEqual as is } from "node:assert";
 import { test } from "node:test";
-import { heldCredentials, registrationProblem, registrationSendFailed, registrationStep, registrationTimeout, requestOutcome } from "../src/accountreg.js";
+import { REGISTRATION_START, registrationProblem, registrationSent, registrationStep, registrationTimeout, requestOutcome } from "../src/accountreg.js";
 
 test("registrationProblem applies what the capability says", () => {
 	const ok = { account: "me", email: "", password: "hunter2" };
@@ -36,99 +36,111 @@ test("registrationProblem applies what the capability says", () => {
 	is(registrationProblem({ custom_name: true }, { ...ok, account: "two words" }), "The account name cannot be empty or contain spaces.");
 });
 
-test("registrationStep follows the server's answers", () => {
-	const sending = { phase: "sending", note: "", error: "", pending: "register" };
-	eq(registrationStep(sending, { step: "register", result: "success", message: "Registered" }), { phase: "done", note: "Registered", error: "", pending: "" });
-	const verify = registrationStep(sending, { step: "register", result: "verification_required", message: "Check your mail" });
-	eq(verify, { phase: "verify", note: "Check your mail", error: "", pending: "" });
-	eq(registrationStep(sending, { step: "register", result: "failed", code: "ACCOUNT_EXISTS", message: "Taken" }),
-		{ phase: "form", note: "", error: "Taken (ACCOUNT_EXISTS)", pending: "" });
-	// A wrong code returns to the code prompt, keeping the server's hint.
-	const verifying = { ...verify, phase: "verifying", pending: "verify" };
-	eq(registrationStep(verifying, { step: "verify", result: "failed", code: "INVALID_CODE", message: "Wrong code" }),
-		{ phase: "verify", note: "Check your mail", error: "Wrong code (INVALID_CODE)", pending: "" });
-	eq(registrationStep(verifying, { step: "verify", result: "success", message: "" }), { phase: "done", note: "", error: "", pending: "" });
-	// Answers nobody is waiting for change nothing; nor does an answer to
-	// the other step.
-	const idle = { phase: "form", note: "", error: "", pending: "" };
-	is(registrationStep(idle, { step: "register", result: "success", message: "x" }), idle);
-	is(registrationStep(verify, { step: "verify", result: "failed", code: "X", message: "x" }), verify);
-	is(registrationStep(sending, { step: "verify", result: "success" }), sending);
-	is(registrationStep(sending, { step: "register", result: "something-new" }), sending);
+const first = { account: "me", password: "first-pw" };
+const sending = { ...REGISTRATION_START, phase: "sending" };
+const timeout = new Error("timeout"); // no code: the hub did not answer
+const busy = { code: "busy", message: "still waiting" };
+
+test("an acknowledged request is the exchange; its answers complete it", () => {
+	is(requestOutcome(undefined), "accepted");
+	is(requestOutcome(busy), "refused");
+	is(requestOutcome(timeout), "uncertain");
+	// Nothing is owned until the hub acknowledges: an answer before that is
+	// somebody else's.
+	is(registrationStep(sending, { step: "register", result: "success" }), sending);
+	const owned = registrationSent(sending, "register", first, undefined);
+	is(owned.pending, "register");
+	eq(owned.cred, first);
+	const done = registrationStep(owned, { step: "register", result: "success", message: "Registered" });
+	is(done.phase, "done");
+	eq(done.cred, first);
+	// Verification: the credentials stay with the exchange through the code step.
+	let v = registrationStep(owned, { step: "register", result: "verification_required", message: "Check your mail" });
+	is(v.phase, "verify");
+	is(v.note, "Check your mail");
+	is(v.pending, "");
+	v = registrationSent({ ...v, phase: "verifying" }, "verify", null, undefined);
+	is(v.pending, "verify");
+	eq(v.cred, first);
+	// A wrong code returns to the code prompt and keeps the credentials.
+	const wrong = registrationStep(v, { step: "verify", result: "failed", code: "INVALID_CODE", message: "Wrong code" });
+	is(wrong.phase, "verify");
+	is(wrong.error, "Wrong code (INVALID_CODE)");
+	eq(wrong.cred, first);
+	is(registrationStep(v, { step: "verify", result: "success" }).phase, "done");
+	// An answer to the other step, or an unknown result, changes nothing.
+	is(registrationStep(owned, { step: "verify", result: "success" }), owned);
+	is(registrationStep(owned, { step: "register", result: "something-new" }), owned);
 });
 
-test("an answer that comes after the dialog stopped waiting still completes the exchange", () => {
-	const timedOut = registrationTimeout({ phase: "sending", note: "", error: "", pending: "register" });
+test("a late answer still completes the exchange after the dialog stopped waiting", () => {
+	const owned = registrationSent(sending, "register", first, undefined);
+	const timedOut = registrationTimeout(owned);
 	is(timedOut.phase, "form");
 	is(timedOut.pending, "register");
 	is(/No answer/.test(timedOut.error), true);
-	// The account WAS created and wants a code: the dialog must get there,
-	// not offer the registration form for a second REGISTER.
-	eq(registrationStep(timedOut, { step: "register", result: "verification_required", message: "Check your mail" }),
-		{ phase: "verify", note: "Check your mail", error: "", pending: "" });
-	eq(registrationStep(timedOut, { step: "register", result: "success", message: "ok" }),
-		{ phase: "done", note: "ok", error: "", pending: "" });
-	// A late failure is shown where the dialog is, and settles what was owed.
-	const failed = registrationStep(timedOut, { step: "register", result: "failed", code: "X", message: "no" });
-	is(failed.phase, "form");
-	is(failed.pending, "");
-	const v = registrationTimeout({ phase: "verifying", note: "Check your mail", error: "", pending: "verify" });
-	is(v.phase, "verify");
-	is(v.pending, "verify");
-	is(v.note, "Check your mail");
-	const idle = { phase: "verify", note: "x", error: "", pending: "" };
+	is(registrationStep(timedOut, { step: "register", result: "verification_required", message: "m" }).phase, "verify");
+	const done = registrationStep(timedOut, { step: "register", result: "success", message: "ok" });
+	is(done.phase, "done");
+	eq(done.cred, first);
+	const idle = { ...REGISTRATION_START, phase: "verify" };
 	is(registrationTimeout(idle), idle);
 });
 
 // Timeout, an edited retry refused as busy, then the ORIGINAL request's
 // success: the dialog finishes with the credentials the server received.
-test("a refused retry does not replace the credentials of the accepted request", () => {
-	const first = { account: "me", password: "first-pw" };
-	let held = heldCredentials({ account: "", password: "" }, first, "accepted");
-	let state = registrationTimeout({ phase: "sending", note: "", error: "", pending: "register" });
-	// The user edits the password and submits again; the hub answers busy.
-	held = heldCredentials(held, { account: "me", password: "edited-pw" }, requestOutcome({ code: "busy" }));
-	eq(held, first);
-	// The first request's answer arrives and completes the exchange.
-	state = registrationStep(state, { step: "register", result: "success", message: "ok" });
-	is(state.phase, "done");
-	is(held.password, "first-pw");
+test("a retry refused as busy does not replace the owned exchange's credentials", () => {
+	let st = registrationTimeout(registrationSent(sending, "register", first, undefined));
+	st = registrationSent({ ...st, phase: "sending" }, "register", { account: "me", password: "edited-pw" }, busy);
+	is(st.pending, "register");
+	eq(st.cred, first);
+	is(st.phase, "form");
+	st = registrationStep(st, { step: "register", result: "success", message: "ok" });
+	is(st.phase, "done");
+	is(st.cred.password, "first-pw");
 });
 
-// The hub's acknowledgment never arrives (the browser's connection stalled)
-// — but the command went out and the server accepted it. That is not a
-// refusal: the exchange stays pending with its credentials, and the outcome
-// still completes it. An explicit refusal does settle it.
-test("an acknowledgment that times out keeps the exchange; a refusal ends it", () => {
-	is(requestOutcome(undefined), "accepted");
-	is(requestOutcome({ code: "unavailable", message: "no" }), "refused");
-	is(requestOutcome(new Error("timeout")), "uncertain");
+// A freshly opened dialog whose request is refused as busy owns nothing: the
+// answer to the closed dialog's request is delivered to this session too,
+// and must not be taken — there are no credentials here to install.
+test("a fresh dialog refused as busy does not claim another exchange's answer", () => {
+	const st = registrationSent(sending, "register", { account: "me", password: "new-dialog-pw" }, busy);
+	is(st.pending, "");
+	is(st.cred, null);
+	is(st.error, "still waiting");
+	is(registrationStep(st, { step: "register", result: "success", message: "ok" }), st);
+});
 
-	const sending = { phase: "sending", note: "", error: "", pending: "register" };
-	const attempt = { account: "me", password: "sent-pw" };
-	// No acknowledgment.
-	let state = registrationSendFailed(sending, new Error("timeout"));
-	let held = heldCredentials({ account: "", password: "" }, attempt, requestOutcome(new Error("timeout")));
-	is(state.phase, "form");
-	is(state.pending, "register");
-	is(/No acknowledgment/.test(state.error), true);
-	eq(held, attempt);
-	// The server did get it, and wants a code: the dialog gets there.
-	state = registrationStep(state, { step: "register", result: "verification_required", message: "Check your mail" });
-	eq(state, { phase: "verify", note: "Check your mail", error: "", pending: "" });
-	// Same for a VERIFY whose acknowledgment is lost.
-	const v = registrationSendFailed({ phase: "verifying", note: "Check your mail", error: "", pending: "verify" }, new Error("timeout"));
+// Failed REGISTER -> corrected retry -> its acknowledgment times out -> the
+// server accepted it. The password installed is the corrected one: a failed
+// attempt's credentials are retired with it.
+test("a failed registration's credentials never supply a later one", () => {
+	let st = registrationSent(sending, "register", { account: "me", password: "rejected-pw" }, undefined);
+	st = registrationStep(st, { step: "register", result: "failed", code: "WEAK_PASSWORD", message: "too weak" });
+	is(st.phase, "form");
+	is(st.pending, "");
+	is(st.cred, null);
+	const corrected = { account: "me", password: "corrected-pw" };
+	st = registrationSent({ ...st, phase: "sending" }, "register", corrected, timeout);
+	is(st.pending, "register");
+	eq(st.cred, corrected);
+	is(/No acknowledgment/.test(st.error), true);
+	st = registrationStep(st, { step: "register", result: "success", message: "ok" });
+	is(st.phase, "done");
+	is(st.cred.password, "corrected-pw");
+});
+
+// A lost acknowledgment for VERIFY keeps the exchange too; an explicit
+// refusal of a request changes nothing about what is owned.
+test("lost acknowledgments keep the exchange; refusals change nothing", () => {
+	let v = { ...REGISTRATION_START, phase: "verifying", note: "Check your mail", cred: first };
+	v = registrationSent(v, "verify", null, timeout);
 	is(v.phase, "verify");
 	is(v.pending, "verify");
+	eq(v.cred, first);
 	is(registrationStep(v, { step: "verify", result: "success", message: "ok" }).phase, "done");
-
-	// An explicit refusal: nothing is owed, and its credentials are not kept.
-	const refused = registrationSendFailed(sending, { code: "unavailable", message: "needs TLS" });
+	const refused = registrationSent(sending, "register", first, { code: "unavailable", message: "needs TLS" });
 	is(refused.pending, "");
+	is(refused.cred, null);
 	is(refused.error, "needs TLS");
-	eq(heldCredentials({ account: "", password: "" }, attempt, "refused"), { account: "", password: "" });
-	// "busy" leaves the EARLIER exchange owed.
-	is(registrationSendFailed({ phase: "sending", note: "", error: "", pending: "register" }, { code: "busy", message: "wait" }).pending, "register");
-	// An uncertain retry does not displace credentials already held.
-	eq(heldCredentials(attempt, { account: "me", password: "retry-pw" }, "uncertain"), attempt);
 });

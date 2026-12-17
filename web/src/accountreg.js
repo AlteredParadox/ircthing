@@ -34,27 +34,83 @@ export function registrationProblem(info, { account, email, password }) {
 	return "";
 }
 
-// registrationStep folds one "account_registration" push into the dialog's
-// state: { phase, note, error, pending }. Phases: "form" (fill in and send),
-// "sending", "verify" (the server wants a code), "verifying", "done".
+// The dialog's state is { phase, note, error, pending, cred }.
 //
-// pending names the exchange whose answer is still owed ("register" |
-// "verify" | ""), separately from the phase: the dialog stops WAITING after
-// a while (registrationTimeout), but the answer can still come — the hub
-// keeps the request's slot until it does — and must then complete the
-// exchange it belongs to. So a push counts while its step is pending,
-// whatever the phase shows.
-export function registrationStep(state, ev) {
+// phase is what is shown: "form" (fill in and send), "sending", "verify"
+// (the server wants a code), "verifying", "done".
+//
+// pending and cred describe the EXCHANGE this dialog owns, if any: the step
+// whose answer the server still owes ("register" | "verify" | ""), and the
+// credentials that went out with its REGISTER. They are set together and
+// only when the hub has acknowledged the request (or may have — see
+// registrationSent), and they are what decides whether a server answer is
+// ours and which password a success installs. What is typed in the fields
+// plays no part after that.
+export const REGISTRATION_START = { phase: "form", note: "", error: "", pending: "", cred: null };
+
+// requestOutcome classifies how a request to the hub ended:
+//
+//	"accepted"  — the hub acknowledged it: the command went to the server.
+//	"refused"   — the hub answered with an error (busy, not available, not
+//	              sent): the command did NOT go to the server.
+//	"uncertain" — no answer from the hub in time (the browser's connection
+//	              stalled or dropped). The command may well have gone out.
+export function requestOutcome(error) {
+	if (!error) return "accepted";
+	return error.code ? "refused" : "uncertain";
+}
+
+// registrationSent folds the hub's reaction to a request into the state.
+// step is "register" or "verify"; attempt the credentials a REGISTER went
+// out with; error the rejection, or undefined for an acknowledgment.
+//
+//   - Accepted: this dialog now owns the exchange — its step is pending,
+//     and for a REGISTER its credentials are the attempt's.
+//   - Refused: nothing went to the server, so nothing changes hands. An
+//     exchange this dialog already owns stays owned (a retry answered
+//     "busy" while the first request is still open); a dialog that owns
+//     none — freshly opened while another's request is open — still owns
+//     none, and will not take that request's answer for its own.
+//   - Uncertain: the command may have gone out. If the dialog owns no
+//     exchange it takes this one, so the server's outcome can complete it;
+//     one it already owns is left alone.
+export function registrationSent(state, step, attempt, error) {
+	const outcome = requestOutcome(error);
 	const waiting = state.phase === "sending" || state.phase === "verifying";
-	const owed = state.pending || (state.phase === "sending" ? "register" : state.phase === "verifying" ? "verify" : "");
-	if (!owed || (ev.step && ev.step !== owed)) return state;
+	const back = waiting ? (state.phase === "verifying" ? "verify" : "form") : state.phase;
+	const own = (st) => ({ ...st, pending: step, cred: step === "register" ? attempt : st.cred });
+	if (outcome === "accepted") return own(state);
+	if (outcome === "refused") {
+		return { ...state, phase: back, error: error.message || "The request could not be sent." };
+	}
+	const lost = "No acknowledgment of the request. It may still have gone out — if the server answers, this dialog will pick it up.";
+	return { ...(state.pending ? state : own(state)), phase: back, error: lost };
+}
+
+// registrationStep folds one "account_registration" push into the state.
+// A push counts only for the exchange this dialog owns: the step that is
+// pending. It does not matter what the dialog is showing — it may have
+// stopped waiting (registrationTimeout) — and a dialog that owns nothing
+// ignores every push.
+//
+// A failed REGISTER ends the exchange and retires its credentials: they
+// were refused, and must never be what a LATER registration installs. A
+// failed VERIFY keeps them — the account exists and still needs its code.
+export function registrationStep(state, ev) {
+	if (!state.pending || (ev.step && ev.step !== state.pending)) return state;
 	const said = ev.message || "";
-	if (ev.result === "success") return { phase: "done", note: said, error: "", pending: "" };
-	if (ev.result === "verification_required") return { phase: "verify", note: said, error: "", pending: "" };
+	if (ev.result === "success") return { ...state, phase: "done", note: said, error: "", pending: "" };
+	if (ev.result === "verification_required") return { ...state, phase: "verify", note: said, error: "", pending: "" };
 	if (ev.result === "failed") {
-		const error = (said || "The server refused the request.") + (ev.code ? ` (${ev.code})` : "");
-		const back = owed === "verify" ? "verify" : "form";
-		return { phase: waiting ? back : state.phase, note: state.note, error, pending: "" };
+		const waiting = state.phase === "sending" || state.phase === "verifying";
+		const registering = state.pending === "register";
+		return {
+			...state,
+			phase: waiting ? (registering ? "form" : "verify") : state.phase,
+			error: (said || "The server refused the request.") + (ev.code ? ` (${ev.code})` : ""),
+			pending: "",
+			cred: registering ? null : state.cred,
+		};
 	}
 	return state;
 }
@@ -66,58 +122,13 @@ export function registrationStep(state, ev) {
 export const REGISTRATION_WAIT_MS = 45000;
 
 // registrationTimeout is what the dialog falls back to when no answer came:
-// the step it was on, with an explanation. Not waiting: unchanged.
+// the step it was on, with an explanation. The exchange stays owned, so a
+// late answer still completes it. Not waiting: unchanged.
 export function registrationTimeout(state) {
 	if (state.phase !== "sending" && state.phase !== "verifying") return state;
-	const verifying = state.phase === "verifying";
-	return {
-		phase: verifying ? "verify" : "form",
-		note: state.note,
-		error: "No answer from the server yet. If it still comes, this dialog will pick it up; a new attempt is refused until it does or the network reconnects.",
-		// Still owed: see registrationStep.
-		pending: verifying ? "verify" : "register",
-	};
-}
-
-// A request to the hub ends one of three ways, and they are not alike:
-//
-//	"accepted"  — the hub acknowledged it: the command went to the server.
-//	"refused"   — the hub answered with an error (busy, not available, not
-//	              sent): the command did NOT go to the server.
-//	"uncertain" — no answer from the hub in time (the browser's connection
-//	              stalled or dropped). The command may well have gone out,
-//	              and the server may have accepted it.
-export function requestOutcome(error) {
-	if (!error) return "accepted";
-	return error.code ? "refused" : "uncertain";
-}
-
-// heldCredentials is the rule for which credentials a finished registration
-// installs: those of the request that reached the server. An accepted
-// request's replace what was held; a refused one's replace nothing; an
-// uncertain one's are kept only if nothing is held yet — an earlier request
-// that is still owed its answer keeps its own.
-export function heldCredentials(held, attempt, outcome) {
-	if (outcome === "accepted") return attempt;
-	if (outcome === "uncertain" && !held.password) return attempt;
-	return held;
-}
-
-// registrationSendFailed folds a request that was not acknowledged into the
-// dialog's state. An explicit refusal settles it — nothing is owed (unless
-// it was "busy": then an EARLIER exchange is, and stays so). No answer at
-// all settles nothing: the exchange stays pending, so that the server's
-// outcome, if it comes, still completes it.
-export function registrationSendFailed(state, error) {
-	const waiting = state.phase === "sending" || state.phase === "verifying";
-	const outcome = requestOutcome(error);
-	const owed = state.pending || (state.phase === "verifying" ? "verify" : state.phase === "sending" ? "register" : "");
 	return {
 		...state,
-		phase: waiting ? (state.phase === "verifying" ? "verify" : "form") : state.phase,
-		error: outcome === "refused"
-			? error.message || "The request could not be sent."
-			: "No acknowledgment of the request. It may still have gone out — if the server answers, this dialog will pick it up.",
-		pending: outcome === "refused" && error.code !== "busy" ? "" : owed,
+		phase: state.phase === "verifying" ? "verify" : "form",
+		error: "No answer from the server yet. If it still comes, this dialog will pick it up; a new attempt is refused until it does or the network reconnects.",
 	};
 }

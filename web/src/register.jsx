@@ -14,8 +14,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import { useEffect, useRef, useState } from "preact/hooks";
-import { heldCredentials, REGISTRATION_WAIT_MS, registrationProblem, registrationSendFailed, registrationStep, registrationTimeout, requestOutcome } from "./accountreg.js";
+import { useEffect, useState } from "preact/hooks";
+import { REGISTRATION_START, REGISTRATION_WAIT_MS, registrationProblem, registrationSent, registrationStep, registrationTimeout } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
 // draft/account-registration (REGISTER, then VERIFY if the server asks for a
@@ -29,11 +29,9 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
 	const [code, setCode] = useState("");
-	const [state, setState] = useState({ phase: "form", note: "", error: "", pending: "" });
-	// What was actually SENT. A late answer completes that exchange — with
-	// those credentials, not with whatever has been typed into the fields
-	// since.
-	const submitted = useRef({ account: "", password: "" });
+	// The exchange this dialog owns (pending step + the credentials sent)
+	// lives in the state itself: see REGISTRATION_START.
+	const [state, setState] = useState(REGISTRATION_START);
 	// The account the server answered for, once it has (it may fold case).
 	const [registered, setRegistered] = useState("");
 	useEffect(() => {
@@ -62,39 +60,30 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	}, [phase]);
 	const name = info?.custom_name ? account.trim() : nick || "";
 	useEffect(() => {
-		if (phase === "done") onRegistered({ account: registered || submitted.current.account || name, password: submitted.current.password });
+		if (phase === "done" && state.cred) onRegistered({ account: registered || state.cred.account || name, password: state.cred.password });
 	}, [phase]);
 
 	const problem = registrationProblem(info, { account, email, password });
-	// A request that was not acknowledged: refused outright, or — no answer
-	// in time — possibly sent all the same (see registrationSendFailed).
-	const fail = (e) => setState((st) => registrationSendFailed(st, e));
-
 	function submit(e) {
 		e.preventDefault();
 		if (phase === "form") {
 			if (problem) return setState((st) => ({ ...st, error: problem }));
-			// The credentials are recorded only once the hub has ACCEPTED the
-			// request. A retry after a timeout is refused as busy while the
-			// first request is still owed its answer — and that answer must
-			// then install the password the server actually received, not
-			// the one typed into the refused retry.
+			// What goes out now. It becomes this dialog's exchange — pending
+			// step and credentials together — only when the hub acknowledges
+			// the request (registrationSent).
 			const attempt = { account: name, password };
-			setState((st) => ({ phase: "sending", note: "", error: "", pending: st.pending || "register" }));
+			setState((st) => ({ ...st, phase: "sending", note: "", error: "" }));
+			const sent = (err) => setState((st) => registrationSent(st, "register", attempt, err));
 			request("register_account", {
 				network,
 				account: info?.custom_name && name !== nick ? name : "",
 				email: email.trim(),
 				password,
-			}).then(() => {
-				submitted.current = heldCredentials(submitted.current, attempt, "accepted");
-			}, (e) => {
-				submitted.current = heldCredentials(submitted.current, attempt, requestOutcome(e));
-				fail(e);
-			});
+			}).then(() => sent(), sent);
 		} else if (phase === "verify" && code.trim()) {
-			setState((st) => ({ ...st, phase: "verifying", error: "", pending: "verify" }));
-			request("verify_account", { network, account: registered || submitted.current.account || name, code: code.trim() }).catch(fail);
+			setState((st) => ({ ...st, phase: "verifying", error: "" }));
+			const sent = (err) => setState((st) => registrationSent(st, "verify", null, err));
+			request("verify_account", { network, account: registered || state.cred?.account || name, code: code.trim() }).then(() => sent(), sent);
 		}
 	}
 
