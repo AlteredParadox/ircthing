@@ -19,6 +19,7 @@ package irc
 import (
 	"encoding/base64"
 	"testing"
+	"time"
 
 	ircv4 "gopkg.in/irc.v4"
 )
@@ -122,21 +123,71 @@ func TestReauthGates(t *testing.T) {
 	}
 }
 
-// The interval holds even when the server skips the announcement: a bare
-// "CAP ACK :sasl" we never requested starts an exchange too, so a server
-// alternating DEL and ACK must not get one — and a SCRAM key derivation —
-// per round.
-func TestReauthUnsolicitedACKIsRateLimited(t *testing.T) {
+// The exchange starts only on the ACK of a CAP REQ :sasl we sent. A bare
+// "CAP ACK :sasl" nobody asked for starts nothing and does not flip the
+// capability on — however often the server alternates it with DEL — so a
+// server cannot buy itself an exchange (and a SCRAM key derivation) at
+// will, and a genuine announcement afterwards is still answered.
+func TestReauthUnsolicitedACKStartsNothing(t *testing.T) {
 	m := reauthManager(t, &SASLConfig{Login: "acct", Password: "hunter2"}, true)
-	m.handleCapNotify(capLine("DEL", "sasl"))
-	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 {
-		t.Fatalf("first unsolicited ACK: out = %v, want one exchange", out)
-	}
 	for i := 0; i < 5; i++ {
 		m.handleCapNotify(capLine("DEL", "sasl"))
-		if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 0 || m.reauth != nil {
-			t.Fatalf("round %d inside the interval: out = %v, reauth = %v; want nothing", i, out, m.reauth)
+		if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 0 || m.reauth != nil || m.CapEnabled("sasl") {
+			t.Fatalf("round %d: out = %v, reauth = %v, enabled = %v; want nothing", i, out, m.reauth, m.CapEnabled("sasl"))
 		}
+	}
+	if out := m.handleCapNotify(capLine("NEW", "sasl=PLAIN")); len(out) != 1 || out[0].String() != "CAP REQ sasl" {
+		t.Fatalf("genuine NEW afterwards: out = %v, want CAP REQ :sasl", out)
+	}
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 || out[0].String() != "AUTHENTICATE PLAIN" {
+		t.Fatalf("its ACK: out = %v, want AUTHENTICATE PLAIN", out)
+	}
+	// A NAK of our request closes it: a later bare ACK is unsolicited again.
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.lastReauth = time.Time{}
+	m.handleCapNotify(capLine("NEW", "sasl=PLAIN"))
+	m.handleCapNotify(capLine("NAK", "sasl"))
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 0 || m.CapEnabled("sasl") {
+		t.Fatalf("ACK after a NAK: out = %v, enabled = %v; want nothing", out, m.CapEnabled("sasl"))
+	}
+}
+
+// An announcement that arrives inside the interval is deferred, not
+// dropped: services coming back may announce themselves exactly once. It is
+// answered as soon as the interval has passed, and forgotten if sasl is
+// withdrawn again first.
+func TestReauthAnnouncementInsideTheIntervalIsDeferred(t *testing.T) {
+	m := reauthManager(t, &SASLConfig{Login: "acct", Password: "hunter2"}, true)
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.handleCapNotify(capLine("NEW", "sasl=PLAIN"))
+	m.handleCapNotify(capLine("ACK", "sasl")) // first exchange: the interval starts
+	m.handleCapNotify(capLine("DEL", "sasl"))
+
+	if out := m.handleCapNotify(capLine("NEW", "sasl=PLAIN,EXTERNAL")); len(out) != 0 {
+		t.Fatalf("NEW inside the interval: out = %v, want nothing yet", out)
+	}
+	if out := m.retryDeferredReauth(); len(out) != 0 {
+		t.Fatalf("retry inside the interval: out = %v", out)
+	}
+	m.lastReauth = time.Now().Add(-reauthMinInterval - time.Second) // the interval passes
+	out := m.retryDeferredReauth()
+	if len(out) != 1 || out[0].String() != "CAP REQ sasl" {
+		t.Fatalf("retry after the interval: out = %v, want CAP REQ :sasl", out)
+	}
+	if out := m.retryDeferredReauth(); len(out) != 0 {
+		t.Fatalf("second retry: out = %v, want the deferral consumed", out)
+	}
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 || out[0].String() != "AUTHENTICATE PLAIN" {
+		t.Fatalf("ACK of the deferred request: out = %v, want AUTHENTICATE PLAIN", out)
+	}
+
+	// Withdrawn while deferred: nothing left to answer.
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.handleCapNotify(capLine("NEW", "sasl=PLAIN")) // inside the new interval: deferred
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.lastReauth = time.Now().Add(-reauthMinInterval - time.Second)
+	if out := m.retryDeferredReauth(); len(out) != 0 {
+		t.Fatalf("retry after sasl was withdrawn: out = %v", out)
 	}
 }
 

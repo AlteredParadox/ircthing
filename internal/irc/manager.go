@@ -27,6 +27,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,6 +114,11 @@ type Manager struct {
 	reauth     *saslReauth
 	lastReauth time.Time
 	liveSecure bool
+	// saslRequested: we sent a post-registration CAP REQ :sasl whose ACK is
+	// outstanding. reauthDeferred: a CAP NEW :sasl arrived inside the
+	// re-auth interval and is still to be answered. Read-loop only.
+	saslRequested  bool
+	reauthDeferred bool
 
 	// pendingCapVals holds values from post-registration CAP NEW,
 	// published into capVals when the capability is ACKed. Read-loop
@@ -981,7 +987,12 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 			}
 			seen[name] = true
 			if name == "sasl" && !m.CapEnabled(name) && !m.reauthAllowed() {
-				continue // see reauth.go: TLS only, and rate-limited
+				// See reauth.go: TLS only, and rate-limited. Inside the
+				// interval the announcement is not dropped — it may be the
+				// only one we get — but answered once the interval has
+				// passed (retryDeferredReauth).
+				m.deferReauth(value)
+				continue
 			}
 			if m.CapEnabled(name) {
 				// "The NEW subcommand can also update the value of an
@@ -1015,17 +1026,29 @@ func (m *Manager) handleCapNotify(in *ircv4.Message) []*ircv4.Message {
 		if checkLineLen(reqMsg, m.lineLen()) != nil {
 			return nil
 		}
+		if seen["sasl"] && !m.CapEnabled("sasl") && slices.Contains(req, "sasl") {
+			m.saslRequested = true // the ACK of THIS request may start a re-auth
+		}
 		return []*ircv4.Message{reqMsg}
+	case "NAK":
+		if slices.Contains(strings.Fields(list), "sasl") {
+			m.saslRequested = false
+		}
 	case "ACK", "DEL":
+		isACK := strings.ToUpper(in.Params[1]) == "ACK"
 		hadSASL := m.CapEnabled("sasl")
-		m.applyCapChange(strings.ToUpper(in.Params[1]) == "ACK", list)
-		switch hasSASL := m.CapEnabled("sasl"); {
+		m.applyCapChange(isACK, list)
+		hasSASL := m.CapEnabled("sasl")
+		switch {
 		case hasSASL && !hadSASL:
 			// The authentication layer is back and the server accepted our
 			// request for it: log in again (sasl-3.2, see reauth.go).
+			m.saslRequested = false
 			return m.beginReauth()
-		case hadSASL && !hasSASL:
-			m.reauth = nil // withdrawn mid-exchange
+		case hadSASL && !hasSASL, !isACK && slices.Contains(strings.Fields(list), "sasl"):
+			// Withdrawn (also while merely requested or deferred): nothing
+			// is in flight, requested or deferred any more.
+			m.forgetReauth()
 		}
 	}
 	return nil
@@ -1078,6 +1101,14 @@ func (m *Manager) applyCapChange(enable bool, list string) {
 			// and turning each ACK into an O(n) copy (O(n²) overall) until
 			// the process dies. wantedCapSet is a small finite set.
 			if !m.wantsCap(name) {
+				continue
+			}
+			// sasl is accepted only as the answer to a CAP REQ :sasl of ours
+			// on this connection. An ACK nobody asked for must not flip the
+			// capability on: that would start an authentication exchange at
+			// the server's bidding, and a later genuine CAP NEW :sasl would
+			// then look like a mere value update and be ignored.
+			if name == "sasl" && !m.saslRequested {
 				continue
 			}
 			// Clone the name (an ACK/DEL line substring) before it becomes a
@@ -1564,6 +1595,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	m.resetNames()
 	m.whoxDone = make(map[string]bool)
 	m.reauth, m.lastReauth, m.liveSecure = nil, time.Time{}, false
+	m.saslRequested, m.reauthDeferred = false, false
 	m.ownMask.Store(ownIdent{})
 	m.keysMu.Lock()
 	m.joinKeys = make(map[string]string)
@@ -1931,6 +1963,16 @@ func (m *Manager) serviceLine(ctx context.Context, lc *liveConn, in *ircv4.Messa
 		}
 		if err := m.capNotifySTS(ctx, lc, in); err != nil {
 			return err
+		}
+	}
+	if m.reauthDeferred {
+		// Every line the server sends (its PINGs and the replies to our
+		// keepalive at the very least) is a chance to answer a deferred
+		// CAP NEW :sasl once the interval has passed.
+		if out := m.retryDeferredReauth(); len(out) > 0 {
+			if err := lc.send(out); err != nil {
+				return err
+			}
 		}
 	}
 	if m.reauth != nil { // post-registration SASL exchange in flight
