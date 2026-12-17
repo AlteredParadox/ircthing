@@ -885,14 +885,6 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) (redire
 	if list == "" {
 		return
 	}
-	// TryLock, never Lock: this runs on the Hub event goroutine, and a network
-	// edit/delete holds netOps while StopNetwork waits for THIS goroutine to
-	// exit — a blocking Lock here would deadlock. Best-effort: skip persisting
-	// this membership change while a network operation is in progress.
-	if !h.netOps.TryLock() {
-		return
-	}
-	defer h.netOps.Unlock()
 	// JOIN/PART carry a comma-list of channels (RFC 2812); collect the whole list
 	// and apply it in ONE read-modify-write, or a combined self-PART
 	// ("PART #a,#b") would leave the stored list with #a,#b still present and
@@ -940,18 +932,33 @@ func (h *Hub) persistAutojoin(ctx context.Context, c Conn, ev irc.Event) (redire
 	}
 	if add && len(chans) == 1 {
 		// Our JOIN of a channel a CHANNEL_RENAMED redirect sent us to: the
-		// destination is confirmed, so the old entry is replaced by it in
-		// one write (see followRename).
+		// destination is confirmed (see followRename). That is reported to
+		// the caller whether or not the saved list can be written below —
+		// moving the stored buffer must not depend on a best-effort write.
 		if olds := h.takeRedirect(ev.Network, c.Fold(chans[0])); len(olds) > 0 {
-			// Every saved name the redirect stood for goes; the new one is
-			// added by the first swap and merely confirmed by the rest.
-			for _, old := range olds {
-				if err := h.swapAutojoinLocked(ctx, ev.Network, old, chans[0], keys[chans[0]], c.Fold); err != nil {
-					log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, chans[0], err)
-				}
-			}
-			return olds, chans[0]
+			redirected, to = olds, chans[0]
 		}
+	}
+	// TryLock, never Lock: this runs on the Hub event goroutine, and a network
+	// edit/delete holds netOps while StopNetwork waits for THIS goroutine to
+	// exit — a blocking Lock here would deadlock. Best-effort: skip persisting
+	// this membership change while a network operation is in progress. (A
+	// redirect skipped here leaves the old name saved; the next connect is
+	// redirected again and gets another go.)
+	if !h.netOps.TryLock() {
+		return
+	}
+	defer h.netOps.Unlock()
+	if len(redirected) > 0 {
+		// The old entry is replaced by the new one in one write. Every
+		// saved name the redirect stood for goes; the new one is added by
+		// the first swap and merely confirmed by the rest.
+		for _, old := range redirected {
+			if err := h.swapAutojoinLocked(ctx, ev.Network, old, to, keys[to], c.Fold); err != nil {
+				log.Printf("irc[%s]: persist autojoin %q -> %q: %v", ev.Network, old, to, err)
+			}
+		}
+		return
 	}
 	if err := h.updateAutojoinLocked(ctx, ev.Network, chans, keys, add, c.Fold); err != nil {
 		log.Printf("irc[%s]: persist autojoin %s %d chans: %v", ev.Network, ev.Msg.Command, len(chans), err)

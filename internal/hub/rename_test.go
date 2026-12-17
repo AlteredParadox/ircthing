@@ -512,6 +512,46 @@ func TestOfflineRenameResumesHistoryFromTheOldScrollback(t *testing.T) {
 	}
 }
 
+// The stored buffer follows a confirmed redirect even when the saved
+// autojoin list cannot be written at that moment (another network is being
+// saved or deleted, and the write is best-effort so as not to deadlock with
+// it). The saved list keeps the old name; the next connect is redirected
+// again.
+func TestRedirectMovesTheBufferWhileNetworksAreBeingEdited(t *testing.T) {
+	h := newTestHub(t)
+	ctx := context.Background()
+	raw, err := json.Marshal(netconf.Network{Name: "libera", Addr: "irc.test:6697", Nick: "AlteredParadox", Channels: []string{"#old"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutNetworkConfig(ctx, "libera", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Append(ctx, "libera", "#old", store.Message{
+		Time: time.UnixMilli(1000), MsgID: "m1", Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #old :before the rename",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeConn{name: "libera", nick: "AlteredParadox", keys: map[string]string{}, caps: map[string]bool{"draft/chathistory": true}}
+	msg := func(line string) irc.Event {
+		return irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	h.followRename(ctx, c, msg(":srv FAIL JOIN CHANNEL_RENAMED #old #new :The channel has been renamed"))
+	h.netOps.Lock() // a network edit is in progress
+	h.liveHints(ctx, c, msg(":AlteredParadox!u@h JOIN #new"))
+	h.netOps.Unlock()
+	if got := c.histReqs(); len(got) != 1 || got[0] != "#new@1000@m1" {
+		t.Fatalf("history requests = %v, want a resume after the old scrollback's last message", got)
+	}
+	if _, exists, _ := h.store.FindBuffer(ctx, "libera", "#old", strings.ToLower); exists {
+		t.Fatal("the scrollback stayed under the old name")
+	}
+	saved, _, err := h.store.NetworkConfig(ctx, "libera")
+	if err != nil || !strings.Contains(saved.Config, "#old") {
+		t.Fatalf("saved network = %q, %v: the list was written while it could not be", saved.Config, err)
+	}
+}
+
 // A RENAME arrives while a CHATHISTORY batch for the old name is open. The
 // rest of that batch belongs under the new name — filed under the old one
 // it would recreate the buffer the rename just moved — and so does the
