@@ -487,7 +487,7 @@ func TestHistoryRequestOrderMatchesWireOrder(t *testing.T) {
 	for round := 0; round < 20; round++ {
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); sh.h.requestAfter(sh.conn, "#go", 1000, "") }()
+		go func() { defer wg.Done(); sh.h.requestAfter(sh.conn, "#go", irc.HistoryAnchor{Ms: 1000}) }()
 		// Let the AFTER get recorded (it is now dawdling before its send),
 		// then issue the LATEST.
 		for recorded() == 0 {
@@ -668,7 +668,7 @@ func TestFetchOlderRetriesAfterAnUnansweredRequest(t *testing.T) {
 	// Both requests keep their place. With a resume queued behind them, the
 	// two BEFORE replies are each read as a BEFORE and the third reply as
 	// the resume — the second BEFORE reply must not be taken for it.
-	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+	sh.h.requestAfter(sh.conn, "#go", irc.HistoryAnchor{Ms: 5000, MsgID: "old"})
 	older := func(ref, id string, ms int) {
 		t.Helper()
 		sh.feed(
@@ -708,7 +708,7 @@ func TestLostHistoryReplyGivesUpItsPlace(t *testing.T) {
 	sh.h.mu.Unlock()
 
 	// A resume sent now is answered as a resume.
-	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+	sh.h.requestAfter(sh.conn, "#go", irc.HistoryAnchor{Ms: 5000, MsgID: "old"})
 	sh.feed(
 		":srv BATCH +a1 chathistory #go",
 		":srv BATCH -a1", // empty: nothing newer, no follow-up
@@ -820,7 +820,7 @@ func TestHistoryFailureIsMatchedBySubcommand(t *testing.T) {
 	sh.s.Handle(sh.ctx, request(t, "fetch_older", 1, FetchOlderReq{Network: "libera", Buffer: "#go"}))
 	recv(t, sh.s, "ok")
 	sh.other(1, "fetch_older")
-	sh.h.requestAfter(sh.conn, "#go", 5000, "old")
+	sh.h.requestAfter(sh.conn, "#go", irc.HistoryAnchor{Ms: 5000, MsgID: "old"})
 
 	sh.feed(":srv FAIL CHATHISTORY MESSAGE_ERROR AFTER #go :Messages could not be retrieved")
 	recv(t, sh.s, "server_info")

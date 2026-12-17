@@ -776,13 +776,23 @@ func (f *fakeConn) sentMsgs() []*ircv4.Message {
 	return append([]*ircv4.Message(nil), f.sent...)
 }
 
-func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string) bool {
+// anchorString is how the fake records a resume point: "ms@msgid", with
+// "@leap.mmm" appended for a leap-second one.
+func anchorString(a irc.HistoryAnchor) string {
+	s := fmt.Sprintf("%d@%s", a.Ms, a.MsgID)
+	if a.Leap {
+		s += fmt.Sprintf("@leap.%03d", a.LeapMilli)
+	}
+	return s
+}
+
+func (f *fakeConn) RequestChatHistory(target string, since irc.HistoryAnchor) bool {
 	if f.afterDelay > 0 {
 		time.Sleep(f.afterDelay) // widen the gap between "recorded" and "on the wire"
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.hist = append(f.hist, fmt.Sprintf("%s@%d@%s", target, sinceMs, msgid))
+	f.hist = append(f.hist, target+"@"+anchorString(since))
 	if !f.histRefuse {
 		f.histWire = append(f.histWire, "AFTER "+target)
 	}
@@ -791,8 +801,8 @@ func (f *fakeConn) RequestChatHistory(target string, sinceMs int64, msgid string
 
 // The other CHATHISTORY requests are recorded separately (histOther) so the
 // AFTER-only expectations of the resume tests keep reading f.hist.
-func (f *fakeConn) RequestHistoryBefore(target string, beforeMs int64, msgid string) bool {
-	return f.noteHistOther(fmt.Sprintf("BEFORE %s@%d@%s", target, beforeMs, msgid))
+func (f *fakeConn) RequestHistoryBefore(target string, before irc.HistoryAnchor) bool {
+	return f.noteHistOther("BEFORE " + target + "@" + anchorString(before))
 }
 
 func (f *fakeConn) RequestHistoryLatest(target string) bool {
