@@ -117,6 +117,40 @@ export function applyReactionPush(list, d) {
 	return out;
 }
 
+// rememberReaction keeps a reaction push in a short per-buffer log
+// (Map<bufKey, push[]>, both dimensions bounded, oldest out first), and
+// applyReactionLog replays such a log over a list. They close a race the
+// server cannot: a history page is a snapshot, and a reaction published
+// after the snapshot was taken but before the page was queued reaches us
+// BEFORE the page — to be dropped (message not loaded yet) or overwritten
+// (incoming history rows win in mergeById). Replaying the log over every
+// page that arrives puts those changes back.
+//
+// Replaying is safe however old the entries are, because each push sets one
+// (message, nick, reaction) to present or absent and the log is an unbroken
+// run of the most recent ones: the last entry for a key is its true current
+// state. That holds only while no push was missed, so the log is emptied
+// whenever the connection is re-established.
+const MAX_REACTION_LOG = 64;
+const MAX_REACTION_LOG_BUFFERS = 64;
+export function rememberReaction(store, key, d) {
+	if (!d?.msgid) return;
+	let log = store.get(key);
+	if (!log) {
+		log = [];
+		store.set(key, log);
+		if (store.size > MAX_REACTION_LOG_BUFFERS) store.delete(store.keys().next().value);
+	}
+	log.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
+	if (log.length > MAX_REACTION_LOG) log.shift();
+}
+
+export function applyReactionLog(list, log) {
+	if (!log) return list;
+	for (const d of log) list = applyReactionPush(list, d);
+	return list;
+}
+
 // hasReply is the cheap test the row-height estimator uses: does this raw
 // line carry a reply tag (and so render the one-line reply header)?
 export function hasReply(raw) {
