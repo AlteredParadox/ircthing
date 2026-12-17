@@ -214,6 +214,20 @@ export function applyReactionLog(list, cap) {
 	return list;
 }
 
+// trimNewest drops rows from the END of a list until it is within a byte
+// budget, and returns { list, bytes }. It is how a window paged back into
+// history is bounded: the rows being read are at the old end, so the newest
+// ones are what goes (they reload when the user pages forward). The first
+// row is always kept.
+export function trimNewest(list, bytes, maxBytes, bytesOf) {
+	let n = list.length;
+	while (n > 1 && bytes > maxBytes) {
+		n--;
+		bytes -= bytesOf(list[n]);
+	}
+	return n === list.length ? { list, bytes } : { list: list.slice(0, n), bytes };
+}
+
 // reactionBytes estimates what a message's reactions retain, for the
 // browser's per-buffer byte budget.
 export function reactionBytes(ev) {
