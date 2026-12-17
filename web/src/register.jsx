@@ -15,7 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useState } from "preact/hooks";
-import { registrationProblem, registrationStep } from "./accountreg.js";
+import { REGISTRATION_WAIT_MS, registrationProblem, registrationStep, registrationTimeout } from "./accountreg.js";
 
 // RegisterDialog registers a services account on a connected network with
 // draft/account-registration (REGISTER, then VERIFY if the server asks for a
@@ -48,6 +48,14 @@ export function RegisterDialog({ network, nick, info, event, request, onRegister
 	}, [event]);
 
 	const { phase, note, error } = state;
+	// An answer that never comes — the browser's connection dropped after
+	// the request was accepted, or the server said nothing — must not leave
+	// the dialog on "Registering…" for good. What was typed is kept.
+	useEffect(() => {
+		if (phase !== "sending" && phase !== "verifying") return undefined;
+		const t = setTimeout(() => setState((st) => registrationTimeout(st)), REGISTRATION_WAIT_MS);
+		return () => clearTimeout(t);
+	}, [phase]);
 	const name = info?.custom_name ? account.trim() : nick || "";
 	useEffect(() => {
 		if (phase === "done") onRegistered({ account: registered || name, password });
