@@ -67,8 +67,12 @@ function renderMessage(command, line, last) {
 	// message this one answers, "" when it is not a reply.
 	const reply = tagValue(line.tags, REPLY_TAGS);
 	const m = /^\x01ACTION ([^]*?)\x01?$/.exec(last);
-	if (m) return { kind: "action", text: m[1], bot, reply };
-	return { kind: command === "NOTICE" ? "notice" : "msg", text: last, bot, reply };
+	const r = m ? { kind: "action", text: m[1], bot, reply } : { kind: command === "NOTICE" ? "notice" : "msg", text: last, bot, reply };
+	// draft/oper-tag (https://ircv3.net/specs/extensions/oper-tag): the
+	// server marks what an IRC operator sends with draft/oper, optionally
+	// naming the operator. `oper` is that name, or true for a bare tag.
+	if ("draft/oper" in line.tags) r.oper = tagValue(line.tags, ["draft/oper"]) || true;
+	return r;
 }
 
 // Client-only tags, ratified name first. Software that predates a tag's

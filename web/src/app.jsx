@@ -892,7 +892,7 @@ export function App() {
 		const nets = truncated ? { ...networksRef.current } : {};
 		const responseNetworks = data.networks || [];
 		for (const n of responseNetworks) {
-			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&" };
+			nets[n.name] = { state: n.state, nick: n.nick, chantypes: n.chantypes || "#&", accountExtban: n.account_extban || "" };
 		}
 		setNetworks(nets);
 		// A truncated snapshot preserves omitted old network rows, but refetching
@@ -1869,6 +1869,13 @@ export function App() {
 			...(isOp ? [{
 				label: "Ban", danger: true,
 				onClick: () => sendCommand(network, "MODE", [buf.buffer, "+b", `${nick}!*@*`]),
+			}] : []),
+			// account-extban: where the server says which extended ban
+			// matches an account and we know the target's, offer a ban that
+			// follows them across nick and host changes.
+			...(isOp && target.account && networks[network]?.accountExtban ? [{
+				label: `Ban account (${target.account})`, danger: true,
+				onClick: () => sendCommand(network, "MODE", [buf.buffer, "+b", networks[network].accountExtban + target.account]),
 			}] : []),
 		];
 	}

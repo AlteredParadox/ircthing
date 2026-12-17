@@ -71,6 +71,9 @@ type Conn interface {
 	ClientTagAllowed(name string) bool
 	IsChannel(target string) bool // per the network's ISUPPORT CHANTYPES
 	ChanTypes() string
+	// AccountExtban is the ban-mask prefix matching a services account
+	// (ISUPPORT ACCOUNTEXTBAN + EXTBAN, e.g. "$R:"); "" when unadvertised.
+	AccountExtban() string
 	// StatusPrefixes is the ISUPPORT STATUSMSG set (e.g. "~&@%+"): a
 	// PRIVMSG/NOTICE to "@#chan" targets ops of #chan. Empty when
 	// unadvertised.

@@ -475,6 +475,10 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// AccountExtban returns the ban-mask prefix matching a services account
+// ("$R:", "~account:"), or "" when the server advertises none.
+func (m *Manager) AccountExtban() string { return m.isup.AccountExtban() }
+
 // ClientTagAllowed reports whether the server relays the client-only tag
 // name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 func (m *Manager) ClientTagAllowed(name string) bool { return m.isup.ClientTagAllowed(name) }

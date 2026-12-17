@@ -258,6 +258,10 @@ type NetworkInfo struct {
 	State     string `json:"state"`
 	Nick      string `json:"nick"`
 	ChanTypes string `json:"chantypes,omitempty"` // ISUPPORT CHANTYPES
+	// AccountExtban is the ban-mask prefix that matches a services account
+	// on this network ("$R:", "~account:"); the client appends the account
+	// name to offer "ban account". Empty when the server advertises none.
+	AccountExtban string `json:"account_extban,omitempty"`
 }
 
 // BufferInfo describes one buffer for the sidebar ("buffers").

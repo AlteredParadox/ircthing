@@ -44,6 +44,11 @@ var wantedCaps = []string{
 	"draft/event-playback",
 	"draft/message-redaction",
 	"draft/no-implicit-names", // pre-ratification name, see Manager.noImplicitNames
+	// draft/oper-tag (https://ircv3.net/specs/extensions/oper-tag, work in
+	// progress, fetched 2026-12-17): the server tags what an IRC operator
+	// sends with draft/oper[=<name>]. Nothing to do here but ask; the
+	// browser reads the tag off the stored line and marks the message.
+	"draft/oper-tag",
 	"draft/read-marker",
 	"echo-message",
 	"extended-join",

@@ -1115,6 +1115,7 @@ func (h *Hub) fillBufferNetworksLocked(data *BuffersData, names []string, used i
 		if c := h.networks[name]; c != nil {
 			info.Nick = c.Nick()
 			info.ChanTypes = c.ChanTypes()
+			info.AccountExtban = clampServerInfo(c.AccountExtban())
 		}
 		encoded, _ := json.Marshal(info)
 		extra := len(encoded)
