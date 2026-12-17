@@ -81,6 +81,8 @@ Client sync protocol (browser <-> server WebSocket):
 - `draft/chathistory` (+ `event-playback`) — both as *client of* servers/bouncers that offer it, and as the basis of our own scrollback replay to browsers
 - `draft/read-marker` — bridge to our multi-device read sync
 - `draft/typing` (client-only tag, send + render)
+- `+reply` (ratified client tag: render what a message answers, send replies; the pre-ratification `+draft/reply` is read too)
+- `+channel-context` (ratified client tag, receive only: a private PRIVMSG/NOTICE is filed in the channel it names, marked private)
 - `draft/multiline`
 - `draft/message-redaction` (render deletions)
 - `draft/no-implicit-names` (optimization)

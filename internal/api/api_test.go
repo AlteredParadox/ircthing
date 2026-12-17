@@ -781,6 +781,10 @@ func (f *fakeConn) SendAll([]*ircv4.Message) error { return nil }
 func (f *fakeConn) Channel(string) (string, []irc.Member, bool) {
 	return "", nil, false
 }
+func (f *fakeConn) InChannel(string, string) (member, known, joined bool) {
+	return false, false, false
+}
+func (f *fakeConn) ChanTypesKnown() bool { return false }
 
 func (f *fakeConn) CapEnabled(string) bool       { return false }
 func (f *fakeConn) ClientTagAllowed(string) bool { return true }
@@ -802,7 +806,7 @@ func (f *fakeConn) HistoryPageSize() int                            { return 100
 
 func (f *fakeConn) EnsureNames(string) {}
 
-func (f *fakeConn) SendMultiline(string, []string) error                  { return nil }
+func (f *fakeConn) SendMultiline(string, []string, ircv4.Tags) error      { return nil }
 func (f *fakeConn) ReconcileMonitored([]string) error                     { return nil }
 func (f *fakeConn) MonitorRejected([]string, int, uint64, []string) error { return nil }
 

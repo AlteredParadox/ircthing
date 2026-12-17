@@ -1220,7 +1220,7 @@ func TestPersistOwnSkipsUnknownNetwork(t *testing.T) {
 	ctx := context.Background()
 
 	// ghostnet has no config and is not connected (not run via h.Run).
-	s.persistOwn(ctx, conn, "ghostnet", "#x", "hi")
+	s.persistOwn(ctx, conn, "ghostnet", "#x", "hi", nil)
 	bufs, err := h.store.Buffers(ctx)
 	if err != nil {
 		t.Fatal(err)

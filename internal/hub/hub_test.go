@@ -642,18 +642,21 @@ type fakeConn struct {
 
 	keys map[string]string // ChannelKey answers, by exact channel spelling
 
-	mu          sync.Mutex
-	sent        []*ircv4.Message
-	sendErr     error
-	hist        []string      // RequestChatHistory calls as "target@sinceMs"
-	histOther   []string      // BEFORE / LATEST / TARGETS requests
-	histWire    []string      // every queued request as "<SUB> <target>", in send order
-	afterDelay  time.Duration // RequestChatHistory dawdles this long before sending
-	histRefuse  bool          // CHATHISTORY requests report "not queued"
-	names       []string      // EnsureNames calls
-	multiline   []string      // SendMultiline calls
-	monitored   []string      // last ReconcileMonitored desired list
-	monRejected []string      // MonitorRejected
+	mu           sync.Mutex
+	sent         []*ircv4.Message
+	sendErr      error
+	partialNames map[string]bool // channels whose NAMES has not come in (see InChannel)
+	typesUnknown bool            // ChanTypesKnown reports false (ISUPPORT not in yet)
+	hist         []string        // RequestChatHistory calls as "target@sinceMs"
+	histOther    []string        // BEFORE / LATEST / TARGETS requests
+	histWire     []string        // every queued request as "<SUB> <target>", in send order
+	afterDelay   time.Duration   // RequestChatHistory dawdles this long before sending
+	histRefuse   bool            // CHATHISTORY requests report "not queued"
+	names        []string        // EnsureNames calls
+	multiline    []string        // SendMultiline calls
+	mlTags       []ircv4.Tags    // their tags, in step with multiline
+	monitored    []string        // last ReconcileMonitored desired list
+	monRejected  []string        // MonitorRejected
 }
 
 func (f *fakeConn) Events() <-chan irc.Event    { return f.ch }
@@ -665,6 +668,7 @@ func (f *fakeConn) CapEnabled(name string) bool { return f.caps[name] }
 func (f *fakeConn) ClientTagAllowed(name string) bool { return !f.denyTags[name] }
 
 func (f *fakeConn) IsChannel(target string) bool { return defaultIsChannel(target) }
+func (f *fakeConn) ChanTypesKnown() bool         { return !f.typesUnknown }
 func (f *fakeConn) ChanTypes() string            { return "#&" }
 func (f *fakeConn) StatusPrefixes() string       { return "~&@%+" }
 func (f *fakeConn) Fold(name string) string      { return foldRFC1459(name) }
@@ -813,7 +817,10 @@ func (f *fakeConn) namesReqs() []string {
 	return append([]string(nil), f.names...)
 }
 
-func (f *fakeConn) SendMultiline(target string, lines []string) error {
+func (f *fakeConn) SendMultiline(target string, lines []string, tags ircv4.Tags) error {
+	f.mu.Lock()
+	f.mlTags = append(f.mlTags, tags)
+	f.mu.Unlock()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.sendErr != nil {

@@ -22,7 +22,7 @@ import { menuTrigger } from "./menu.jsx";
 import { applyFormat, BOLD, ITALIC, UNDERLINE } from "./format.js";
 import { FormatPanel } from "./formatpanel.jsx";
 import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
-import { applyStatusMode, customNickColor, firstURL, fmtTime, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
+import { applyStatusMode, customNickColor, firstURL, fmtTime, hasReply, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
 import { typingClock } from "./irc.js"; // own line: the long irc.js import above is edited by several open branches
@@ -176,7 +176,7 @@ function CollapsedRow({ ev, onToggle }) {
 }
 
 // Row dispatches by event kind; a real message renders via MsgRow.
-function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, onToggle, nicks, userhosts, statusHost, memberPrefixes, timeFmt, nickSep, previews }) {
+function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, onToggle, nicks, userhosts, statusHost, memberPrefixes, timeFmt, nickSep, previews, reply }) {
 	if (ev.whois) return <WhoisCard whois={ev.whois} focused={focused} />;
 	if (ev.collapse) return <CollapsedRow ev={ev} onToggle={onToggle} />;
 	const r = renderable(ev, statusHost);
@@ -188,7 +188,7 @@ function Row({ ev, selfNick, colorOf, focused, isHighlight, onRedact, canModerat
 			ev={ev} r={r} selfNick={selfNick} colorOf={colorOf} focused={focused}
 			isHighlight={isHighlight} onRedact={onRedact} canModerate={canModerate} onNick={onNick} nicks={nicks} userhosts={userhosts}
 			memberPrefixes={memberPrefixes}
-			timeFmt={timeFmt} nickSep={nickSep} previews={previews}
+			timeFmt={timeFmt} nickSep={nickSep} previews={previews} reply={reply}
 		/>
 	);
 }
@@ -216,12 +216,42 @@ function RowBody({ r, color, sender, onNick, nicks, colorOf }) {
 				<span class="has-menu" style={{ color, fontWeight: 600 }} {...menuTrigger((x, y) => onNick(sender, x, y))}>{sender} </span>
 			)}
 			{r.bot && <span class="bot-chip" title="flagged as a bot">bot</span>}
+			{r.private && <span class="bot-chip" title="Sent to you privately; shown here because the sender tagged it as belonging to this channel">private</span>}
 			<Body text={r.text} nicks={nicks} colorOf={colorOf} onNick={onNick} />
 		</div>
 	);
 }
 
-function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, nicks, userhosts, memberPrefixes, timeFmt, nickSep, previews }) {
+// REPLY_HEADER_PX is the fixed height of the reply header line (see
+// .msg-reply in the stylesheet). Fixed so the row-height estimator can add
+// it exactly for a row it has not measured.
+export const REPLY_HEADER_PX = 18;
+
+// excerptOf is the one-line summary of a message shown where it is quoted:
+// in a reply header and in the composer's "replying to" chip.
+function excerptOf(ev) {
+	if (!ev) return "";
+	if (ev.redacted) return "deleted message";
+	return stripFormatting(displayText(ev, false)).replace(/\s+/g, " ").slice(0, 160);
+}
+
+// ReplyHeader is the line above a reply (+reply client tag): who and what
+// it answers, in place — the reply stays where it is chronologically — and
+// a click jumps to the original. A parent that is not loaded is still
+// reachable: the jump asks the server for the window around its msgid.
+function ReplyHeader({ msgid, reply, colorOf }) {
+	const parent = reply?.byMsgid?.get(msgid);
+	return (
+		<button type="button" class="msg-reply" title="Show the message this replies to" onClick={() => reply?.onJump?.(msgid, parent)}>
+			<span class="msg-reply-mark">↪</span>
+			{parent
+				? <><span class="msg-reply-nick" style={{ color: colorOf(parent.sender) }}>{parent.sender}</span> {excerptOf(parent)}</>
+				: "an earlier message"}
+		</button>
+	);
+}
+
+function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canModerate, onNick, nicks, userhosts, memberPrefixes, timeFmt, nickSep, previews, reply }) {
 	const self = selfNick && ev.sender === selfNick;
 	const mention = !self && isHighlight(r.text);
 	// One preview per message (the first link), only for real messages.
@@ -232,7 +262,10 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 	// Own messages can be deleted, and so can anyone's while we hold status
 	// in the channel (message-redaction: "clients SHOULD allow users to
 	// attempt to delete any message"). The server decides authorization.
-	const canRedact = (self || canModerate) && ev.msgid && onRedact;
+	// Not on a +channel-context row: it was sent privately, so a REDACT
+	// naming the channel it is shown in is the wrong request, and status in
+	// that channel gives no say over a private message.
+	const canRedact = (self || canModerate) && ev.msgid && onRedact && !r.private;
 	// Actions show "*" in the nick column (the sender leads the body); a
 	// real nick can carry a user-chosen separator ("AlteredParadox:").
 	const isAction = r.kind === "action";
@@ -244,9 +277,15 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 	const modePrefix = !isAction && ev.sender ? memberPrefixes?.get(ev.sender.toLowerCase()) || "" : "";
 	return (
 		<div class={"msg-row" + (mention ? " mention" : "") + (focused ? " flash" : "")}>
+			{r.reply && <ReplyHeader msgid={r.reply} reply={reply} colorOf={colorOf} />}
 			<span class="msg-time">{fmtTime(ev.time, timeFmt)}</span>
 			<RowNick sender={ev.sender} color={color} label={nickLabel} sep={sep} onNick={onNick} userhost={userhosts?.get(ev.sender?.toLowerCase())} prefix={modePrefix} />
 			<RowBody r={r} color={color} sender={ev.sender} onNick={onNick} nicks={nicks} colorOf={colorOf} />
+			{/* Not on a +channel-context row: it was sent to us privately, and a
+			    reply from here would go to the whole channel it is shown in. */}
+			{reply?.onReply && ev.msgid && !r.private && (
+				<button type="button" class={"msg-act" + (canRedact ? " second" : "")} title={`Reply to ${ev.sender}`} onClick={() => reply.onReply(ev)}>↩</button>
+			)}
 			{canRedact && (
 				<button type="button" class="msg-redact" title={self ? "Delete message" : `Delete ${ev.sender}'s message (channel operator)`} onClick={() => onRedact(ev.msgid)}>⌫</button>
 			)}
@@ -311,7 +350,7 @@ function makeEstimate(statusHost) {
 	return (ev, metrics) => {
 		if (ev.whois) return 200;
 		if (ev.collapse) return 28;
-		return estimateMsgHeight(displayText(ev, statusHost), metrics);
+		return estimateMsgHeight(displayText(ev, statusHost), metrics) + (hasReply(ev.raw) ? REPLY_HEADER_PX : 0);
 	};
 }
 
@@ -326,7 +365,7 @@ function composerPlaceholder(connected, buffer) {
 	return `Message ${buffer || ""}`;
 }
 
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick }) {
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump }) {
 	// We hold status (halfop or above) in this channel, so the server may
 	// let us delete other people's messages too — see MsgRow.canRedact.
 	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
@@ -358,6 +397,16 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	const activeDraftKeyRef = useRef(activeDraftKey);
 	activeDraftKeyRef.current = activeDraftKey;
 	const draft = drafts.get(activeDraftKey) || "";
+	// The message being replied to, per buffer like the draft it belongs
+	// with: { msgid, nick, text }. Sent as +reply with the next message.
+	const [replies, setReplies] = useState(() => new Map());
+	const replyTo = replies.get(activeDraftKey) || null;
+	const setReplyFor = (key, value) => setReplies((old) => {
+		const next = new Map(old);
+		if (value) next.set(key, value);
+		else next.delete(key);
+		return next;
+	});
 	const pinned = useRef(true);
 	const loadingOlder = useRef(false);
 	// Tab cycles candidates; fresh state per buffer.
@@ -374,6 +423,43 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	// rows — see readTimestamp for why both matter. Monotonic under budget
 	// trims (they drop the oldest).
 	const readTS = useMemo(() => readTimestamp(list), [list]);
+	// Reply plumbing for the rows: the loaded messages by msgid (to show
+	// what a reply answers), the jump to a parent, and — where a message can
+	// be sent at all — starting a reply.
+	const canReply = connected && buf?.buffer !== SERVER_BUFFER;
+	const replyCtl = useMemo(() => {
+		// Ignored senders are left out: a reply to one of them must not
+		// quote their nick and words in its header just because the message
+		// is loaded — that is what ignoring them hides. (The header then
+		// reads as a reply to a message not shown; jumping to it still works.)
+		const hidden = new Set((ignoredNicks || []).map((n) => n.toLowerCase()));
+		const byMsgid = new Map();
+		for (const e of list) {
+			if (e.msgid && !(hidden.size && e.sender && hidden.has(e.sender.toLowerCase()))) byMsgid.set(e.msgid, e);
+		}
+		return {
+			byMsgid,
+			onJump: onReplyJump,
+			onReply: canReply
+				? (ev) => {
+					setReplyFor(buf.key, { msgid: ev.msgid, nick: ev.sender, text: excerptOf(ev) });
+					taRef.current?.focus();
+				}
+				: null,
+		};
+	}, [list, canReply, buf?.key, onReplyJump, (ignoredNicks || []).join("\n")]);
+
+	// The composer's chip quotes the parent as it is NOW, not as it was when
+	// Reply was clicked: once the message has been deleted its text must not
+	// live on here. The deletion is also written back into the saved chip,
+	// so it stays scrubbed when the parent is no longer loaded.
+	const replyParent = replyTo ? replyCtl.byMsgid.get(replyTo.msgid) : null;
+	const replyExcerpt = replyParent ? excerptOf(replyParent) : replyTo?.text || "";
+	useEffect(() => {
+		if (replyTo && replyParent?.redacted && replyTo.text !== excerptOf(replyParent)) {
+			setReplyFor(activeDraftKey, { ...replyTo, text: excerptOf(replyParent) });
+		}
+	}, [replyTo, replyParent]);
 	// Hide ignored senders from view (they are still stored, so
 	// un-ignoring reveals them live). Zero cost when nobody is ignored.
 	const ignoreKey = (ignoredNicks || []).join("\n");
@@ -527,8 +613,17 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// equality against the UNTRIMMED snapshot so text the user kept typing
 		// while waiting isn't clobbered — and so a draft with surrounding
 		// whitespace (e.g. "hi " from a mobile keyboard) still clears.
-		Promise.resolve(onSend(text, key))
+		const answering = replies.get(key) || null;
+		Promise.resolve(onSend(text, key, answering ? { replyTo: answering.msgid } : undefined))
 			.then(() => {
+				// The reply went with this message; the next one is a fresh
+				// message (unless the user picked another in the meantime).
+				setReplies((old) => {
+					if (old.get(key) !== answering || !answering) return old;
+					const next = new Map(old);
+					next.delete(key);
+					return next;
+				});
 				// Record in Up/Down history only once the send is ACCEPTED —
 				// same rule as clearing — so a rejected line isn't recallable
 				// as if it had been sent. Commands count as entries too.
@@ -639,6 +734,11 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 		// the type-anywhere handler's isComposing check above. This guard MUST
 		// stay first.
 		if (e.isComposing || e.keyCode === 229) return;
+		if (e.key === "Escape" && replyTo && !fmtOpen) {
+			e.preventDefault();
+			setReplyFor(activeDraftKey, null);
+			return;
+		}
 		if (handleFormatShortcut(e)) return;
 		if (handleFormatPanelToggle(e)) return;
 		if (handleHistoryNav(e)) return;
@@ -670,7 +770,7 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					else markRead();
 				}}
 				renderItem={(ev, i) => (
-					<Row ev={ev} selfNick={selfNick} colorOf={colorOf} focused={ev.id === focusId} isHighlight={isHighlight} onRedact={onRedact} canModerate={canModerate} onNick={onNick} onToggle={toggleRun} nicks={nickHi} userhosts={userhosts} statusHost={statusHost} memberPrefixes={nickPrefixes ? memberPrefixes : null} timeFmt={timeFmt} nickSep={nickSep} previews={previews} />
+					<Row ev={ev} selfNick={selfNick} colorOf={colorOf} focused={ev.id === focusId} isHighlight={isHighlight} onRedact={onRedact} canModerate={canModerate} onNick={onNick} onToggle={toggleRun} nicks={nickHi} userhosts={userhosts} statusHost={statusHost} memberPrefixes={nickPrefixes ? memberPrefixes : null} timeFmt={timeFmt} nickSep={nickSep} previews={previews} reply={replyCtl} />
 				)}
 			/>
 			<div class="composer">
@@ -683,6 +783,12 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 					</div>
 				)}
 				{error && <div class="cmd-error">{error}</div>}
+				{replyTo && (
+					<div class="reply-chip">
+						<span class="reply-chip-text">Replying to <b>{replyTo.nick}</b>{replyExcerpt ? ": " + replyExcerpt : ""}</span>
+						<button type="button" class="reply-chip-x" title="Cancel reply (Esc)" onClick={() => setReplyFor(activeDraftKey, null)}>✕</button>
+					</div>
+				)}
 				<form class="compose-box" onSubmit={submit}>
 					<span class="prompt">{selfNick || "…"} ›</span>
 					<textarea

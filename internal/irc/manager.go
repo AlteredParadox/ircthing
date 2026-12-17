@@ -481,6 +481,14 @@ func (m *Manager) ChanTypes() string {
 	return m.isup.ChanTypes()
 }
 
+// ChanTypesKnown reports whether the server has advertised CHANTYPES on
+// this connection. Until it has, ChanTypes is only the default — after a
+// reconnect, for instance, before the new connection's ISUPPORT arrives.
+func (m *Manager) ChanTypesKnown() bool {
+	_, ok := m.isup.Raw("CHANTYPES")
+	return ok
+}
+
 // ClientTagAllowed reports whether the server relays the client-only tag
 // name (without its "+"), per ISUPPORT CLIENTTAGDENY.
 func (m *Manager) ClientTagAllowed(name string) bool { return m.isup.ClientTagAllowed(name) }
@@ -496,6 +504,14 @@ func (m *Manager) StatusPrefixes() string {
 // ok is false for channels we are not in (or before registration).
 func (m *Manager) Channel(name string) (topic string, members []Member, ok bool) {
 	return m.roster.channel(name)
+}
+
+// InChannel reports whether we are in channel (joined), whether its member
+// list is complete — NAMES has been received; under no-implicit-names that
+// only happens once the channel is looked at (known) — and whether nick is
+// on the list.
+func (m *Manager) InChannel(channel, nick string) (member, known, joined bool) {
+	return m.roster.inChannel(channel, nick)
 }
 
 // ChannelPage is the transport-facing bounded roster snapshot: up to limit
@@ -575,14 +591,19 @@ func (m *Manager) resetNames() {
 // (max-lines, max-bytes, LINELEN) and enqueued atomically — it either
 // goes out complete or not at all; nothing is silently truncated.
 // Callers should only use this when draft/multiline is negotiated;
-// otherwise send one PRIVMSG per line.
-func (m *Manager) SendMultiline(target string, lines []string) error {
+// otherwise send one PRIVMSG per line. tags (client-only tags such as
+// +reply; may be nil) go on the opening BATCH, which is where a multiline
+// message carries the tags that apply to the message as a whole.
+func (m *Manager) SendMultiline(target string, lines []string, tags ircv4.Tags) error {
 	lim := parseMultilineLimits(m.CapValue("draft/multiline"))
 	if err := validateMultiline(target, lines, lim, m.lineLen(), m.ownPrefixLen()); err != nil {
 		return err
 	}
 	ref := "ml" + strconv.FormatUint(m.batchSeq.Add(1), 10)
 	batch := buildMultilineBatch(ref, target, lines)
+	if len(tags) > 0 {
+		batch[0].Tags = tags
+	}
 	// A batch bigger than the whole send queue can never be enqueued (even
 	// when idle), so sendAll's ErrSendQueueFull would be a misleading
 	// "retry later". Reject it with a clear, actionable error instead.

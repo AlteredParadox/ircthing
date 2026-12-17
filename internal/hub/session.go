@@ -362,8 +362,9 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 	// otherwise persist and broadcast ourselves so every device sees
 	// what this one sent.
 	echo := conn.CapEnabled("echo-message")
+	tags := sendTags(conn, d)
 
-	if s.trySendMultiline(ctx, conn, env, d, echo) {
+	if s.trySendMultiline(ctx, conn, env, d, echo, tags) {
 		return
 	}
 
@@ -376,16 +377,46 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 	for i, line := range lines {
 		msgs[i] = newPrivmsg(d.Target, line)
 	}
+	// Tags that describe the message as a whole (+reply) ride on its first
+	// line: split across PRIVMSGs there is no "whole" on the wire, and a
+	// reply header on every line would be noise.
+	if len(msgs) > 0 {
+		msgs[0].Tags = tags
+	}
 	if err := conn.SendAll(msgs); err != nil {
 		s.push(errEnvelope(env.Seq, "send_failed", err.Error()))
 		return
 	}
 	if !echo {
-		for _, line := range lines {
-			s.persistOwn(ctx, conn, d.Network, d.Target, line)
+		for i, line := range lines {
+			var lineTags ircv4.Tags
+			if i == 0 {
+				lineTags = tags
+			}
+			s.persistOwn(ctx, conn, d.Network, d.Target, line, lineTags)
 		}
 	}
 	s.push(envelope("ok", env.Seq, nil))
+}
+
+// maxReplyMsgID bounds a client-supplied parent msgid; real ones are short
+// opaque tokens (the store keeps at most 512 bytes of one).
+const maxReplyMsgID = 512
+
+// sendTags builds the client-only tags for an outgoing message. Today that
+// is +reply (https://ircv3.net/specs/client-tags/reply, ratified
+// 2026-02-13, fetched 2026-12-17): "+reply=<msgid>", needing message-tags
+// and not blocked by CLIENTTAGDENY. Where it cannot be sent the message
+// goes out untagged rather than failing — it still says what it says.
+func sendTags(conn Conn, d SendData) ircv4.Tags {
+	id := d.ReplyTo
+	if id == "" || len(id) > maxReplyMsgID || strings.ContainsAny(id, " \r\n\x00") {
+		return nil
+	}
+	if !conn.CapEnabled("message-tags") || !conn.ClientTagAllowed("reply") {
+		return nil
+	}
+	return ircv4.Tags{"+reply": id}
 }
 
 // trySendMultiline sends a genuinely multi-line message as one
@@ -395,17 +426,17 @@ func (s *Session) handleSend(ctx context.Context, env Envelope) {
 // they are legal, meaningful content (a blank PRIVMSG line reconstructs to
 // a blank line) — unlike the per-PRIVMSG fallback, where an empty PRIVMSG
 // cannot be sent.
-func (s *Session) trySendMultiline(ctx context.Context, conn Conn, env Envelope, d SendData, echo bool) bool {
+func (s *Session) trySendMultiline(ctx context.Context, conn Conn, env Envelope, d SendData, echo bool, tags ircv4.Tags) bool {
 	full := multilineLines(d.Text)
 	if len(full) <= 1 || !conn.CapEnabled("draft/multiline") {
 		return false
 	}
-	if err := conn.SendMultiline(d.Target, full); err != nil {
+	if err := conn.SendMultiline(d.Target, full, tags); err != nil {
 		s.push(errEnvelope(env.Seq, "send_failed", err.Error()))
 		return true
 	}
 	if !echo {
-		s.persistOwn(ctx, conn, d.Network, d.Target, strings.Join(full, "\n"))
+		s.persistOwn(ctx, conn, d.Network, d.Target, strings.Join(full, "\n"), tags)
 	}
 	s.push(envelope("ok", env.Seq, nil))
 	return true
@@ -453,7 +484,7 @@ func fallbackLines(text string) []string {
 
 // persistOwn stores and broadcasts one of our own sent messages, used
 // when echo-message is unavailable to reflect it.
-func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, text string) {
+func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, text string, tags ircv4.Tags) {
 	// Under the lifecycle gate: a concurrent delete_network must not be
 	// interleaved, and a network deleted before this write is skipped so
 	// it cannot resurrect an orphan buffer.
@@ -474,7 +505,10 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	// (directTarget), so an own message files under the bare channel buffer
 	// rather than a phantom "@#chan" one. The Raw line keeps the original
 	// wire target, matching what the server would echo.
-	msg := &ircv4.Message{Command: "PRIVMSG", Params: []string{target, text}}
+	// The stored line keeps the client tags it was sent with (the server's
+	// echo would carry them too), so our own reply still shows what it
+	// answers.
+	msg := &ircv4.Message{Tags: tags, Command: "PRIVMSG", Params: []string{target, text}}
 	buffer := stripStatusPrefix(target, conn.StatusPrefixes(), conn.IsChannel)
 	message := store.Message{
 		Time:    time.Now(),
@@ -512,7 +546,7 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 	if stored.ID == 0 {
 		return
 	}
-	s.hub.broadcast(envelope("event", 0, eventData(stored)))
+	s.hub.broadcast(envelope("event", 0, s.hub.eventDataFor(stored)))
 }
 
 // handleTyping relays our typing state as a TAGMSG with the +typing
@@ -1179,6 +1213,13 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 		if c, err = s.hub.store.CursorForMsgID(ctx, d.Network, d.Buffer, d.AfterMsgID); err == nil {
 			msgs, err = s.hub.store.After(ctx, d.Network, d.Buffer, c, fetchLimit)
 		}
+	case d.AroundMsgID != "":
+		direction = historyAround
+		var c store.Cursor
+		if c, err = s.hub.store.CursorForMsgID(ctx, d.Network, d.Buffer, d.AroundMsgID); err == nil {
+			d.Around = (*Cursor)(&c) // boundedHistoryPage centers on it
+			msgs, err = s.hub.store.Around(ctx, d.Network, d.Buffer, c, fetchLimit)
+		}
 	default:
 		msgs, err = s.hub.store.Latest(ctx, d.Network, d.Buffer, fetchLimit)
 	}
@@ -1192,6 +1233,12 @@ func (s *Session) handleGetHistory(ctx context.Context, env Envelope) {
 	}
 
 	page := boundedHistoryPage(d.Network, d.Buffer, msgs, limit, direction, d.Around)
+	// Private-in-channel rows are flagged after the page is cut: the flag
+	// is a dozen bytes on a rare row, not worth threading the hub through
+	// the size accounting.
+	for i := range page.Messages {
+		s.hub.markPrivate(&page.Messages[i])
+	}
 	if direction == historyBackward && !page.HasMore {
 		// The local store ends here; the server may not (see fetch_older).
 		page.UpstreamMore, page.UpstreamPending = s.hub.upstreamOlder(d.Network, d.Buffer)
@@ -1410,7 +1457,7 @@ func (s *Session) handleSearch(ctx context.Context, env Envelope) {
 	base, _ := json.Marshal(out)
 	used := len(base)
 	for _, m := range msgs {
-		ev := eventData(m)
+		ev := s.hub.eventDataFor(m)
 		encoded, _ := json.Marshal(ev)
 		extra := len(encoded)
 		if len(out.Messages) > 0 {

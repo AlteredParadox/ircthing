@@ -38,7 +38,10 @@ scrollback runs in ~32 MB of RSS.
   `monitor`, STS with persisted policies, WHOX account discovery, bot
   mode, UTF8ONLY, ...) plus the modern drafts: `chathistory`,
   `read-marker`, `typing`, `multiline`, `message-redaction`,
-  `no-implicit-names`. CTCP VERSION/PING/TIME/CLIENTINFO are answered;
+  `no-implicit-names`, and the `+reply` and `+channel-context` client
+  tags (replies show what they answer and can be sent; a bot's private
+  answer is shown in the channel it belongs to, marked private). CTCP
+  VERSION/PING/TIME/CLIENTINFO are answered;
   DCC is deliberately out of scope.
 - **Connectivity**: TLS with client certificates, certificate
   fingerprint pinning for self-signed servers, and per-network egress —

@@ -63,9 +63,38 @@ export function parseLine(raw) {
 // bot (a bare "bot" tag).
 function renderMessage(command, line, last) {
 	const bot = "bot" in line.tags;
+	// +reply (https://ircv3.net/specs/client-tags/reply): the msgid of the
+	// message this one answers, "" when it is not a reply.
+	const reply = tagValue(line.tags, REPLY_TAGS);
 	const m = /^\x01ACTION ([^]*?)\x01?$/.exec(last);
-	if (m) return { kind: "action", text: m[1], bot };
-	return { kind: command === "NOTICE" ? "notice" : "msg", text: last, bot };
+	if (m) return { kind: "action", text: m[1], bot, reply };
+	return { kind: command === "NOTICE" ? "notice" : "msg", text: last, bot, reply };
+}
+
+// Client-only tags, ratified name first. Software that predates a tag's
+// ratification still sends the draft name, so both are read.
+const REPLY_TAGS = ["+reply", "+draft/reply"];
+
+// tagValue returns the first non-empty value among the named tags,
+// unescaped per message-tags (\: is ";", \s a space, \\ a backslash, \r
+// and \n the control characters; any other escaped character stands for
+// itself) — parseLine keeps tag values in their wire form.
+export function tagValue(tags, names) {
+	for (const n of names) {
+		const v = tags[n];
+		if (v) {
+			return v.replace(/\\(.?)/g, (_, c) => ({ ":": ";", s: " ", r: "\r", n: "\n" })[c] ?? c);
+		}
+	}
+	return "";
+}
+
+// hasReply is the cheap test the row-height estimator uses: does this raw
+// line carry a reply tag (and so render the one-line reply header)?
+export function hasReply(raw) {
+	if (!raw || raw[0] !== "@") return false;
+	const tags = raw.slice(0, raw.indexOf(" "));
+	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
 
 // renderable turns a protocol EventData into what a row displays:
@@ -84,8 +113,15 @@ export function renderable(ev, statusHost) {
 	const who = statusHost && line.prefix?.mask ? `${ev.sender} (${line.prefix.mask})` : ev.sender;
 	switch (ev.command) {
 		case "PRIVMSG":
-		case "NOTICE":
-			return renderMessage(ev.command, line, last);
+		case "NOTICE": {
+			const r = renderMessage(ev.command, line, last);
+			// +channel-context: the hub filed a PRIVATE message in a channel
+			// and says so (ev.private) — deciding it takes the network's
+			// channel types, which the hub has. The row must show it: this
+			// must not pass for something the whole channel saw.
+			if (ev.private) r.private = true;
+			return r;
+		}
 		case "JOIN":
 			return { kind: "system", mark: "→", markClass: "join", text: `${who} has joined` };
 		case "PART":
