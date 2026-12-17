@@ -1666,6 +1666,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
 		h.resolveDiscovery(ctx, c, b.target, true)
+		h.fetchDiscoveredMarker(ctx, c, b.target)
 	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per

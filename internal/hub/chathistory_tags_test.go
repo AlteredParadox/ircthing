@@ -45,6 +45,9 @@ func newHistHarness(t *testing.T) *histHarness {
 	waitForNetwork(t, h, "libera")
 	s := h.NewSession()
 	t.Cleanup(s.Close)
+	// The batches these tests feed answer a resume we asked for: a batch
+	// nothing is waiting for is stored but never paged on from (histUnasked).
+	h.expectHistory("libera", "#go", histAfter)
 	return &histHarness{t: t, conn: conn, s: s}
 }
 
@@ -124,6 +127,7 @@ func TestChathistoryContextLinesNeitherCountNorAnchor(t *testing.T) {
 	// A batch of nothing but context lines is an empty page.
 	hh.batch("r1", "", ctxLine)
 	hh.reqs(0, "context lines only")
+	hh.s.hub.expectHistory("libera", "#go", histAfter) // paging stopped; a new resume is asked for
 
 	// The anchor is the last REAL message even though a context line
 	// follows it.

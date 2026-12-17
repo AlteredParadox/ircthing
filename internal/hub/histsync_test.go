@@ -410,14 +410,21 @@ func TestDiscoveryErrorsAndMarkers(t *testing.T) {
 	if got := watermark(); got != want {
 		t.Fatalf("watermark = %q, want %s: below erin, whose page failed to be retrieved", got, want)
 	}
-	var marks []string
-	for _, m := range sh.conn.sentMsgs() {
-		if m.Command == "MARKREAD" {
-			marks = append(marks, m.Param(0))
+	marked := func() (marks []string) {
+		for _, m := range sh.conn.sentMsgs() {
+			if m.Command == "MARKREAD" {
+				marks = append(marks, m.Param(0))
+			}
 		}
+		return marks
 	}
+	for len(marked()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // a surplus request would land here
+	marks := marked()
 	if len(marks) != 1 || marks[0] != "hank" {
-		t.Fatalf("MARKREAD requests = %v, want one for the discovered hank", marks)
+		t.Fatalf("MARKREAD requests = %v, want one for the discovered hank only (erin's page failed: no buffer)", marks)
 	}
 }
 
@@ -631,17 +638,29 @@ func TestFetchOlderRetriesAfterAnUnansweredRequest(t *testing.T) {
 	if older := decode[HistoryOlderData](t, recv(t, sh.s, "history_older")); older.Count != 1 {
 		t.Fatalf("history_older = %+v", older)
 	}
-	if got := sh.h.claimHistory("libera", "#go"); got != histAfter {
+	if got := sh.h.claimHistory("libera", "#go"); got != histUnasked {
 		t.Fatalf("a request kind (%d) is still queued after the BEFORE was answered", got)
 	}
 	// Should the timed-out request's own reply turn up after all, it is an
-	// unasked-for page: stored and announced, not taken for a BEFORE.
+	// unasked-for page: stored and announced, not taken for a BEFORE — and
+	// not paged on from either. It is an OLD page; an AFTER from its last
+	// message would re-walk history we hold and spend the target's page
+	// budget.
+	sh.conn.mu.Lock()
+	asked := len(sh.conn.hist) + len(sh.conn.histOther)
+	sh.conn.mu.Unlock()
 	sh.feed(
 		":srv BATCH +b0 chathistory #go",
 		"@batch=b0;msgid=o0;time=1970-01-01T00:00:00.500Z :bob!u@h PRIVMSG #go :older still",
 		":srv BATCH -b0",
 	)
 	recv(t, sh.s, "history_changed")
+	sh.conn.mu.Lock()
+	now := len(sh.conn.hist) + len(sh.conn.histOther)
+	sh.conn.mu.Unlock()
+	if now != asked {
+		t.Fatalf("an unasked-for page triggered %d more history request(s): %v %v", now-asked, sh.conn.hist, sh.conn.histOther)
+	}
 }
 
 // A retrieval error on a BEFORE is not "nothing older": the offer stays.

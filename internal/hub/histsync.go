@@ -53,8 +53,7 @@ type histKind uint8
 
 const (
 	// histAfter is a resume after reconnect (AFTER <newest stored>): paged
-	// forward until the gap is closed. Also the kind of a batch nobody
-	// asked for.
+	// forward until the gap is closed.
 	histAfter histKind = iota
 	// histLatest is the newest page of a channel we held nothing of
 	// (LATEST *), fetched on a first join.
@@ -68,6 +67,12 @@ const (
 	histBefore
 	// histTargets marks the draft/chathistory-targets batch itself.
 	histTargets
+	// histUnasked is a chathistory batch no request of ours is waiting for
+	// — the late reply to a request that timed out, or something a server
+	// volunteers. Its lines are stored and announced like any replay, but
+	// nothing is concluded from it and it is never paged on from: its
+	// timestamps say nothing about where our own resume stands.
+	histUnasked
 )
 
 const (
@@ -190,13 +195,13 @@ func (h *Hub) unexpectHistory(network, folded string, kind histKind) {
 
 // claimHistory pops the oldest outstanding request kind for a target: the
 // one the reply now starting belongs to. Nothing outstanding means a batch
-// we did not ask for, treated as a resume page.
+// we did not ask for (histUnasked).
 func (h *Hub) claimHistory(network, folded string) histKind {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	hs := h.histSync[network]
 	if hs == nil || len(hs.pending[folded]) == 0 {
-		return histAfter
+		return histUnasked
 	}
 	q := hs.pending[folded]
 	kind := q[0]
@@ -521,13 +526,23 @@ func (h *Hub) resolveDiscovery(ctx context.Context, c Conn, target string, fetch
 		}
 	}
 	h.mu.Unlock()
-	if fetched && c.CapEnabled("draft/read-marker") {
-		// The buffer did not exist when backfill asked for the query
-		// markers; another client of the account may have read this
-		// conversation already. The reply flows through applyUpstreamMarker.
-		_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{target}})
-	}
 	h.finishTargetsRound(ctx, c)
+}
+
+// fetchDiscoveredMarker asks for the shared read position of a conversation
+// a discovery has just stored. The buffer did not exist when backfill asked
+// for the query markers, and another client of the account may have read
+// the conversation already; the reply flows through applyUpstreamMarker.
+// Nothing is asked when the discovery stored nothing (an empty page, lines
+// all dropped): there is no buffer to mark.
+func (h *Hub) fetchDiscoveredMarker(ctx context.Context, c Conn, target string) {
+	if !c.CapEnabled("draft/read-marker") {
+		return
+	}
+	if _, known, err := h.store.FindBuffer(ctx, c.Name(), target, c.Fold); err != nil || !known {
+		return
+	}
+	_ = c.Send(&ircv4.Message{Command: "MARKREAD", Params: []string{target}})
 }
 
 // finishTargets notes that the draft/chathistory-targets batch has ended.
@@ -632,7 +647,8 @@ func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	// the FIFO is KEPT: its reply may still come, and must then be taken for
 	// what it is rather than shift every later reply onto the wrong kind.
 	// Both entries are BEFOREs, so whichever reply arrives first is finished
-	// correctly either way; finishBefore clears whatever is left over.
+	// correctly either way; finishBefore clears whatever is left over, and a
+	// reply arriving after that is histUnasked — stored, never paged from.
 	if !h.sendHistory(c, buffer, histBefore, func() bool {
 		return c.RequestHistoryBefore(buffer, oldest[0].Time.UnixMilli(), oldest[0].MsgID)
 	}) {
