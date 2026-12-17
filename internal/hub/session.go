@@ -866,6 +866,7 @@ var commandSpec = map[string]struct{ min, max int }{
 	"AWAY":   {0, 1}, // [message]; none marks us back
 	"NOTICE": {2, 2}, // target text
 	"MOTD":   {0, 1}, // [server]
+	"RENAME": {2, 3}, // old-channel new-channel [reason] (draft/channel-rename)
 }
 
 func (s *Session) handleCommand(ctx context.Context, env Envelope) {

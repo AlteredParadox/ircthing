@@ -184,6 +184,22 @@ func newRoster(isup *isupport) *roster {
 	return &roster{isup: isup, chans: make(map[string]*channelState)}
 }
 
+// renameChannel moves a channel's state to its new name (draft/channel-rename,
+// https://ircv3.net/specs/extensions/channel-rename, work in progress,
+// fetched 2026-12-17): "A channel rename preserves all channel state, such
+// as membership, mode and topic." A rename of a channel we are not in, or
+// to something that is not a channel name, is ignored. Caller holds r.mu.
+func (r *roster) renameChannel(from, to string) {
+	fromKey := r.isup.Fold(from)
+	st := r.chans[fromKey]
+	if st == nil || to == "" || len(to) > maxChannelNameBytes || !r.isup.IsChannel(to) {
+		return
+	}
+	delete(r.chans, fromKey)
+	st.name = strings.Clone(to)
+	r.chans[r.isup.Fold(to)] = st // also the case-only rename: same key, new spelling
+}
+
 // clear drops all state; the manager calls it when a connection ends,
 // since membership is only valid per connection.
 func (r *roster) clear() {
@@ -347,6 +363,8 @@ func (r *roster) handle(ourNick string, m *ircv4.Message) {
 		r.setTopic(m.Param(1), "")
 	case "TOPIC":
 		r.setTopic(m.Param(0), m.Trailing())
+	case "RENAME":
+		r.renameChannel(m.Param(0), m.Param(1))
 	case "JOIN":
 		r.memberJoin(m, sender, us(sender))
 	case "PART":

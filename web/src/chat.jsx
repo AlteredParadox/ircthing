@@ -15,6 +15,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { movedComposer } from "./irc.js";
 import { foldFor, reactedBy } from "./irc.js";
 import { sensitiveInput } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
@@ -425,7 +426,7 @@ function composerPlaceholder(connected, buffer) {
 	return `Message ${buffer || ""}`;
 }
 
-export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump, onReact, casemapping }) {
+export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connected, error, typers, focusId, completionNicks, ignoredNicks, statusMode, statusHost, timeFmt, nickSep, previews, highlightNames, userhosts, nickPrefixes, memberPrefixes, layoutKey, composerApi, isHighlight, onSend, onLoadOlder, onReloadTail, onRead, onTyping, onRedact, onNick, onReplyJump, onReact, renamed, casemapping }) {
 	// We hold status (halfop or above) in this channel, so the server may
 	// let us delete other people's messages too — see MsgRow.canRedact.
 	const canModerate = mayModerate(memberPrefixes?.get((selfNick || "").toLowerCase()));
@@ -460,6 +461,19 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	// The message being replied to, per buffer like the draft it belongs
 	// with: { msgid, nick, text }. Sent as +reply with the next message.
 	const [replies, setReplies] = useState(() => new Map());
+	// A channel renamed while a message is being written: the buffer's key
+	// changes, and the unfinished message and the selected reply — both kept
+	// by key — go with it instead of being left behind under a name that no
+	// longer exists. `renamed` is the latest { from, to } pair of keys, also
+	// for a buffer that is not the active one.
+	useEffect(() => {
+		if (!renamed || renamed.from === renamed.to) return;
+		// As one unit (see movedComposer): the draft and its reply target
+		// are never mixed between the two buffers.
+		const [d, r] = movedComposer(drafts, replies, renamed.from, renamed.to);
+		if (d !== drafts) setDrafts(d);
+		if (r !== replies) setReplies(r);
+	}, [renamed]);
 	const replyTo = replies.get(activeDraftKey) || null;
 	const setReplyFor = (key, value) => setReplies((old) => {
 		const next = new Map(old);

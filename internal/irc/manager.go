@@ -2210,10 +2210,97 @@ func (m *Manager) onLiveLine(in *ircv4.Message, send func([]*ircv4.Message) erro
 	}
 	m.noteOwnIdent(in)
 	m.roster.handle(m.Nick(), in)
+	if in.Command == "RENAME" {
+		m.renameJoinIntent(in.Param(0), strings.Clone(in.Param(1)))
+	}
+	if from, to, ok := RenameRedirect(in, m.isup.IsChannel, m.isup.Fold); ok {
+		// "FAIL JOIN CHANNEL_RENAMED <old> <new> :…": the channel we asked
+		// for goes by another name now. Its bookkeeping moves to the new
+		// name, exactly as for a RENAME we witness: the rejoin intent (so a
+		// reconnect asks for the name that exists, and leaving the channel
+		// under its new name is not undone by a rejoin of the old one) and
+		// the key the JOIN was attempted with (so the hub's redirected JOIN
+		// can carry it — see hub.followRename).
+		m.renameJoinIntent(from, strings.Clone(to))
+	}
 	if err := m.trackJoinIntent(in); err != nil {
 		return affected, err
 	}
 	return affected, nil
+}
+
+// MaxRedirectChannelLen bounds the channel names of a rename redirect we
+// act on: what the hub is willing to store in a network's autojoin list.
+const MaxRedirectChannelLen = 200
+
+// RenameRedirect reads draft/channel-rename's answer to a JOIN of a channel
+// that has been renamed —
+//
+//	FAIL JOIN CHANNEL_RENAMED <old> <new> :<description>
+//
+// — and reports the two names when the redirect is one to act on: all five
+// parameters present, both names channel names (per isChannel), bounded,
+// valid UTF-8, free of the bytes that would break a JOIN or the stored
+// autojoin list, and different under fold. The manager (which moves its
+// rejoin intent) and the hub (which joins the new name and rewrites the
+// saved list) both go by this one rule, so neither can act on a redirect
+// the other ignores.
+func RenameRedirect(in *ircv4.Message, isChannel func(string) bool, fold func(string) string) (from, to string, ok bool) {
+	if in.Command != "FAIL" || len(in.Params) < 5 || in.Params[0] != "JOIN" || in.Params[1] != "CHANNEL_RENAMED" {
+		return "", "", false
+	}
+	from, to = in.Params[2], in.Params[3]
+	for _, ch := range []string{from, to} {
+		if ch == "" || len(ch) > MaxRedirectChannelLen || !isChannel(ch) ||
+			strings.ContainsAny(ch, " ,\r\n\x00") || !utf8.ValidString(ch) {
+			return "", "", false
+		}
+	}
+	if fold(from) == fold(to) {
+		return "", "", false
+	}
+	return from, to, true
+}
+
+// renameJoinIntent carries a channel's per-connection bookkeeping over to
+// its new name after a RENAME (draft/channel-rename): the rejoin intent and
+// its key — so a reconnect rejoins the channel under the name it has now —
+// and the "already asked" marks for NAMES and WHOX. Anyone may have renamed
+// it; what matters is that we are in it. A new name we could not rejoin
+// (framing, length — see rememberJoinIntent) is dropped from the set rather
+// than stored. Read-loop only, like every other write to m.joined.
+func (m *Manager) renameJoinIntent(from, to string) {
+	if to == "" || !m.isup.IsChannel(to) {
+		return
+	}
+	fromKey, toKey := m.isup.Fold(from), m.isup.Fold(to)
+	for spelled, key := range m.joined {
+		if m.isup.Fold(spelled) != fromKey {
+			continue
+		}
+		delete(m.joined, spelled)
+		if m.rejoinable(to, key) {
+			m.joined[to] = key
+		} else if m.rejoinable(to, "") {
+			m.joined[to] = ""
+		}
+	}
+	m.keysMu.Lock()
+	if key, ok := m.joinKeys[fromKey]; ok {
+		delete(m.joinKeys, fromKey)
+		m.joinKeys[toKey] = key
+	}
+	m.keysMu.Unlock()
+	m.namesMu.Lock()
+	if asked, ok := m.namesReq[fromKey]; ok {
+		delete(m.namesReq, fromKey)
+		m.namesReq[toKey] = asked
+	}
+	m.namesMu.Unlock()
+	if done, ok := m.whoxDone[fromKey]; ok {
+		delete(m.whoxDone, fromKey)
+		m.whoxDone[toKey] = done
+	}
 }
 
 // autoReply sends the responses a live line can solicit: CTCP replies

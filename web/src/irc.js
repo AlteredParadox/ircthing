@@ -252,6 +252,53 @@ export function hasReply(raw) {
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
 
+// markPrivate flags a message the hub filed in a channel because of
+// +channel-context although it was sent to us PRIVATELY, and says so
+// (ev.private — deciding it takes the network's channel types, which the
+// hub has). The row must show it: it must not pass for something the whole
+// channel saw.
+function markPrivate(r, ev) {
+	if (ev.private) r.private = true;
+	return r;
+}
+
+// movedComposer moves a buffer's composer state — its unfinished draft and
+// the reply selected for it — from one buffer key to another, as a buffer
+// rename requires. The two belong together and move (or stay) as ONE unit:
+// if the destination already has a draft or a selected reply of its own,
+// that pair is kept as it is and the source's is dropped; otherwise both of
+// the source's move. Decided per map, a surviving draft could end up with
+// the other buffer's reply target — a reply the user never chose for it.
+// Returns [drafts, replies]; a map nothing changes in is returned as it is.
+export function movedComposer(drafts, replies, from, to) {
+	if (from === to || (!drafts.has(from) && !replies.has(from))) return [drafts, replies];
+	const destinationInUse = !!drafts.get(to) || !!replies.get(to);
+	const move = (map) => {
+		if (!map.has(from)) return map;
+		const next = new Map(map);
+		if (!destinationInUse) next.set(to, next.get(from));
+		next.delete(from);
+		return next;
+	};
+	const clear = (map) => {
+		// The destination keeps its pair exactly: an empty leftover on the
+		// side it does not use must not be filled from the source either.
+		return move(map);
+	};
+	return [clear(drafts), clear(replies)];
+}
+
+// renderRename is the scrollback line of a channel rename
+// (draft/channel-rename): params are <old> <new> and a reason the server
+// always sends, possibly empty.
+function renderRename(sender, params) {
+	const reason = params[2] ? ` (${params[2]})` : "";
+	return {
+		kind: "system", mark: "•", markClass: "mode",
+		text: `${sender} renamed the channel from ${params[0] || "?"} to ${params[1] || "?"}${reason}`,
+	};
+}
+
 // renderable turns a protocol EventData into what a row displays:
 //   { kind: "msg" | "action" | "notice", text }
 //   { kind: "system", mark, markClass, text }
@@ -268,15 +315,8 @@ export function renderable(ev, statusHost) {
 	const who = statusHost && line.prefix?.mask ? `${ev.sender} (${line.prefix.mask})` : ev.sender;
 	switch (ev.command) {
 		case "PRIVMSG":
-		case "NOTICE": {
-			const r = renderMessage(ev.command, line, last);
-			// +channel-context: the hub filed a PRIVATE message in a channel
-			// and says so (ev.private) — deciding it takes the network's
-			// channel types, which the hub has. The row must show it: this
-			// must not pass for something the whole channel saw.
-			if (ev.private) r.private = true;
-			return r;
-		}
+		case "NOTICE":
+			return markPrivate(renderMessage(ev.command, line, last), ev);
 		case "JOIN":
 			return { kind: "system", mark: "→", markClass: "join", text: `${who} has joined` };
 		case "PART":
@@ -305,6 +345,8 @@ export function renderable(ev, statusHost) {
 				kind: "system", mark: "•", markClass: "mode",
 				text: `${ev.sender} set mode ${line.params.slice(1).join(" ")}`,
 			};
+		case "RENAME":
+			return renderRename(ev.sender, line.params);
 		case "TOPIC":
 			return { kind: "system", mark: "•", markClass: "mode", text: `${ev.sender} set the topic: ${last}` };
 		default:
@@ -835,6 +877,7 @@ const CMD_PARSERS = Object.assign(Object.create(null), {
 			: { type: "cmd", command: "NICK", params: [rest] },
 	topic: parseTopicCmd,
 	cleartopic: parseClearTopicCmd,
+	rename: parseRenameCmd,
 	whois: nickArgCmd("WHOIS"),
 	whowas: nickArgCmd("WHOWAS"),
 	who: nickArgCmd("WHO"),
@@ -873,6 +916,17 @@ function parseTopicCmd(rest, buffer, chantypes, err) {
 	if (!isChannelName(buffer, chantypes)) return err("/topic: not in a channel");
 	if (!rest) return err("usage: /topic <text>, or /cleartopic to clear it");
 	return { type: "cmd", command: "TOPIC", params: [buffer, rest] };
+}
+
+// parseRenameCmd: /rename <new-name> [reason] renames the current channel
+// (draft/channel-rename; the server decides whether we may).
+function parseRenameCmd(rest, buffer, chantypes, err) {
+	if (!isChannelName(buffer, chantypes)) return err("/rename: not in a channel");
+	const sp = rest.search(/\s/);
+	const to = sp === -1 ? rest : rest.slice(0, sp);
+	const reason = sp === -1 ? "" : rest.slice(sp + 1).trim();
+	if (!isChannelName(to, chantypes)) return err("usage: /rename <new-channel-name> [reason]");
+	return { type: "cmd", command: "RENAME", params: reason ? [buffer, to, reason] : [buffer, to] };
 }
 
 // parseClearTopicCmd: /cleartopic clears the current channel's topic (an

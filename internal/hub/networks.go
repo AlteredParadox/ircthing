@@ -925,6 +925,53 @@ func (h *Hub) updateAutojoinLocked(ctx context.Context, network string, channels
 	return h.store.PutNetworkConfig(ctx, network, string(canonical))
 }
 
+// swapAutojoinLocked replaces the channel `from` by `to` in a network's
+// stored autojoin list with ONE read-modify-write; the caller holds netOps.
+// `to` is added even if `from` was not stored (we are in it now). Its key is
+// `key` when given, else the key stored for `from`, else whatever `to`
+// already had.
+func (h *Hub) swapAutojoinLocked(ctx context.Context, network, from, to, key string, fold func(string) string) error {
+	stored, found, err := h.store.NetworkConfig(ctx, network)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("no stored definition")
+	}
+	if stored.Oversized {
+		return fmt.Errorf("stored definition exceeds the safe size limit")
+	}
+	nc, err := netconf.Parse([]byte(stored.Config))
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		for ch, k := range nc.ChannelKeys {
+			if fold(ch) == fold(from) {
+				key = k
+				break
+			}
+		}
+	}
+	chans, dropped := editChannelList(nc.Channels, []string{from}, false, fold)
+	keys, keysDropped := editChannelKeys(nc.ChannelKeys, chans, []string{from}, nil, false, fold)
+	chans, added := editChannelList(chans, []string{to}, true, fold)
+	var newKeys map[string]string
+	if key != "" {
+		newKeys = map[string]string{to: key}
+	}
+	keys, keysAdded := editChannelKeys(keys, chans, []string{to}, newKeys, true, fold)
+	if !dropped && !added && !keysDropped && !keysAdded {
+		return nil
+	}
+	nc.Channels, nc.ChannelKeys = chans, keys
+	canonical, err := json.Marshal(nc)
+	if err != nil {
+		return err
+	}
+	return h.store.PutNetworkConfig(ctx, network, string(canonical))
+}
+
 // editChannelList adds or removes a set of channels (deduplicated under the
 // network's casemapping), reporting whether the list changed. It folds each
 // stored name and each wanted name exactly ONCE (into a set), so cost is

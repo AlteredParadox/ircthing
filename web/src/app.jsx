@@ -472,6 +472,7 @@ export function App() {
 	const [rightOpen, setRightOpen] = useState(() => globalThis.innerWidth >= 1000);
 	const [chanInfo, setChanInfo] = useState(null);
 	const [chanTick, setChanTick] = useState(0);
+	const [renamed, setRenamed] = useState(null); // latest buffer rename, as { from, to } keys
 	const [cmdError, setCmdError] = useState("");
 	const [searchOpen, setSearchOpen] = useState(false);
 	const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -1195,6 +1196,43 @@ export function App() {
 					select(ev.network, ev.buffer);
 				});
 			}
+		});
+
+		// A channel changed its name (draft/channel-rename) and the hub
+		// moved its buffer along. Whatever we hold is under the old key:
+		// drop it — history reloads under the new name — and follow the
+		// rename if that buffer was the one showing.
+		on("buffer_renamed", (d) => {
+			const wasActive = activeKeyRef.current === bufKey(d.network, d.from);
+			// Composer state kept by buffer key (draft, selected reply) moves
+			// with the buffer — see Chat.
+			setRenamed({ from: bufKey(d.network, d.from), to: bufKey(d.network, d.to) });
+			// The destination's channel state changes too — it is a joined
+			// channel now, with the renamed channel's topic and members. If
+			// it is the buffer on screen, nothing else would refetch it (the
+			// active key does not change, and RENAME raises no members hint).
+			setChanTick((t) => t + 1);
+			forgetBuffer(d.network, d.from);
+			// The destination may already be loaded here (a buffer of that
+			// name existed and the two were merged): its cached history is
+			// stale too, and an in-flight load of it would install the
+			// pre-merge page. Drop it so it reloads.
+			const toKey = bufKey(d.network, d.to);
+			historyGen.current[toKey] = (historyGen.current[toKey] || 0) + 1;
+			failedHistory.current.delete(toKey);
+			setMsgs((m) => dropBufferMsgs(m, toKey));
+			setLoadTick((t) => t + 1);
+			if (wasActive) {
+				// forgetBuffer moved the selection to a neighbour; the
+				// selection that matters is the renamed buffer, made last.
+				setBuffers((b) => {
+					const key = bufKey(d.network, d.to);
+					return b[key] ? b : { ...b, [key]: makeBuffer(d.network, d.to) };
+				});
+				select(d.network, d.to);
+			}
+			clearTimeout(bufRefresh);
+			bufRefresh = setTimeout(refreshBuffers, 300);
 		});
 
 		// Another device closed a buffer; drop it here too.
@@ -2538,6 +2576,7 @@ export function App() {
 				{activeBuf ? (
 					<Chat
 						buf={activeBuf} msgs={msgs[activeKey]} selfNick={selfNick} theme={theme}
+						renamed={renamed}
 						casemapping={networks[activeBuf?.network]?.casemapping}
 						nickColors={prefs.nickColors}
 						tailNav={tailNav}
