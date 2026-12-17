@@ -118,6 +118,50 @@ func TestWhoisAccumulationTimesOut(t *testing.T) {
 	}
 }
 
+// The timeout also applies when the NEXT reply is for the same nick: a
+// WHOIS that never finished must not be continued by a later one, leaking
+// its account, flags and extra lines into the new card — nor swallow a
+// WHOWAS for that nick, nor be flushed by a late 318.
+func TestWhoisStaleEntryIsNotReusedForTheSameNick(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{name: "libera", nick: "AlteredParadox"}
+	s := h.NewSession()
+	defer s.Close()
+	whois := make(map[string]*WhoisData)
+	start := time.Now()
+	at := func(d time.Duration, line string) bool {
+		return h.accumulateWhois(conn, irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: start.Add(d)}, whois)
+	}
+	// A WHOIS of bob that never gets its 318.
+	at(0, ":srv 311 AlteredParadox bob ~b old.host * :Bob")
+	at(0, ":srv 330 AlteredParadox bob oldacct :is logged in as")
+	at(0, ":srv 313 AlteredParadox bob :is an IRC operator")
+	at(0, ":srv 320 AlteredParadox bob :is identified for this nick")
+
+	// Over a minute later, a fresh WHOIS of the same nick: a clean card.
+	later := whoisTimeout + time.Second
+	at(later, ":srv 311 AlteredParadox bob ~b new.host * :Bob")
+	at(later, ":srv 318 AlteredParadox bob :End of /WHOIS list")
+	card := decode[WhoisData](t, recv(t, s, "whois"))
+	if card.Host != "new.host" || card.Account != "" || card.Operator || len(card.Info) != 0 {
+		t.Fatalf("card built on a stale entry: %+v", card)
+	}
+
+	// A stale entry is not flushed by a late terminator either...
+	at(0, ":srv 311 AlteredParadox carol ~c host * :Carol")
+	at(later, ":srv 318 AlteredParadox carol :End of /WHOIS list")
+	expectSilence(t, s)
+	// ...and does not swallow a WHOWAS for that nick: its 314 and 312 are
+	// reply lines again, not fields of the stale card.
+	at(0, ":srv 311 AlteredParadox dave ~d host * :Dave")
+	if at(later, ":srv 314 AlteredParadox dave ~d old.host * :Dave") {
+		t.Fatal("the WHOWAS 314 was consumed")
+	}
+	if at(later, ":srv 312 AlteredParadox dave irc.example :Thu Dec 17 2026") {
+		t.Fatal("the WHOWAS 312 was swallowed by the stale WHOIS card")
+	}
+}
+
 // Invite-exception and ban-exception list replies ("/mode #chan I", "e")
 // are shown like the ban list, whatever trailing parameters they carry
 // (346 gained optional <who> <set-ts> in Modern IRC, 2026-08).
