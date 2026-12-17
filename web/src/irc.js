@@ -600,6 +600,7 @@ const CMD_PARSERS = Object.assign(Object.create(null), {
 			? err("usage: /nick <newnick>")
 			: { type: "cmd", command: "NICK", params: [rest] },
 	topic: parseTopicCmd,
+	cleartopic: parseClearTopicCmd,
 	whois: nickArgCmd("WHOIS"),
 	whowas: nickArgCmd("WHOWAS"),
 	who: nickArgCmd("WHO"),
@@ -630,10 +631,23 @@ function nickArgCmd(command) {
 			: { type: "cmd", command, params: [rest] };
 }
 
+// parseTopicCmd: /topic <text> sets the topic. The text is always taken
+// literally — "Edit topic" prefills the composer with the current topic,
+// whatever another client set it to, so no topic text may double as a
+// flag. Clearing is its own command (parseClearTopicCmd).
 function parseTopicCmd(rest, buffer, chantypes, err) {
 	if (!isChannelName(buffer, chantypes)) return err("/topic: not in a channel");
-	if (!rest) return err("usage: /topic <text>");
+	if (!rest) return err("usage: /topic <text>, or /cleartopic to clear it");
 	return { type: "cmd", command: "TOPIC", params: [buffer, rest] };
+}
+
+// parseClearTopicCmd: /cleartopic clears the current channel's topic (an
+// empty TOPIC parameter). Takes no arguments, so a slip cannot wipe a topic
+// while meaning to set one.
+function parseClearTopicCmd(rest, buffer, chantypes, err) {
+	if (!isChannelName(buffer, chantypes)) return err("/cleartopic: not in a channel");
+	if (rest) return err("usage: /cleartopic");
+	return { type: "cmd", command: "TOPIC", params: [buffer, ""] };
 }
 
 function parseNoticeCmd(rest, _buffer, _ct, err) {
