@@ -1354,6 +1354,10 @@ var serverInfoNumerics = map[string]bool{
 	// WHOIS (server/signoff time, account, real host). Those reach here only
 	// when no WHOIS card is open for the nick — see accumulateWhois.
 	"314": true, "369": true, "312": true, "330": true, "338": true, "378": true,
+	// The remaining WHOIS detail lines. Normally fields of a card; shown as
+	// reply lines only when no card is open for the nick — the tail of a
+	// WHOIS that timed out, which must not be dropped without a trace.
+	"313": true, "317": true, "319": true, "335": true, "671": true, "276": true, "320": true, "379": true,
 	"352": true,                           // WHO (354/315 are our own WHOX traffic — roster data)
 	"321": true, "322": true, "323": true, // LIST
 	"221": true,                                        // our user modes ("/mode <ournick>")
@@ -1523,6 +1527,14 @@ func (h *Hub) accumulateWhois(c Conn, ev irc.Event, whois map[string]*WhoisData)
 			w = nil // a real WHOIS for the same nick takes over
 		}
 		if w == nil {
+			// Only the identity line opens a card. A detail line with no
+			// card open belongs to nothing we are building — a straggler of
+			// a WHOIS that timed out, say — and opening one for it would let
+			// the terminator publish a partial card with no identity. It is
+			// left to serverInfo, like a WHOWAS detail line.
+			if m.Command != "311" {
+				return false
+			}
 			sweepWhois(whois, ev.Time)
 			if _, replacing := whois[key]; !replacing && len(whois) >= maxOpenWhois {
 				return true // consumed but not tracked: bound the map
@@ -1837,7 +1849,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	case histBefore:
 		// Strictly older rows: nothing a client has loaded is invalidated,
 		// so this is announced as history_older, not history_changed.
-		h.finishBefore(ctx, c, b.target, b.count, b.end)
+		h.finishBefore(ctx, c, b.target, b.count, b.count == 0 || b.end)
 		return
 	}
 	if b.kind == histLatest && c.IsChannel(b.target) && b.lastTS > 0 {
@@ -1846,7 +1858,7 @@ func (h *Hub) closeHistoryBatch(ctx context.Context, ev irc.Event, c Conn, id st
 	if b.kind == histDiscover {
 		// The conversation TARGETS pointed at is stored now (or the server
 		// had nothing after all): it no longer holds the watermark back.
-		h.resolveDiscovery(ctx, c, b.target)
+		h.resolveDiscovery(ctx, c, b.target, true)
 	}
 	key := c.Fold(b.target)
 	// Cap the number of distinct targets tracked, not just the pages per
@@ -2490,6 +2502,15 @@ func serverTime(ev irc.Event) (time.Time, bool) {
 // everything that really came later still sorts and resumes after it; the
 // cost is that messages within the leap second share one timestamp and keep
 // their arrival order.
+//
+// Accepted residual: as a timestamp cursor the pinned value sits BEFORE the
+// leap second, so a resume from it is sent the leap second's messages again.
+// That is an overlap, not a gap, and the store drops the repeats by msgid.
+// Only a server that both stamps :60 and withholds msgids can duplicate
+// them, and only one that also holds a whole page inside the one leap second
+// can fail to advance (bounded by maxBackfillPages). Resuming exactly would
+// take keeping the wire timestamp next to the stored one, for a second that
+// last occurred in 2016.
 func parseServerTime(v string) (time.Time, error) {
 	t, err := time.Parse(time.RFC3339Nano, v)
 	if err == nil {

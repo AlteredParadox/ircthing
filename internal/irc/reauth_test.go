@@ -152,6 +152,35 @@ func TestReauthUnsolicitedACKStartsNothing(t *testing.T) {
 	}
 }
 
+// A NAKed request takes its staged mechanism list with it, and a later
+// announcement WITHOUT a list replaces any staged one: the next exchange
+// must choose from what the server advertises now, not from a rejected list.
+func TestReauthNAKClearsTheStagedMechanismList(t *testing.T) {
+	// Auto mechanism: SCRAM when offered, PLAIN otherwise (or with no list).
+	m := reauthManager(t, &SASLConfig{Login: "acct", Password: "hunter2"}, true)
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.handleCapNotify(capLine("NEW", "sasl=SCRAM-SHA-256"))
+	m.handleCapNotify(capLine("NAK", "sasl"))
+	if _, staged := m.pendingCapVals["sasl"]; staged {
+		t.Fatal("the NAKed request's mechanism list is still staged")
+	}
+	if out := m.handleCapNotify(capLine("NEW", "sasl")); len(out) != 1 {
+		t.Fatalf("bare NEW after the NAK: out = %v, want CAP REQ :sasl", out)
+	}
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 || out[0].String() != "AUTHENTICATE PLAIN" {
+		t.Fatalf("ACK: out = %v, want AUTHENTICATE PLAIN (no list advertised), not the rejected SCRAM", out)
+	}
+
+	// Same when the stale list was never NAKed, only superseded.
+	m = reauthManager(t, &SASLConfig{Login: "acct", Password: "hunter2"}, true)
+	m.handleCapNotify(capLine("DEL", "sasl"))
+	m.pendingCapVals["sasl"] = "SCRAM-SHA-256" // staged by an earlier announcement
+	m.handleCapNotify(capLine("NEW", "sasl"))
+	if out := m.handleCapNotify(capLine("ACK", "sasl")); len(out) != 1 || out[0].String() != "AUTHENTICATE PLAIN" {
+		t.Fatalf("valueless NEW over a staged list: out = %v, want AUTHENTICATE PLAIN", out)
+	}
+}
+
 // An announcement that arrives inside the interval is deferred, not
 // dropped: services coming back may announce themselves exactly once. It is
 // answered as soon as the interval has passed, and forgotten if sasl is
