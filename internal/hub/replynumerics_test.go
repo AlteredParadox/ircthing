@@ -162,6 +162,33 @@ func TestWhoisStaleEntryIsNotReusedForTheSameNick(t *testing.T) {
 	}
 }
 
+// Only the identity line (311) opens a card. Details that arrive with no
+// card open — the tail of a WHOIS that timed out — are shown as reply lines,
+// and the terminator that follows publishes nothing: a card with no identity
+// would be a partial result passed off as a whole one.
+func TestWhoisLateDetailsDoNotOpenACard(t *testing.T) {
+	_, s, feed := numericsHarness(t)
+	for _, c := range []struct{ line, want string }{
+		{":srv 330 AlteredParadox bob bobacct :is logged in as", "bob bobacct is logged in as"},
+		{":srv 317 AlteredParadox bob 42 1797500000 :seconds idle, signon time", "bob 42 1797500000 seconds idle, signon time"},
+	} {
+		feed(c.line)
+		if got := decode[ServerInfoData](t, recv(t, s, "server_info")).Text; got != c.want {
+			t.Fatalf("%s: server_info = %q, want %q", c.line, got, c.want)
+		}
+	}
+	feed(":srv 318 AlteredParadox bob :End of /WHOIS list")
+	expectSilence(t, s)
+
+	// A normal WHOIS afterwards is a whole card of its own.
+	feed(":srv 311 AlteredParadox bob ~b host * :Bob")
+	feed(":srv 330 AlteredParadox bob bobacct :is logged in as")
+	feed(":srv 318 AlteredParadox bob :End of /WHOIS list")
+	if card := decode[WhoisData](t, recv(t, s, "whois")); card.Nick != "bob" || card.Host != "host" || card.Account != "bobacct" {
+		t.Fatalf("card = %+v", card)
+	}
+}
+
 // Invite-exception and ban-exception list replies ("/mode #chan I", "e")
 // are shown like the ban list, whatever trailing parameters they carry
 // (346 gained optional <who> <set-ts> in Modern IRC, 2026-08).

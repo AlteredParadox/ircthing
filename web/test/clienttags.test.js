@@ -56,5 +56,11 @@ test("+channel-context: a private message filed in a channel is marked private",
 	is(renderable(ev("@+channel-context=#go :bot!b@h NOTICE me :help", "bot")).private, undefined);
 	// A real channel message carrying the tag anyway is not private.
 	is(renderable(ev("@+channel-context=#go :bot!b@h PRIVMSG #go :hi", "#go")).private, undefined);
+	is(renderable(ev("@+channel-context=#go :bot!b@h PRIVMSG @#go :ops only", "#go")).private, undefined);
+	// The mark does not depend on the tag still naming the buffer: after
+	// the channel is renamed the stored line names the old channel, and the
+	// row is as private as it was.
+	is(renderable(ev("@+channel-context=#go :bot!b@h NOTICE me :help", "#golang")).private, true);
+	is(renderable(ev("@+channel-context=#go :bot!b@h PRIVMSG #go :hi", "#golang")).private, undefined);
 	eq(renderable(ev(":bot!b@h PRIVMSG #go :hi", "#go")), { kind: "msg", text: "hi", bot: false, reply: "" });
 });

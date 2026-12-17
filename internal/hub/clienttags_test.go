@@ -25,6 +25,8 @@ import (
 	"ircthing/internal/store"
 
 	ircv4 "gopkg.in/irc.v4"
+	"slices"
+	"strings"
 )
 
 // +channel-context: a private PRIVMSG/NOTICE naming the channel it belongs
@@ -220,6 +222,85 @@ func TestChannelContextMessageCanBeRedacted(t *testing.T) {
 	expectSilence(t, s)
 	if msgs, _ := h.store.Latest(ctx, "libera", "#go", 10); msgs[1].Redacted {
 		t.Fatal("a private REDACT scrubbed an ordinary channel message")
+	}
+}
+
+// A replay batch for a private conversation can change a CHANNEL: a
+// +channel-context message it recovers is filed there, and a REDACT it
+// carries scrubs one filed there earlier. A browser with the channel loaded
+// has to be told, or it keeps showing the deleted text (and never shows the
+// recovered message) — the batch's own announcement names only the query.
+func TestChannelContextReplayRefreshesTheChannel(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}, {Nick: "alice"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	feed := func(lines ...string) {
+		for _, line := range lines {
+			conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+		}
+	}
+	changed := func(why string) []string {
+		t.Helper()
+		var got []string
+		for range 2 {
+			got = append(got, decode[HistoryChangedData](t, recv(t, s, "history_changed")).Buffer)
+		}
+		slices.Sort(got)
+		if strings.Join(got, ",") != "#go,bot" {
+			t.Fatalf("%s: history_changed for %v, want both #go and bot", why, got)
+		}
+		return got
+	}
+
+	// Live: the private answer is filed in #go, where the client has it loaded.
+	feed("@msgid=ctx1;time=2026-07-15T00:00:01.000Z;+channel-context=#go :bot!b@h NOTICE AlteredParadox :the secret answer")
+	recv(t, s, "event")
+
+	// Replay of the conversation with bot: the deletion of that message, and
+	// another context message we missed.
+	feed(
+		":srv BATCH +h1 chathistory bot",
+		"@batch=h1;time=2026-07-15T00:00:02.000Z :bot!b@h REDACT AlteredParadox ctx1 :oops",
+		"@batch=h1;msgid=ctx2;time=2026-07-15T00:00:03.000Z;+channel-context=#go :bot!b@h NOTICE AlteredParadox :a second answer",
+		":srv BATCH -h1",
+	)
+	changed("replayed redaction and context message")
+	msgs, err := h.store.Latest(ctx, "libera", "#go", 10)
+	if err != nil || len(msgs) != 2 || !msgs[0].Redacted || msgs[1].MsgID != "ctx2" {
+		t.Fatalf("#go after the replay: %+v (err %v), want ctx1 scrubbed and ctx2 filed", msgs, err)
+	}
+}
+
+// A stored private-in-channel row is recognised by what it is — a private
+// line in a channel buffer — not by its tag still naming the buffer, which
+// stops being true when the channel is renamed. A channel message that
+// merely carries the tag never qualifies, whatever its spelling.
+func TestPrivateInChannel(t *testing.T) {
+	c := &fakeConn{name: "libera", nick: "AlteredParadox"}
+	for _, tc := range []struct {
+		line, buffer string
+		want         bool
+	}{
+		{"@+channel-context=#go :bot!b@h NOTICE AlteredParadox :help", "#go", true},
+		{"@+channel-context=#go :bot!b@h NOTICE AlteredParadox :help", "#golang", true}, // renamed since
+		{"@+draft/channel-context=#go :bot!b@h PRIVMSG AlteredParadox :help", "#go", true},
+		{"@+channel-context=#go :bot!b@h PRIVMSG #GO :hi", "#go", false},  // a channel message, other spelling
+		{"@+channel-context=#go :bot!b@h PRIVMSG @#go :hi", "#go", false}, // STATUSMSG
+		{"@+channel-context=#go :bot!b@h NOTICE AlteredParadox :help", "bot", false},
+		{":bot!b@h NOTICE AlteredParadox :help", "#go", false},
+		{"@+channel-context=#go :bot!b@h TAGMSG AlteredParadox", "#go", false},
+	} {
+		if got := privateInChannel(ircv4.MustParseMessage(tc.line), tc.buffer, c); got != tc.want {
+			t.Errorf("privateInChannel(%q in %q) = %v, want %v", tc.line, tc.buffer, got, tc.want)
+		}
 	}
 }
 

@@ -121,12 +121,61 @@ export function applyReactionPush(list, d) {
 	return out;
 }
 
+// rememberReaction keeps a reaction push in a short per-buffer log
+// (Map<bufKey, push[]>, both dimensions bounded, oldest out first), and
+// applyReactionLog replays such a log over a list. They close a race the
+// server cannot: a history page is a snapshot, and a reaction published
+// after the snapshot was taken but before the page was queued reaches us
+// BEFORE the page — to be dropped (message not loaded yet) or overwritten
+// (incoming history rows win in mergeById). Replaying the log over every
+// page that arrives puts those changes back.
+//
+// Replaying is safe however old the entries are, because each push sets one
+// (message, nick, reaction) to present or absent and the log is an unbroken
+// run of the most recent ones: the last entry for a key is its true current
+// state. That holds only while no push was missed, so the log is emptied
+// whenever the connection is re-established.
+const MAX_REACTION_LOG = 64;
+const MAX_REACTION_LOG_BUFFERS = 64;
+export function rememberReaction(store, key, d) {
+	if (!d?.msgid) return;
+	let log = store.get(key);
+	if (!log) {
+		log = [];
+		store.set(key, log);
+		if (store.size > MAX_REACTION_LOG_BUFFERS) store.delete(store.keys().next().value);
+	}
+	log.push({ msgid: d.msgid, nick: d.nick, reaction: d.reaction, removed: !!d.removed });
+	if (log.length > MAX_REACTION_LOG) log.shift();
+}
+
+export function applyReactionLog(list, log) {
+	if (!log) return list;
+	for (const d of log) list = applyReactionPush(list, d);
+	return list;
+}
+
 // hasReply is the cheap test the row-height estimator uses: does this raw
 // line carry a reply tag (and so render the one-line reply header)?
 export function hasReply(raw) {
 	if (!raw || raw[0] !== "@") return false;
 	const tags = raw.slice(0, raw.indexOf(" "));
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
+}
+
+// privateInChannel reports whether a message with this wire target, shown
+// in this buffer, is a private one filed in a channel: the buffer is a
+// channel and the message was not addressed to a channel. That is the only
+// way a private message gets into a channel buffer (+channel-context), and
+// it deliberately does not compare the tag's value with the buffer's name —
+// the channel may have been renamed since the message was stored. Channel
+// names are recognised by the common CHANTYPES; a STATUSMSG target
+// ("@#chan") is a channel message.
+function privateInChannel(wireTarget, buffer) {
+	if (!isChannelName(buffer)) return false;
+	let t = wireTarget;
+	while (t.length > 1 && "~&@%+".includes(t[0]) && isChannelName(t.slice(1))) t = t.slice(1);
+	return !isChannelName(t);
 }
 
 // renderable turns a protocol EventData into what a row displays:
@@ -150,8 +199,7 @@ export function renderable(ev, statusHost) {
 			// +channel-context: the hub filed a PRIVATE message in the
 			// channel it names. Say so on the row — it must not pass for
 			// something the whole channel saw.
-			const ctx = tagValue(line.tags, CONTEXT_TAGS);
-			if (ctx && foldNick(ctx) === foldNick(ev.buffer || "") && foldNick(line.params[0] || "") !== foldNick(ctx)) {
+			if (tagValue(line.tags, CONTEXT_TAGS) && privateInChannel(line.params[0] || "", ev.buffer || "")) {
 				r.private = true;
 			}
 			return r;
@@ -828,7 +876,8 @@ export function groupMembers(members) {
 //     from an idle timer);
 //   - "done" once when the field is cleared or composing is abandoned —
 //     unless that falls inside the 3 seconds, in which case it is not sent
-//     (it is optional; the remote indicator expires by itself).
+//     (it is optional; the remote indicator expires by itself: 6 seconds
+//     after an "active", 30 after a "paused").
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
@@ -881,9 +930,13 @@ export class TypingSender {
 	// handlers MUST be throttled so that any typing notification is not sent
 	// within 3 seconds of another one for a given target", and done itself
 	// only "MAY be sent" — so inside the window it is simply not sent. The
-	// remote indicator then expires by itself (6s after an active). No
-	// timer: a deferred done could fire after the user had resumed typing,
-	// or after another sender for the same target had taken over.
+	// remote indicator then expires by itself: 6 seconds after an "active",
+	// but 30 after a "paused" — so a draft cleared within 3 seconds of its
+	// pause notification can show as paused remotely for up to half a
+	// minute. That is the accepted cost of having no timer: a deferred done
+	// could fire after the user had resumed typing, or after another sender
+	// for the same target had taken over, and clear an indicator that was
+	// true. A stale "paused" overstates; a wrong "done" hides real typing.
 	done() {
 		if (this.state === "none") return;
 		this.state = "none";
