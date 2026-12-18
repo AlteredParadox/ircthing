@@ -638,7 +638,8 @@ export function Chat({ buf, msgs, selfNick, theme, nickColors, tailNav, connecte
 	function nearTop() {
 		if (loadingOlder.current || msgs?.reachedTop || !list.length) return;
 		loadingOlder.current = true;
-		Promise.resolve(onLoadOlder()).finally(() => {
+		// onLoadOlder handles its own failure; this only clears the flag.
+		void Promise.resolve(onLoadOlder()).finally(() => {
 			loadingOlder.current = false;
 		});
 	}
