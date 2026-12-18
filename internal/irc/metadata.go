@@ -235,15 +235,6 @@ func (r *roster) visibleLocked(key string) bool {
 	return false
 }
 
-// dropMetaIfGone forgets a user's metadata once we share no channel with
-// them: the server stops telling us about changes, so what we hold would go
-// stale. Caller holds r.mu.
-func (r *roster) dropMetaIfGone(key string) {
-	if _, ok := r.meta[key]; ok && !r.visibleLocked(key) {
-		delete(r.meta, key)
-	}
-}
-
 // withMeta fills a member's display name and avatar in from the table.
 func (r *roster) withMeta(key string, m Member) Member {
 	if meta, ok := r.meta[key]; ok {
@@ -399,4 +390,56 @@ func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 		}
 	}
 	return out
+}
+
+// noteUnseen adds key to unseen if we hold metadata for it. Caller holds
+// r.mu.
+func (r *roster) noteUnseen(unseen map[string]struct{}, key string) {
+	if _, ok := r.meta[key]; ok {
+		unseen[key] = struct{}{}
+	}
+}
+
+// dropMetaUnseen forgets the metadata of those in gone whom we no longer
+// share a channel with: the server stops telling us about their changes,
+// so what we hold would go stale. They are the people a PART or KICK line
+// may have taken out of our sight, collected while the line was applied
+// (memberLeft). It empties gone. Caller holds r.mu.
+//
+// The work is bounded by the roster's own size, whatever the line that
+// caused it: each channel is checked against the candidates from whichever
+// side is smaller, so the total is at most one pass over every member we
+// track (maxRosterMembers), once per line, not candidates times channels.
+func (r *roster) dropMetaUnseen(gone map[string]struct{}) {
+	for _, st := range r.chans {
+		if len(gone) == 0 {
+			return
+		}
+		st.strike(gone)
+	}
+	for k := range gone {
+		delete(r.meta, k)
+	}
+}
+
+// strike takes out of gone everyone who is in the channel, as a member or
+// in a NAMES reply still arriving. It goes through whichever is smaller,
+// the channel or gone.
+func (st *channelState) strike(gone map[string]struct{}) {
+	if len(gone) > len(st.members)+len(st.pending) {
+		for k := range st.members {
+			delete(gone, k)
+		}
+		for k := range st.pending {
+			delete(gone, k)
+		}
+		return
+	}
+	for k := range gone {
+		_, member := st.members[k]
+		_, pending := st.pending[k]
+		if member || pending {
+			delete(gone, k)
+		}
+	}
 }

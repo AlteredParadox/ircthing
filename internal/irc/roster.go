@@ -418,9 +418,11 @@ func (r *roster) handle(ourNick string, m *ircv4.Message) {
 // before relaying, but handle the multi form so one that doesn't leaves no
 // ghost members. Caller holds r.mu.
 func (r *roster) membersPart(channels, nick string, ours bool) {
+	unseen := map[string]struct{}{}
 	for _, ch := range strings.Split(channels, ",") {
-		r.memberLeft(ch, nick, ours)
+		r.memberLeft(ch, nick, ours, unseen)
 	}
+	r.dropMetaUnseen(unseen)
 }
 
 // membersKick removes each kicked victim from its channel: KICK is
@@ -429,13 +431,15 @@ func (r *roster) membersPart(channels, nick string, ours bool) {
 func (r *roster) membersKick(m *ircv4.Message, ourNick string) {
 	chans := strings.Split(m.Param(0), ",")
 	victims := strings.Split(m.Param(1), ",")
+	unseen := map[string]struct{}{}
 	for i, victim := range victims {
 		ch := chans[0] // 1 channel, N victims: all from that channel
 		if len(chans) == len(victims) {
 			ch = chans[i] // parallel channel[i]/victim[i] form
 		}
-		r.memberLeft(ch, victim, ourNick != "" && r.isup.FoldEqual(victim, ourNick))
+		r.memberLeft(ch, victim, ourNick != "" && r.isup.FoldEqual(victim, ourNick), unseen)
 	}
+	r.dropMetaUnseen(unseen)
 }
 
 // memberQuit removes the sender from every channel (QUIT spans channels the
@@ -478,21 +482,36 @@ func (r *roster) setTopic(channel, topic string) {
 }
 
 // memberLeft removes nick from channel (PART/KICK); when the departure
-// is ours the whole channel state goes. Caller holds r.mu.
-func (r *roster) memberLeft(channel, nick string, ours bool) {
+// is ours the whole channel state goes. Whoever has metadata and may be out
+// of sight now is added to unseen: one line can hold many departures, and
+// the caller settles them together once all of it is applied
+// (dropMetaUnseen). Caller holds r.mu.
+func (r *roster) memberLeft(channel, nick string, ours bool, unseen map[string]struct{}) {
 	if ours {
-		delete(r.chans, r.foldKey(channel))
-		// Whoever we only saw in that channel is out of sight now.
-		for k := range r.meta {
-			r.dropMetaIfGone(k)
+		key := r.foldKey(channel)
+		st := r.chans[key]
+		if st == nil {
+			return // not a channel we track: nothing changes
+		}
+		delete(r.chans, key)
+		for k := range st.members {
+			r.noteUnseen(unseen, k)
+		}
+		for k := range st.pending {
+			r.noteUnseen(unseen, k)
 		}
 		return
 	}
 	if st := r.chans[r.foldKey(channel)]; st != nil {
 		fk := r.foldKey(nick)
+		_, member := st.members[fk]
+		_, pending := st.pending[fk]
+		if !member && !pending {
+			return // not there: nothing changes
+		}
 		st.del(st.members, fk)
 		st.del(st.pending, fk)
-		r.dropMetaIfGone(fk)
+		r.noteUnseen(unseen, fk)
 	}
 }
 

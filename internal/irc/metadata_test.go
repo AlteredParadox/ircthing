@@ -472,3 +472,172 @@ func TestMetadataGoesBehindEverythingElse(t *testing.T) {
 		t.Fatalf("writer order = %v, want the user's messages ahead of metadata", order)
 	}
 }
+
+// Leaving a channel forgets the metadata of the people seen only there, and
+// nobody else's. A departure from a channel we do not track changes nothing.
+func TestLeavingAChannelDropsOnlyItsMetadata(t *testing.T) {
+	r := testRoster()
+	feed(t, r,
+		joinGo,
+		":srv 353 AlteredParadox = #go :alice bob AlteredParadox",
+		":srv 366 AlteredParadox #go :end",
+		":AlteredParadox!u@h JOIN #rust",
+		":srv 353 AlteredParadox = #rust :alice carol AlteredParadox",
+		":srv 366 AlteredParadox #rust :end",
+		":AlteredParadox!u@h JOIN #zig",
+		":srv 353 AlteredParadox = #zig :dave", // NAMES still arriving
+		":srv METADATA alice display-name * :Alice",
+		":srv METADATA bob display-name * :Bob",
+		":srv METADATA carol display-name * :Carol",
+		":srv METADATA dave display-name * :Dave",
+	)
+	if len(r.meta) != 4 {
+		t.Fatalf("%d metadata entries, want 4: %v", len(r.meta), r.meta)
+	}
+	feed(t, r, ":AlteredParadox!u@h PART #elsewhere,#elsewhere", ":op!o@h KICK #elsewhere AlteredParadox,AlteredParadox")
+	if len(r.meta) != 4 {
+		t.Fatalf("leaving an untracked channel changed the metadata: %v", r.meta)
+	}
+	feed(t, r, ":AlteredParadox!u@h PART #go,#go")
+	if _, ok := r.meta["bob"]; ok || len(r.meta) != 3 {
+		t.Fatalf("after leaving #go: %v, want alice, carol and dave", r.meta)
+	}
+	feed(t, r, ":op!o@h KICK #zig AlteredParadox")
+	if _, ok := r.meta["dave"]; ok || len(r.meta) != 2 {
+		t.Fatalf("after being kicked from #zig: %v, want alice and carol", r.meta)
+	}
+	feed(t, r, ":AlteredParadox!u@h PART #rust")
+	if len(r.meta) != 0 {
+		t.Fatalf("after leaving the last channel: %v", r.meta)
+	}
+}
+
+// One line can remove several people, or take us out of several channels.
+// Metadata is settled once, against the roster as the whole line leaves it:
+// whoever is still in a channel with us — a NAMES reply still arriving
+// counts — keeps theirs.
+func TestOneDepartureLineSettlesMetadataOnce(t *testing.T) {
+	r := testRoster()
+	feed(t, r,
+		joinGo,
+		":srv 353 AlteredParadox = #go :alice bob carol erin frank AlteredParadox",
+		":srv 366 AlteredParadox #go :end",
+		":AlteredParadox!u@h JOIN #rust",
+		":srv 353 AlteredParadox = #rust :bob dave AlteredParadox",
+		":srv 366 AlteredParadox #rust :end",
+		":AlteredParadox!u@h JOIN #zig",
+		":srv 353 AlteredParadox = #zig :carol", // NAMES still arriving
+	)
+	for _, nick := range []string{"alice", "bob", "carol", "dave", "erin", "frank"} {
+		feed(t, r, ":srv METADATA "+nick+" display-name * :"+strings.ToUpper(nick))
+	}
+	held := func() string {
+		var nicks []string
+		for k := range r.meta {
+			nicks = append(nicks, k)
+		}
+		slices.Sort(nicks)
+		return strings.Join(nicks, " ")
+	}
+	// Three people out of #go: alice was nowhere else, bob is in #rust,
+	// carol is in the NAMES reply for #zig.
+	feed(t, r, ":op!o@h KICK #go alice,bob,carol")
+	if got := held(); got != "bob carol dave erin frank" {
+		t.Fatalf("after the kick from #go: metadata for %q", got)
+	}
+	// The channel[i]/nick[i] form: each was only in the channel named.
+	feed(t, r, ":op!o@h KICK #go,#rust erin,dave")
+	if got := held(); got != "bob carol frank" {
+		t.Fatalf("after the kick from two channels: metadata for %q", got)
+	}
+	// We leave both: frank was only in #go, bob only in #rust by now.
+	feed(t, r, ":AlteredParadox!u@h PART #go,#rust")
+	if got := held(); got != "carol" {
+		t.Fatalf("after leaving #go and #rust: metadata for %q", got)
+	}
+}
+
+// One departure line costs work in proportion to the roster, whatever it
+// lists.
+func TestLeavingAChannelAtRosterLimits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a roster at its limits")
+	}
+	r := testRoster()
+	for i := 0; i < maxRosterChannels; i++ {
+		feed(t, r, fmt.Sprintf(":AlteredParadox!u@h JOIN #c%d", i))
+	}
+	// Everyone with metadata is in #c0 and nowhere else. (Put in place
+	// directly, to keep the setup short.)
+	c0 := r.chans[r.foldKey("#c0")]
+	for i := 0; i < maxMetaUsers; i++ {
+		nick := fmt.Sprintf("u%d", i)
+		c0.members[nick] = Member{Nick: nick}
+		r.meta[nick] = userMeta{displayName: "User"}
+	}
+	if len(r.meta) != maxMetaUsers || len(r.chans) != maxRosterChannels {
+		t.Fatalf("built %d metadata entries in %d channels", len(r.meta), len(r.chans))
+	}
+	repeated := strings.TrimSuffix(strings.Repeat("#c0,", 2000), ",")
+	start := time.Now()
+	feed(t, r, ":AlteredParadox!u@h PART "+repeated, ":op!o@h KICK #gone "+strings.TrimSuffix(strings.Repeat("AlteredParadox,", 500), ","))
+	took := time.Since(start)
+	t.Logf("the departure took %v", took)
+	if took > time.Second {
+		t.Errorf("the departure took %v", took)
+	}
+	if len(r.meta) != 0 || len(r.chans) != maxRosterChannels-1 {
+		t.Errorf("left with %d metadata entries in %d channels", len(r.meta), len(r.chans))
+	}
+
+	// Somebody else's departure, listed many times over: they leave once,
+	// and the rest of the line changes nothing.
+	for _, ch := range []string{"#c1", "#c2", "#c3"} {
+		r.chans[r.foldKey(ch)].members["bob"] = Member{Nick: "bob"}
+	}
+	r.meta["bob"] = userMeta{displayName: "Bob"}
+	start = time.Now()
+	feed(t, r,
+		":bob!b@h PART "+strings.TrimSuffix(strings.Repeat("#c1,", 2000), ","),
+		":op!o@h KICK #c2 "+strings.TrimSuffix(strings.Repeat("bob,", 2000), ","))
+	took = time.Since(start)
+	t.Logf("someone else's repeated departure took %v", took)
+	if took > 250*time.Millisecond {
+		t.Errorf("someone else's repeated departure took %v", took)
+	}
+	if _, ok := r.meta["bob"]; !ok {
+		t.Error("metadata dropped for someone still in a channel with us")
+	}
+
+	// Many different departures on one line: we leave many channels that
+	// each hold people with metadata, and many such people are removed
+	// from one channel.
+	var left, kicked []string
+	for i := 1000; i < 2000; i++ {
+		ch := fmt.Sprintf("#c%d", i)
+		left = append(left, ch)
+		for j := 0; j < 4; j++ {
+			nick := fmt.Sprintf("p%d-%d", i, j)
+			r.chans[r.foldKey(ch)].members[nick] = Member{Nick: nick}
+			r.meta[nick] = userMeta{displayName: "User"}
+		}
+	}
+	for i := 0; i < 4000; i++ {
+		nick := fmt.Sprintf("k%d", i)
+		kicked = append(kicked, nick)
+		r.chans[r.foldKey("#c5")].members[nick] = Member{Nick: nick}
+		r.meta[nick] = userMeta{displayName: "User"}
+	}
+	start = time.Now()
+	feed(t, r,
+		":AlteredParadox!u@h PART "+strings.Join(left, ","),
+		":op!o@h KICK #c5 "+strings.Join(kicked, ","))
+	took = time.Since(start)
+	t.Logf("many departures on one line took %v", took)
+	if took > 250*time.Millisecond {
+		t.Errorf("many departures on one line took %v", took)
+	}
+	if len(r.meta) != 1 || len(r.chans) != maxRosterChannels-1001 {
+		t.Errorf("left with %d metadata entries in %d channels", len(r.meta), len(r.chans))
+	}
+}
