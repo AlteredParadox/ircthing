@@ -330,10 +330,11 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 				<button type="button" class="msg-act" style={actSlot(replySlot + (canReply ? 1 : 0))} title="Add reaction" aria-expanded={picking} onClick={() => setPicking(!picking)}>☺</button>
 			)}
 			{canReact && picking && (
-				<div class="react-pick" role="group" aria-label="Add reaction" onKeyDown={(e) => e.key === "Escape" && setPicking(false)}>
+				<div class="react-pick">
 					{QUICK_REACTIONS.map((emoji) => (
 						<button
 							type="button" key={emoji} class="react-pick-btn" title={`React with ${emoji}`}
+							onKeyDown={(e) => e.key === "Escape" && setPicking(false)}
 							onClick={() => {
 								setPicking(false);
 								reply.onReact(ev.msgid, emoji, false);
