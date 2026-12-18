@@ -57,7 +57,7 @@ func (h *Hub) SetAutoAway(ctx context.Context, on bool) error {
 	if err := h.store.SetSetting(ctx, autoAwayKey, val); err != nil {
 		return err
 	}
-	h.awayOnce.Do(func() {}) // the value below is the loaded one
+	h.awayOnce.Do(func() { /* nothing to load: the value below is the loaded one */ })
 	h.awayOn.Store(on)
 	h.syncPresence()
 	return nil
