@@ -91,7 +91,7 @@ func TestLineReader(t *testing.T) {
 }
 
 func TestLineWithin(t *testing.T) {
-	const max = 1000
+	const limit = 1000
 	tags := func(n int) ircv4.Tags { return ircv4.Tags{"k": strings.Repeat("v", n)} }
 	prefix := &ircv4.Prefix{Name: "nick", User: "u", Host: "h"}
 	for _, tc := range []struct {
@@ -103,17 +103,17 @@ func TestLineWithin(t *testing.T) {
 		{"short", &ircv4.Message{Tags: tags(10), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hi there"}}, true, "hi there"},
 		{"long text", &ircv4.Message{Tags: tags(10), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", strings.Repeat("word ", 400)}}, true, ""},
 		// The tags and the rest fit, the text does not: it goes entirely.
-		{"tags to the limit", &ircv4.Message{Tags: tags(max - 30), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, true, ""},
-		// The tags part alone is max-1 bytes.
-		{"tags alone fill it", &ircv4.Message{Tags: tags(max - 5), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, false, "hello"},
-		{"tags over it", &ircv4.Message{Tags: tags(3 * max), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, false, "hello"},
-		{"tags and text over it", &ircv4.Message{Tags: tags(3 * max), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", strings.Repeat("é", 2*max)}}, false, ""},
-		{"no params", &ircv4.Message{Tags: tags(3 * max), Prefix: prefix, Command: "AWAY"}, false, ""},
-		{"no prefix", &ircv4.Message{Command: "NOTICE", Params: []string{"*", strings.Repeat("x", 2*max)}}, false, ""},
+		{"tags to the limit", &ircv4.Message{Tags: tags(limit - 30), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, true, ""},
+		// The tags part alone is limit-1 bytes.
+		{"tags alone fill it", &ircv4.Message{Tags: tags(limit - 5), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, false, "hello"},
+		{"tags over it", &ircv4.Message{Tags: tags(3 * limit), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hello"}}, false, "hello"},
+		{"tags and text over it", &ircv4.Message{Tags: tags(3 * limit), Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", strings.Repeat("é", 2*limit)}}, false, ""},
+		{"no params", &ircv4.Message{Tags: tags(3 * limit), Prefix: prefix, Command: "AWAY"}, false, ""},
+		{"no prefix", &ircv4.Message{Command: "NOTICE", Params: []string{"*", strings.Repeat("x", 2*limit)}}, false, ""},
 	} {
-		line := LineWithin(tc.msg, max)
-		if len(line) > max {
-			t.Errorf("%s: %d bytes, over %d", tc.name, len(line), max)
+		line := LineWithin(tc.msg, limit)
+		if len(line) > limit {
+			t.Errorf("%s: %d bytes, over %d", tc.name, len(line), limit)
 		}
 		if !utf8.ValidString(line) {
 			t.Errorf("%s: not valid UTF-8", tc.name)
@@ -132,7 +132,7 @@ func TestLineWithin(t *testing.T) {
 		if (len(got.Tags) > 0) != tc.wantTags {
 			t.Errorf("%s: tags kept = %v, want %v", tc.name, len(got.Tags) > 0, tc.wantTags)
 		}
-		if keeps := KeepsTags(tc.msg, max); keeps != (len(got.Tags) == len(tc.msg.Tags)) {
+		if keeps := KeepsTags(tc.msg, limit); keeps != (len(got.Tags) == len(tc.msg.Tags)) {
 			t.Errorf("%s: KeepsTags = %v, but %d of %d tags came back", tc.name, keeps, len(got.Tags), len(tc.msg.Tags))
 		}
 		if tc.wantText != "" && got.Trailing() != tc.wantText {
@@ -144,7 +144,7 @@ func TestLineWithin(t *testing.T) {
 	}
 	// A line within the limit comes back as the library writes it.
 	m := &ircv4.Message{Prefix: prefix, Command: "PRIVMSG", Params: []string{"#c", "hi there"}}
-	if got := LineWithin(m, max); got != m.String() {
+	if got := LineWithin(m, limit); got != m.String() {
 		t.Errorf("short line changed: %q", got)
 	}
 }
@@ -159,17 +159,17 @@ func FuzzParseLine(f *testing.F) {
 	} {
 		f.Add(seed, 16)
 	}
-	f.Fuzz(func(t *testing.T, line string, max int) {
+	f.Fuzz(func(t *testing.T, line string, limit int) {
 		msg, err := ParseLine(line)
 		if err != nil {
 			return
 		}
-		if max < 0 || max > 1<<16 {
-			max = 16
+		if limit < 0 || limit > 1<<16 {
+			limit = 16
 		}
-		ParseLine(LineWithin(msg, max))
-		if written := msg.String(); len(written) > max {
-			ParseLine(written[:max])
+		ParseLine(LineWithin(msg, limit))
+		if written := msg.String(); len(written) > limit {
+			ParseLine(written[:limit])
 		}
 	})
 }

@@ -76,39 +76,39 @@ func (r *lineReader) ReadMessage() (*ircv4.Message, error) {
 	}
 }
 
-// LineWithin returns msg as a line of at most max bytes, for keeping. A line
+// LineWithin returns msg as a line of at most limit bytes, for keeping. A line
 // over that is shortened where it can be and still be the same kind of
 // line: its last parameter (the text of a message) is cut, so what is kept
 // parses as what was received.
 //
 // When that is not enough the tags go as well. It takes a tags part of about
 // twice the 8191 bytes the message-tags spec allows ("clients MAY ignore the
-// message"; we keep what it said). What is over max even then has a prefix
+// message"; we keep what it said). What is over limit even then has a prefix
 // and middle parameters that fill the limit by themselves, which no real
 // line has; it is returned as it is, for the caller's own byte limit.
-func LineWithin(msg *ircv4.Message, max int) string {
+func LineWithin(msg *ircv4.Message, limit int) string {
 	line := msg.String()
-	if len(line) <= max {
+	if len(line) <= limit {
 		return line
 	}
-	if line = cutLastParam(msg, len(line)-max); len(line) <= max {
+	if line = cutLastParam(msg, len(line)-limit); len(line) <= limit {
 		return line
 	}
 	// From here on KeepsTags is false.
 	bare := msg.Copy()
 	bare.Tags = nil
-	if line = bare.String(); len(line) <= max {
+	if line = bare.String(); len(line) <= limit {
 		return line
 	}
-	return cutLastParam(bare, len(line)-max)
+	return cutLastParam(bare, len(line)-limit)
 }
 
-// KeepsTags reports whether LineWithin(msg, max) still has msg's tags. A
+// KeepsTags reports whether LineWithin(msg, limit) still has msg's tags. A
 // caller that acts on a tag, and will later read the kept line to see what
 // it did, asks first.
-func KeepsTags(msg *ircv4.Message, max int) bool {
+func KeepsTags(msg *ircv4.Message, limit int) bool {
 	line := msg.String()
-	return len(line) <= max || len(cutLastParam(msg, len(line)-max)) <= max
+	return len(line) <= limit || len(cutLastParam(msg, len(line)-limit)) <= limit
 }
 
 // cutLastParam is msg as a line with over bytes taken off the end of its
