@@ -19,6 +19,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -210,15 +211,19 @@ func (s *Store) ReactionsFor(ctx context.Context, network, target string, msgids
 	if err != nil || bufID == 0 {
 		return nil, err
 	}
-	args := make([]any, 0, len(msgids)+1)
-	args = append(args, bufID)
-	for _, id := range msgids {
-		args = append(args, id)
+	// The msgids go in as ONE parameter, a JSON array that json_each turns
+	// back into rows, so the statement is the same text however many there
+	// are. (A msgid that is not valid UTF-8 does not survive the encoding
+	// and finds nothing. No server sends one, and it would not survive the
+	// trip to the browser either.)
+	ids, err := json.Marshal(msgids)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT msgid, reaction, CASE WHEN nick = '' THEN sender ELSE nick END FROM reactions
-		 WHERE buffer_id = ? AND removed = 0 AND msgid IN (?`+strings.Repeat(",?", len(msgids)-1)+`)
-		 ORDER BY ts, sender, reaction`, args...)
+		 WHERE buffer_id = ? AND removed = 0 AND msgid IN (SELECT value FROM json_each(?))
+		 ORDER BY ts, sender, reaction`, bufID, string(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -230,21 +235,21 @@ func (s *Store) ReactionsFor(ctx context.Context, network, target string, msgids
 		if err := rows.Scan(&msgid, &reaction, &sender); err != nil {
 			return nil, err
 		}
-		list := out[msgid]
-		found := false
-		for i := range list {
-			if list[i].Reaction == reaction {
-				list[i].Senders = append(list[i].Senders, sender)
-				found = true
-				break
-			}
-		}
-		if !found {
-			list = append(list, Reaction{Reaction: reaction, Senders: []string{sender}})
-		}
-		out[msgid] = list
+		out[msgid] = addSender(out[msgid], reaction, sender)
 	}
 	return out, rows.Err()
+}
+
+// addSender records that sender gave reaction: under the reaction's entry
+// in list if it has one, in a new entry at the end if not.
+func addSender(list []Reaction, reaction, sender string) []Reaction {
+	for i := range list {
+		if list[i].Reaction == reaction {
+			list[i].Senders = append(list[i].Senders, sender)
+			return list
+		}
+	}
+	return append(list, Reaction{Reaction: reaction, Senders: []string{sender}})
 }
 
 // pruneOrphanReactions deletes reactions whose parent message is no longer

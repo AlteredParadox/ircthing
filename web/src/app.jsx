@@ -358,7 +358,7 @@ function useServerRSS(phase, showMemory) {
 				// up rather than flickering away.
 			}
 		};
-		poll();
+		void poll(); // poll catches its own errors
 		const t = setInterval(poll, 5000);
 		return () => {
 			alive = false;
@@ -1609,7 +1609,8 @@ export function App() {
 			});
 		};
 		const t = setTimeout(() => {
-			fetchAllMembers({ request: requestPage, isStale, onPage });
+			// A failed page is reported through onPage, not by rejecting.
+			void fetchAllMembers({ request: requestPage, isStale, onPage });
 		}, 150);
 		return () => {
 			alive = false;

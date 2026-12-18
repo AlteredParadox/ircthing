@@ -416,7 +416,7 @@ function MediaCard({ url, net, kind }) {
 		// codec unsupported) and gets the open-original fallback.
 		if (tok && shouldRemint(tok.exp) && !reminted.current) {
 			reminted.current = true;
-			mint();
+			void mint(); // mint sets the error phase itself
 			return;
 		}
 		setPhase("error");
