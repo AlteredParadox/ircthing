@@ -330,3 +330,42 @@ func TestReactionsSenderIdentityIsCasemapped(t *testing.T) {
 		t.Fatalf("senders = %v, want bob and Alice", got)
 	}
 }
+
+// A lookup finds reactions whatever characters a msgid holds, and however
+// many msgids are asked for at once.
+func TestReactionsForAnyMsgID(t *testing.T) {
+	s, ctx := reactionStore(t)
+	odd := []string{`quote"d`, `back\slash`, "sp ace", "ünï-cödé", "a,b", "<&>", "'); DROP TABLE reactions; --"}
+	var ask []string
+	for i, id := range odd {
+		if _, err := s.Append(ctx, "libera", "#go", Message{
+			Time: time.UnixMilli(int64(10000 + i)), MsgID: id, Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #go :x",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetReaction(ctx, "libera", "#go", id, "alice", "👍", time.UnixMilli(int64(20000+i)), true); err != nil {
+			t.Fatal(err)
+		}
+		ask = append(ask, id)
+	}
+	ask = append(ask, "m1", "no-such-message")
+	got, err := s.ReactionsFor(ctx, "libera", "#go", ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(odd) {
+		t.Fatalf("reactions found for %d messages, want %d: %v", len(got), len(odd), got)
+	}
+	for _, id := range odd {
+		if r := got[id]; len(r) != 1 || r[0].Reaction != "👍" || len(r[0].Senders) != 1 || r[0].Senders[0] != "alice" {
+			t.Errorf("msgid %q: reactions %v", id, r)
+		}
+	}
+	// One msgid, and none.
+	if got, err = s.ReactionsFor(ctx, "libera", "#go", odd[:1]); err != nil || len(got) != 1 {
+		t.Errorf("one msgid: %v, %v", got, err)
+	}
+	if got, err = s.ReactionsFor(ctx, "libera", "#go", nil); err != nil || got != nil {
+		t.Errorf("no msgids: %v, %v", got, err)
+	}
+}
