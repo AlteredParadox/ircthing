@@ -50,6 +50,10 @@ import (
 // channel or real nick, so it can't collide with a conversation buffer.
 const serverBufferTarget = "*"
 
+// ctcpActionPrefix is how the body of a CTCP ACTION ("/me") starts: the one CTCP
+// message that is conversation.
+const ctcpActionPrefix = "\x01ACTION"
+
 // isServerBuffer reports whether target is the synthetic per-network server
 // buffer. It collects service/server NOTICEs but is NOT a real IRC target, so
 // outbound conversation operations (PRIVMSG/TAGMSG typing) and upstream
@@ -1099,7 +1103,7 @@ func (h *Hub) adoptReplayedOwn(ctx context.Context, c Conn, ev irc.Event, target
 // we used when the message was sent. Non-ACTION CTCP is still dropped so a
 // hostile replay can't spam buffers.
 func replayTarget(m *ircv4.Message, batchTarget string, c Conn) (string, bool) {
-	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, "\x01ACTION") {
+	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, ctcpActionPrefix) {
 		return "", false
 	}
 	t := stripStatusPrefix(batchTarget, c.StatusPrefixes(), c.IsChannel)
@@ -2420,7 +2424,7 @@ func channelContext(m *ircv4.Message, c Conn) (string, bool) {
 	if c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
 		return "", false // already a channel message
 	}
-	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, "\x01ACTION") {
+	if body := m.Trailing(); strings.HasPrefix(body, "\x01") && !strings.HasPrefix(body, ctcpActionPrefix) {
 		return "", false // CTCP chatter is never conversation (see directTarget)
 	}
 	member, known, joined := c.InChannel(ch, m.Prefix.Name)
@@ -2533,12 +2537,9 @@ func (h *Hub) applyRedaction(ctx context.Context, ev irc.Event, c Conn, replay b
 // landed in; when starBatch is non-nil (a replay), flags its starTouched if
 // the scrub landed in "*".
 func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, reason string, retryStar bool, starBatch *histBatch) (bool, string) {
-	// %.100q, not %s: msgid is server-controlled and IRC tag escapes can
-	// smuggle control characters into it — clamp and quote it like every
-	// other server-derived log field.
 	ok, err := h.store.SetRedacted(ctx, ev.Network, buffer, msgid, reason)
 	if err != nil {
-		h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, buffer, err)
+		h.logRedactErr(ev.Network, msgid, buffer, err)
 		return false, buffer
 	}
 	if ok || !retryStar {
@@ -2547,7 +2548,7 @@ func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, r
 	buffer = serverBufferTarget
 	ok, err = h.store.SetRedacted(ctx, ev.Network, buffer, msgid, reason)
 	if err != nil {
-		h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, buffer, err)
+		h.logRedactErr(ev.Network, msgid, buffer, err)
 		return false, buffer
 	}
 	// A replayed scrub that landed in "*": flag it so the batch close
@@ -2556,6 +2557,13 @@ func (h *Hub) scrubRedaction(ctx context.Context, ev irc.Event, buffer, msgid, r
 		starBatch.starTouched = true
 	}
 	return ok, buffer
+}
+
+// logRedactErr logs a redaction the store refused. %.100q, not %s: msgid is
+// server-controlled and IRC tag escapes can smuggle control characters into
+// it — clamp and quote it like every other server-derived log field.
+func (h *Hub) logRedactErr(network, msgid, buffer string, err error) {
+	h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", network, msgid, buffer, err)
 }
 
 // scrubRelocated redacts a private message that +channel-context filed in a
@@ -2573,7 +2581,7 @@ func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, 
 	}
 	ok, err := h.store.SetRedacted(ctx, ev.Network, stored.Target, msgid, reason)
 	if err != nil {
-		h.errLog.redact.printf("irc[%s]: redact %.100q in %q: %v", ev.Network, msgid, stored.Target, err)
+		h.logRedactErr(ev.Network, msgid, stored.Target, err)
 		return false, stored.Target
 	}
 	return ok, stored.Target
@@ -2800,7 +2808,7 @@ func directTarget(m *ircv4.Message, ourNick string, isChan func(string) bool, fo
 	// protocol chatter, not conversation: persisting it would open
 	// unread query buffers for every probe.
 	if body := m.Trailing(); strings.HasPrefix(body, "\x01") &&
-		!strings.HasPrefix(body, "\x01ACTION") {
+		!strings.HasPrefix(body, ctcpActionPrefix) {
 		return "", false
 	}
 	t := stripStatusPrefix(m.Param(0), statusPrefixes, isChan)

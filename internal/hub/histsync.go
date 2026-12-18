@@ -298,6 +298,9 @@ func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (kind his
 // store's limit on a buffer name (maxStoredFieldBytes there).
 const maxHistoryTargetBytes = 512
 
+// capChatHistory is the capability history requests depend on.
+const capChatHistory = "draft/chathistory"
+
 // sendHistory records a request's kind and enqueues it as ONE step, so the
 // FIFO order is the wire order whichever goroutine sends. It reports whether
 // the request went out; if not, nothing stays recorded.
@@ -490,7 +493,7 @@ func (h *Hub) prunePurged(ctx context.Context, network string, reopened []string
 // set generously in OUR clock (a selector is required); the watermark that
 // comes out of it is taken from the server's own target times.
 func (h *Hub) requestTargets(ctx context.Context, c Conn) {
-	if !c.CapEnabled("draft/chathistory") {
+	if !c.CapEnabled(capChatHistory) {
 		return
 	}
 	now := time.Now()
@@ -736,7 +739,7 @@ func (h *Hub) finishTargetsRound(ctx context.Context, c Conn) {
 // them is in flight (pending).
 func (h *Hub) upstreamOlder(network, buffer string) (more, pending bool) {
 	c := h.network(network)
-	if c == nil || isServerBuffer(buffer) || !c.CapEnabled("draft/chathistory") {
+	if c == nil || isServerBuffer(buffer) || !c.CapEnabled(capChatHistory) {
 		return false, false
 	}
 	key := c.Fold(buffer)
@@ -766,7 +769,7 @@ const (
 // history_older push.
 func (h *Hub) fetchOlder(ctx context.Context, network, buffer string) int {
 	c := h.network(network)
-	if c == nil || isServerBuffer(buffer) || !c.CapEnabled("draft/chathistory") {
+	if c == nil || isServerBuffer(buffer) || !c.CapEnabled(capChatHistory) {
 		return olderUnavailable
 	}
 	// The oldest stored row is the anchor (After the zero cursor, ascending).
