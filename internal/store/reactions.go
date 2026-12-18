@@ -235,21 +235,21 @@ func (s *Store) ReactionsFor(ctx context.Context, network, target string, msgids
 		if err := rows.Scan(&msgid, &reaction, &sender); err != nil {
 			return nil, err
 		}
-		list := out[msgid]
-		found := false
-		for i := range list {
-			if list[i].Reaction == reaction {
-				list[i].Senders = append(list[i].Senders, sender)
-				found = true
-				break
-			}
-		}
-		if !found {
-			list = append(list, Reaction{Reaction: reaction, Senders: []string{sender}})
-		}
-		out[msgid] = list
+		out[msgid] = addSender(out[msgid], reaction, sender)
 	}
 	return out, rows.Err()
+}
+
+// addSender records that sender gave reaction: under the reaction's entry
+// in list if it has one, in a new entry at the end if not.
+func addSender(list []Reaction, reaction, sender string) []Reaction {
+	for i := range list {
+		if list[i].Reaction == reaction {
+			list[i].Senders = append(list[i].Senders, sender)
+			return list
+		}
+	}
+	return append(list, Reaction{Reaction: reaction, Senders: []string{sender}})
 }
 
 // pruneOrphanReactions deletes reactions whose parent message is no longer
