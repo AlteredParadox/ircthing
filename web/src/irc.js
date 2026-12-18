@@ -508,15 +508,22 @@ export function mentionsMe(text, nick) {
 // lowercases the scheme before the http/https check, so an upper-case link
 // is both clickable and previewed.
 const URL_RE = /https?:\/\/[^\s<>"'`\x00-\x08\x0e-\x1f]+/gi;
+const TRAILING_PUNCT = ")]}.,;:!?";
 export function linkify(text) {
 	const out = [];
 	let last = 0;
 	for (const m of text.matchAll(URL_RE)) {
-		let url = m[0];
-		// Trailing punctuation almost never belongs to the URL.
-		while (/[)\]}.,;:!?]$/.test(url) && !(url.endsWith(")") && url.includes("("))) {
-			url = url.slice(0, -1);
+		// Trailing punctuation almost never belongs to the URL — except a
+		// ")" when the URL has a "(" in it. One pass back from the end, so
+		// the cost is linear in any engine.
+		const hasOpen = m[0].includes("(");
+		let end = m[0].length;
+		while (end > 0) {
+			const ch = m[0][end - 1];
+			if (!TRAILING_PUNCT.includes(ch) || (ch === ")" && hasOpen)) break;
+			end--;
 		}
+		const url = m[0].slice(0, end);
 		if (m.index > last) out.push({ link: false, text: text.slice(last, m.index) });
 		out.push({ link: true, text: url });
 		last = m.index + url.length;
