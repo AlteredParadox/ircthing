@@ -7,7 +7,17 @@ BIN           := bin/ircd-web
 # tag with distance/hash when past it, and -dirty on an unclean tree.
 # Falls back to the VCS buildinfo revision (main.effectiveVersion) when
 # built without make.
-VERSION       := $(shell git describe --tags --always --dirty 2>/dev/null)
+#
+# make pastes VERSION into shell commands as text, and a tag's name can be
+# any string. So VERSION is only ever the characters a version is made of
+# (the filter runs inside the same shell as git, never on the pasted value),
+# and a describe output with anything else stops the build instead of being
+# stamped or silently dropped.
+VERSION_CHARS := A-Za-z0-9._+-
+VERSION       := $(shell git describe --tags --always --dirty 2>/dev/null | LC_ALL=C grep -Ex '[$(VERSION_CHARS)]+')
+ifneq ($(shell git describe --tags --always --dirty 2>/dev/null | LC_ALL=C grep -Evxc '[$(VERSION_CHARS)]+'),0)
+$(error git describe names a version with characters outside $(VERSION_CHARS) (a tag with an unusual name?) - not building with it)
+endif
 GOFLAGS       := -trimpath -ldflags="-s -w -X main.version=$(VERSION)"
 # staticcheck is run via `go run` (pinned) so it needs no global install
 # and stays out of go.mod. GOTOOLCHAIN pins its build to the same Go
