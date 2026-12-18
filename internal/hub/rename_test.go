@@ -794,3 +794,57 @@ func TestRenameCarriesOlderHistoryState(t *testing.T) {
 		t.Error("the failure marked the old name as exhausted")
 	}
 }
+
+// Carrying a mute over waits for the settings lock, but not past the end of
+// the network's context: an edit of the network holds that lock while it
+// waits for the network's event goroutine — the caller here — to stop.
+func TestRenameMuteDoesNotOutwaitItsNetwork(t *testing.T) {
+	h := newTestHub(t)
+	blob, _ := json.Marshal(FiltersData{Ignores: map[string][]string{}, Mutes: []string{"libera\n#quiet"}})
+	if err := h.store.SetSetting(context.Background(), filtersKey, string(blob)); err != nil {
+		t.Fatal(err)
+	}
+	mutes := func() string {
+		v, _ := h.store.Setting(context.Background(), filtersKey)
+		var d FiltersData
+		if err := json.Unmarshal([]byte(v), &d); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(d.Mutes, ",")
+	}
+
+	// The lock is busy for a moment (another settings write): it is waited for.
+	h.syncedSettingsMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.renameMute(context.Background(), "libera", "#quiet", "#hush")
+	}()
+	time.Sleep(30 * time.Millisecond)
+	h.syncedSettingsMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renameMute did not finish once the lock was free")
+	}
+	if got := mutes(); got != "libera\n#hush" {
+		t.Fatalf("mutes = %q, want the mute carried to #hush", got)
+	}
+
+	// The lock is held by someone waiting for this network to stop.
+	h.syncedSettingsMu.Lock()
+	defer h.syncedSettingsMu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		h.renameMute(ctx, "libera", "#hush", "#again")
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renameMute still waiting after its network's context ended")
+	}
+}

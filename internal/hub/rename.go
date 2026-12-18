@@ -345,8 +345,20 @@ func (h *Hub) takeRedirect(network, folded string) []string {
 // buffer key, in the synced filters the browsers and Web Push both go by;
 // left under the old name, a muted channel would start notifying again the
 // moment it was renamed.
+//
+// It runs on the network's event goroutine, so it must not wait for the
+// settings lock without end: an edit of this network holds that lock while
+// it stops the network — that is, while it waits for this goroutine to
+// exit. The wait here ends when the network's context does, and the mute is
+// then not carried (the same trade persistAutojoin makes with netOps).
 func (h *Hub) renameMute(ctx context.Context, network, from, to string) {
-	h.syncedSettingsMu.Lock()
+	for !h.syncedSettingsMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 	defer h.syncedSettingsMu.Unlock()
 	v, present, err := h.store.SettingValue(ctx, filtersKey)
 	if err != nil || !present {
