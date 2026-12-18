@@ -132,6 +132,9 @@ func TestLineWithin(t *testing.T) {
 		if (len(got.Tags) > 0) != tc.wantTags {
 			t.Errorf("%s: tags kept = %v, want %v", tc.name, len(got.Tags) > 0, tc.wantTags)
 		}
+		if keeps := KeepsTags(tc.msg, max); keeps != (len(got.Tags) == len(tc.msg.Tags)) {
+			t.Errorf("%s: KeepsTags = %v, but %d of %d tags came back", tc.name, keeps, len(got.Tags), len(tc.msg.Tags))
+		}
 		if tc.wantText != "" && got.Trailing() != tc.wantText {
 			t.Errorf("%s: text %q, want %q", tc.name, got.Trailing(), tc.wantText)
 		}

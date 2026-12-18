@@ -94,12 +94,21 @@ func LineWithin(msg *ircv4.Message, max int) string {
 	if line = cutLastParam(msg, len(line)-max); len(line) <= max {
 		return line
 	}
+	// From here on KeepsTags is false.
 	bare := msg.Copy()
 	bare.Tags = nil
 	if line = bare.String(); len(line) <= max {
 		return line
 	}
 	return cutLastParam(bare, len(line)-max)
+}
+
+// KeepsTags reports whether LineWithin(msg, max) still has msg's tags. A
+// caller that acts on a tag, and will later read the kept line to see what
+// it did, asks first.
+func KeepsTags(msg *ircv4.Message, max int) bool {
+	line := msg.String()
+	return len(line) <= max || len(cutLastParam(msg, len(line)-max)) <= max
 }
 
 // cutLastParam is msg as a line with over bytes taken off the end of its

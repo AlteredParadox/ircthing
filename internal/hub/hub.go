@@ -2392,12 +2392,21 @@ func clientTag(m *ircv4.Message, names []string) string {
 // otherwise anyone could drop lines into any channel we sit in. "Known"
 // means a NAMES reply has completed (Conn.InChannel), not merely that the
 // roster is non-empty. The browser marks such a row as private.
+//
+// The tag is what marks the stored row as private afterwards (markPrivate)
+// and what lets its redaction find it (scrubRelocated). So a line that is
+// not kept with its tags (irc.LineWithin) is not filed in the channel: it
+// goes where it would without the tag, which for a message is the sender's
+// query.
 func channelContext(m *ircv4.Message, c Conn) (string, bool) {
 	if m.Command != "PRIVMSG" && m.Command != "NOTICE" {
 		return "", false
 	}
 	ch := clientTag(m, contextTagNames)
 	if ch == "" || len(ch) > maxPersistedChannelLen || !c.IsChannel(ch) || m.Prefix == nil || m.Prefix.Name == "" {
+		return "", false
+	}
+	if !irc.KeepsTags(m, store.MaxMessageBytes) {
 		return "", false
 	}
 	if c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
