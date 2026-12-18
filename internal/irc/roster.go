@@ -481,11 +481,13 @@ func (r *roster) setTopic(channel, topic string) {
 // is ours the whole channel state goes. Caller holds r.mu.
 func (r *roster) memberLeft(channel, nick string, ours bool) {
 	if ours {
-		delete(r.chans, r.foldKey(channel))
-		// Whoever we only saw in that channel is out of sight now.
-		for k := range r.meta {
-			r.dropMetaIfGone(k)
+		key := r.foldKey(channel)
+		st := r.chans[key]
+		if st == nil {
+			return // not a channel we track: nothing changes
 		}
+		delete(r.chans, key)
+		r.dropMetaUnseen(st)
 		return
 	}
 	if st := r.chans[r.foldKey(channel)]; st != nil {

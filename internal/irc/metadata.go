@@ -400,3 +400,49 @@ func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 	}
 	return out
 }
+
+// dropMetaUnseen forgets the metadata of whoever we saw only in left, a
+// channel just removed from the roster. Caller holds r.mu.
+//
+// The work is bounded by the roster's own size, whatever the line that
+// caused it: the candidates are left's members, and each remaining channel
+// is checked against them from whichever side is smaller — so the total is
+// at most one pass over every member we track (maxRosterMembers), not
+// candidates times channels.
+func (r *roster) dropMetaUnseen(left *channelState) {
+	gone := make(map[string]struct{})
+	for k := range left.members {
+		if _, ok := r.meta[k]; ok {
+			gone[k] = struct{}{}
+		}
+	}
+	for k := range left.pending {
+		if _, ok := r.meta[k]; ok {
+			gone[k] = struct{}{}
+		}
+	}
+	for _, st := range r.chans {
+		if len(gone) == 0 {
+			return
+		}
+		if len(gone) > len(st.members)+len(st.pending) {
+			for k := range st.members {
+				delete(gone, k)
+			}
+			for k := range st.pending {
+				delete(gone, k)
+			}
+			continue
+		}
+		for k := range gone {
+			_, member := st.members[k]
+			_, pending := st.pending[k]
+			if member || pending {
+				delete(gone, k)
+			}
+		}
+	}
+	for k := range gone {
+		delete(r.meta, k)
+	}
+}
