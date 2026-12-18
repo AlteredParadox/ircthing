@@ -1051,3 +1051,35 @@ func TestUnstoredDiscoveryHoldsTheWatermark(t *testing.T) {
 		t.Fatalf("watermark = %q, want %s: below dave, whose page was received but not stored", got, want)
 	}
 }
+
+// History is not asked for under a name no buffer can have, and nothing is
+// remembered about the request that was not made.
+func TestNoHistoryRequestForAnOverlongName(t *testing.T) {
+	sh := newSyncHarness(t)
+	long := "#" + strings.Repeat("a", maxHistoryTargetBytes)
+	sh.feed(":AlteredParadox!u@h JOIN "+long, ":AlteredParadox!u@h JOIN #new")
+	if got := sh.other(1, "the join after it"); got[0] != "LATEST #new" {
+		t.Fatalf("request = %q, want only LATEST #new", got[0])
+	}
+	sh.h.mu.Lock()
+	pending := len(sh.h.histSync["libera"].pending)
+	sh.h.mu.Unlock()
+	if pending != 1 {
+		t.Errorf("%d requests outstanding, want 1 (#new)", pending)
+	}
+}
+
+// Stopping a network forgets its connection-scoped bookkeeping: a stopped
+// network does not reconnect, which is the other time it is cleared.
+func TestStopNetworkForgetsHistoryBookkeeping(t *testing.T) {
+	sh := newSyncHarness(t)
+	sh.feed(":AlteredParadox!u@h JOIN #new")
+	sh.other(1, "first join")
+	sh.h.StopNetwork("libera")
+	sh.h.mu.Lock()
+	_, kept := sh.h.histSync["libera"]
+	sh.h.mu.Unlock()
+	if kept {
+		t.Error("history bookkeeping kept for a stopped network")
+	}
+}
