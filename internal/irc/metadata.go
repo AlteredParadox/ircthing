@@ -415,24 +415,31 @@ func (r *roster) dropMetaUnseen(gone map[string]struct{}) {
 		if len(gone) == 0 {
 			return
 		}
-		if len(gone) > len(st.members)+len(st.pending) {
-			for k := range st.members {
-				delete(gone, k)
-			}
-			for k := range st.pending {
-				delete(gone, k)
-			}
-			continue
-		}
-		for k := range gone {
-			_, member := st.members[k]
-			_, pending := st.pending[k]
-			if member || pending {
-				delete(gone, k)
-			}
-		}
+		st.strike(gone)
 	}
 	for k := range gone {
 		delete(r.meta, k)
+	}
+}
+
+// strike takes out of gone everyone who is in the channel, as a member or
+// in a NAMES reply still arriving. It goes through whichever is smaller,
+// the channel or gone.
+func (st *channelState) strike(gone map[string]struct{}) {
+	if len(gone) > len(st.members)+len(st.pending) {
+		for k := range st.members {
+			delete(gone, k)
+		}
+		for k := range st.pending {
+			delete(gone, k)
+		}
+		return
+	}
+	for k := range gone {
+		_, member := st.members[k]
+		_, pending := st.pending[k]
+		if member || pending {
+			delete(gone, k)
+		}
 	}
 }
