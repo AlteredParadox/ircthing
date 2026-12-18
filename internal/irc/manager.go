@@ -661,6 +661,11 @@ const maxReconcileTargets = 1024
 // LINELEN, so no valid chunk can ever fail the send-time length check.
 const maxMonitorNickLen = 48
 
+// listBreakers are the characters that cannot be inside one item of a
+// comma-separated command parameter: each would end the item, the parameter
+// or the line.
+const listBreakers = " ,\r\n\x00"
+
 // ValidMonitorTarget reports whether nick is safe to persist and to place
 // in a comma-separated MONITOR list: non-empty, no separator or framing
 // bytes (space, comma, CR, LF, NUL), and within maxMonitorNickLen. The hub
@@ -669,7 +674,7 @@ const maxMonitorNickLen = 48
 // whole ten-nick chunk on every reconnect, silently suppressing up to nine
 // valid buddies.
 func ValidMonitorTarget(nick string) bool {
-	return nick != "" && len(nick) <= maxMonitorNickLen && !strings.ContainsAny(nick, " ,\r\n\x00")
+	return nick != "" && len(nick) <= maxMonitorNickLen && !strings.ContainsAny(nick, listBreakers)
 }
 
 // ReconcileMonitored drives the server's MONITOR list toward `desired` (the
@@ -2418,7 +2423,7 @@ func RenameRedirect(in *ircv4.Message, isChannel func(string) bool, fold func(st
 	from, to = in.Params[2], in.Params[3]
 	for _, ch := range []string{from, to} {
 		if ch == "" || len(ch) > MaxRedirectChannelLen || !isChannel(ch) ||
-			strings.ContainsAny(ch, " ,\r\n\x00") || !utf8.ValidString(ch) {
+			strings.ContainsAny(ch, listBreakers) || !utf8.ValidString(ch) {
 			return "", "", false
 		}
 	}
@@ -2709,7 +2714,7 @@ func (m *Manager) noteJoinKeys(msg *ircv4.Message) {
 // persisted: non-empty, no separator or framing bytes (space, comma, CR,
 // LF, NUL), within maxJoinKeyBytes.
 func validJoinKey(key string) bool {
-	return key != "" && len(key) <= maxJoinKeyBytes && !strings.ContainsAny(key, " ,\r\n\x00")
+	return key != "" && len(key) <= maxJoinKeyBytes && !strings.ContainsAny(key, listBreakers)
 }
 
 // ChannelKey returns the key of our most recent outgoing JOIN for channel

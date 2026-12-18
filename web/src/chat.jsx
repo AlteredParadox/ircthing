@@ -15,19 +15,15 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { movedComposer } from "./irc.js";
-import { foldFor, reactedBy } from "./irc.js";
-import { sensitiveInput } from "./irc.js";
+import { applyStatusMode, customNickColor, firstURL, fmtTime, foldFor, hasReply, highlightNicks, linkify, movedComposer, nickColor, nickSet, parseFormatting, reactedBy, renderable, sensitiveInput, SERVER_BUFFER, stripFormatting, typingClock, TypingSender, typingText } from "./irc.js";
 import { Completer, tabKey } from "./complete.js";
 import { modalScrimOpen, typeAnywhereKey } from "./dom.js";
 import { menuTrigger } from "./menu.jsx";
 import { applyFormat, BOLD, ITALIC, UNDERLINE } from "./format.js";
 import { FormatPanel } from "./formatpanel.jsx";
 import { InputHistory, isFirstLine, isLastLine } from "./inputhistory.js";
-import { applyStatusMode, customNickColor, firstURL, fmtTime, hasReply, highlightNicks, linkify, nickColor, nickSet, parseFormatting, renderable, SERVER_BUFFER, stripFormatting, TypingSender, typingText } from "./irc.js";
 import { LinkPreview } from "./preview.jsx";
 import { VirtualList } from "./vlist.jsx";
-import { typingClock } from "./irc.js"; // own line: the long irc.js import above is edited by several open branches
 import { WhoisCard } from "./whois.jsx";
 import { estimateMsgHeight } from "./vmath.js";
 import { readTimestamp } from "./readts.js";
@@ -334,10 +330,11 @@ function MsgRow({ ev, r, selfNick, colorOf, focused, isHighlight, onRedact, canM
 				<button type="button" class="msg-act" style={actSlot(replySlot + (canReply ? 1 : 0))} title="Add reaction" aria-expanded={picking} onClick={() => setPicking(!picking)}>☺</button>
 			)}
 			{canReact && picking && (
-				<div class="react-pick" onKeyDown={(e) => e.key === "Escape" && setPicking(false)}>
+				<div class="react-pick">
 					{QUICK_REACTIONS.map((emoji) => (
 						<button
 							type="button" key={emoji} class="react-pick-btn" title={`React with ${emoji}`}
+							onKeyDown={(e) => e.key === "Escape" && setPicking(false)}
 							onClick={() => {
 								setPicking(false);
 								reply.onReact(ev.msgid, emoji, false);

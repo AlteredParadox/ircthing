@@ -57,7 +57,7 @@ func TestCommandTopicClear(t *testing.T) {
 			t.Fatalf("%+v: error code = %q, want bad_request", d, got.Code)
 		}
 	}
-	if n := len(conn.sentMsgs()); n != 1 {
+	if len(conn.sentMsgs()) != 1 {
 		t.Fatalf("a refused command reached the wire: %v", conn.sentMsgs())
 	}
 }

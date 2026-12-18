@@ -36,17 +36,18 @@ function isAppendOf(old, items) {
 }
 
 export class Geometry {
+	items = [];
+	dirty = true;
+	// Container geometry handed to `estimate` for unmeasured rows. Null
+	// until the scroller has been laid out; estimators fall back to their
+	// own defaults.
+	metrics = null;
+
 	constructor(estimate) {
 		this.estimate = estimate;
 		this.measured = new Map(); // item id -> px
-		this.items = [];
 		this.index = new Map(); // item id -> index
 		this.offsets = new Float64Array(1);
-		this.dirty = true;
-		// Container geometry handed to `estimate` for unmeasured rows. Null
-		// until the scroller has been laid out; estimators fall back to their
-		// own defaults.
-		this.metrics = null;
 	}
 
 	// setMetrics installs the container geometry the estimate function needs

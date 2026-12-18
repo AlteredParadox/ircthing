@@ -38,8 +38,8 @@ type ttlEntry[V any] struct {
 	exp time.Time
 }
 
-func newTTLCache[V any](ttl time.Duration, max int) *ttlCache[V] {
-	return &ttlCache[V]{m: make(map[string]ttlEntry[V]), ttl: ttl, max: max, now: time.Now}
+func newTTLCache[V any](ttl time.Duration, limit int) *ttlCache[V] {
+	return &ttlCache[V]{m: make(map[string]ttlEntry[V]), ttl: ttl, max: limit, now: time.Now}
 }
 
 func (c *ttlCache[V]) get(key string) (V, bool) {

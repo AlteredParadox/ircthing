@@ -448,8 +448,8 @@ func (s *Session) checkPutPreconditions(ctx context.Context, env Envelope, d Put
 		return nil, false, false
 	}
 	if prevFound && prevRow.Config != "" {
-		copy := prevRow
-		prev = &copy
+		row := prevRow
+		prev = &row
 	}
 	return prev, renamed, true
 }
@@ -665,8 +665,8 @@ func (s *Session) handleDeleteNetwork(ctx context.Context, env Envelope) {
 	}
 	var prev *store.NetworkConfig
 	if found && prevRow.Config != "" {
-		copy := prevRow
-		prev = &copy
+		row := prevRow
+		prev = &row
 	}
 	s.hub.StopNetwork(d.Network)
 	fail := func() {
@@ -984,7 +984,7 @@ func (h *Hub) swapAutojoinLocked(ctx context.Context, network, from, to, key str
 // stored name and each wanted name exactly ONCE (into a set), so cost is
 // O(stored + wanted) rather than O(stored × wanted) — a hostile comma-list of
 // thousands of tokens can't turn one line into a fold storm.
-func editChannelList(chans []string, wanted []string, add bool, fold func(string) string) ([]string, bool) {
+func editChannelList(chans, wanted []string, add bool, fold func(string) string) ([]string, bool) {
 	// Fold each wanted channel once; keep the first spelling seen for the add
 	// path, and preserve wanted order for a deterministic stored config.
 	wantFold := make(map[string]string, len(wanted))

@@ -16,9 +16,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Chat } from "./chat.jsx";
-import { applyReactionPush, applyTombstones, bufferOrder, bufKey, clearTypingNick, expireTypingState, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, updateTypingState } from "./irc.js";
-import { applyReactionLog, captureReactions, reactionBytes, releaseReactions, rememberReaction } from "./irc.js";
-import { foldFor, trimNewest } from "./irc.js";
+import { applyReactionLog, applyReactionPush, applyTombstones, bufferOrder, bufKey, captureReactions, clearTypingNick, expireTypingState, foldFor, foldNick, historyHasMore, isChannelName, mergeById, mergeServerBuffers, parseHash, parseInput, reactionBytes, releaseReactions, rememberReaction, rememberRedaction, renderable, SERVER_BUFFER, stripFormatting, toHash, trimNewest, updateTypingState } from "./irc.js";
 import { applyBadge, highlightText, loadRules, Notifier, sanitizeRulesForSync, saveRules } from "./notify.js";
 import { invalidatePushAuth, syncPushOnLoad } from "./push.js";
 import { Login } from "./login.jsx";

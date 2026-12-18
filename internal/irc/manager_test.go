@@ -687,8 +687,8 @@ func TestManagerMonitorRejected(t *testing.T) {
 	if err := m.MonitorRejected([]string{"full2"}, 1, gen, []string{"full1", "full2"}); err != nil {
 		t.Fatal(err)
 	}
-	if clear := s.readCmd("MONITOR"); clear.Param(0) != "C" {
-		t.Fatalf("MONITOR recovery = %q, want C", clear.String())
+	if reset := s.readCmd("MONITOR"); reset.Param(0) != "C" {
+		t.Fatalf("MONITOR recovery = %q, want C", reset.String())
 	}
 	if add := s.readCmd("MONITOR"); add.Param(0) != "+" || add.Param(1) != "full1" {
 		t.Fatalf("MONITOR recovery = %q, want +full1 (clamped to learned cap)", add.String())

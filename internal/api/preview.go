@@ -328,12 +328,12 @@ func firstNonEmpty(vals ...string) string {
 // clip collapses whitespace and bounds s. The result never shares memory
 // with s: s is usually a piece of the fetched document, and what is cached
 // should hold its own few bytes, not a reference into the document.
-func clip(s string, max int) string {
+func clip(s string, limit int) string {
 	s = strings.Join(strings.Fields(s), " ") // collapse whitespace/newlines
-	if len(s) <= max {
+	if len(s) <= limit {
 		return strings.Clone(s)
 	}
-	return strings.TrimSpace(s[:max]) + "…"
+	return strings.TrimSpace(s[:limit]) + "…"
 }
 
 // isImageType reports whether contentType is an image format the thumbnailer can

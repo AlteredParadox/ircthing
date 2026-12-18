@@ -72,13 +72,13 @@ const (
 	maxHotRingBytes = 16 << 20 // 16 MiB
 )
 
-// clampUTF8 truncates s to at most max bytes, trimming a trailing partial
+// clampUTF8 truncates s to at most limit bytes, trimming a trailing partial
 // rune so the result stays valid UTF-8.
-func clampUTF8(s string, max int) string {
-	if len(s) <= max {
+func clampUTF8(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
-	s = s[:max]
+	s = s[:limit]
 	for len(s) > 0 {
 		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
 			break // last rune is complete (a real U+FFFD decodes with size 3)

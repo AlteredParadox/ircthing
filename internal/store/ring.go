@@ -45,8 +45,8 @@ type ring struct {
 	lastUsed uint64
 }
 
-func newRing(max int) *ring {
-	return &ring{max: max}
+func newRing(size int) *ring {
+	return &ring{max: size}
 }
 
 // adopt takes ownership of a pre-sorted (ascending by ts,id), already-capped
