@@ -91,6 +91,8 @@ func TestStoredAnchor(t *testing.T) {
 			irc.HistoryAnchor{Ms: ordinary.UnixMilli()}},
 		{"a line that does not parse", store.Message{Time: leapPinned, Raw: "@time=2016-12-31T23:59:60.419Z"},
 			irc.HistoryAnchor{Ms: leapPinned.UnixMilli()}},
+		{"a line with no command", store.Message{Time: leapPinned, Raw: "@time=2016-12-31T23:59:60.419Z "},
+			irc.HistoryAnchor{Ms: leapPinned.UnixMilli()}},
 	} {
 		if got := storedAnchor(tc.msg); got != tc.want {
 			t.Errorf("%s: anchor = %+v, want %+v", tc.name, got, tc.want)

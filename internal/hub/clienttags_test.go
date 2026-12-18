@@ -422,3 +422,76 @@ func (f *fakeConn) InChannel(channel, nick string) (member, known, joined bool) 
 	}
 	return member, !f.partialNames[channel], true
 }
+
+// A line too long to keep whole is stored shortened, and as a line still:
+// what is read back parses. While the tags leave room it is the text that is
+// cut, so the row keeps its msgid and stays marked private; tags that fill
+// the limit by themselves (twice what the spec allows them) go instead. A
+// stored row that does not parse is read as an ordinary row.
+func TestOverlongLineIsStoredAsALine(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	// feed sends a private notice whose tags part ("@" to its space) is
+	// tagBytes long, and returns the row it was stored as.
+	feed := func(msgid string, tagBytes int, text string) store.Message {
+		t.Helper()
+		tags := "msgid=" + msgid + ";+channel-context=#go;p="
+		tags += strings.Repeat("x", tagBytes-2-len(tags))
+		msg, err := irc.ParseLine("@" + tags + " :bot!b@h NOTICE AlteredParadox :" + text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: msg, Time: time.Now()}
+		ev := decode[EventData](t, recv(t, s, "event"))
+		if ev.Buffer != "#go" || len(ev.Raw) > store.MaxMessageBytes {
+			t.Fatalf("%s: pushed to %q with %d bytes of line", msgid, ev.Buffer, len(ev.Raw))
+		}
+		row, found, err := h.store.MessageByMsgID(ctx, "libera", msgid)
+		if err != nil || !found {
+			t.Fatalf("%s: stored row: found %v, err %v", msgid, found, err)
+		}
+		return row
+	}
+
+	row := feed("long1", 12000, strings.Repeat("word ", 2000))
+	back, err := irc.ParseLine(row.Raw)
+	if err != nil {
+		t.Fatalf("the stored line does not parse: %v", err)
+	}
+	if back.Command != "NOTICE" || back.Tags["msgid"] != "long1" || !strings.HasPrefix(back.Trailing(), "word word") {
+		t.Errorf("stored as %s with msgid %q and text %.20q", back.Command, back.Tags["msgid"], back.Trailing())
+	}
+	if !h.eventDataFor(row).Private {
+		t.Error("the stored row is not marked private")
+	}
+
+	// Tags that fill the limit by themselves.
+	row = feed("long2", store.MaxMessageBytes-1, "the answer")
+	if back, err = irc.ParseLine(row.Raw); err != nil {
+		t.Fatalf("the stored line does not parse: %v", err)
+	}
+	if back.Command != "NOTICE" || back.Trailing() != "the answer" {
+		t.Errorf("stored as %s with text %q", back.Command, back.Trailing())
+	}
+
+	cut := store.Message{Network: "libera", Target: "#go", Command: "NOTICE", Sender: "bot", MsgID: "old1",
+		Raw: "@msgid=old1;+channel-context=#go;time=2016-12-31T23:59:60.419Z "}
+	if h.eventDataFor(cut).Private {
+		t.Error("a row that does not parse was marked private")
+	}
+	if _, err := h.store.Append(ctx, "libera", "#go", cut); err != nil {
+		t.Fatal(err)
+	}
+	conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Time: time.Now(),
+		Msg: ircv4.MustParseMessage(":bot!b@h REDACT AlteredParadox old1 :oops")}
+	expectSilence(t, s)
+}

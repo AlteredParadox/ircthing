@@ -273,7 +273,7 @@ func TestKeepalivePingUsesTheUrgentLane(t *testing.T) {
 	blr := newBoundedLineReader(client)
 	throttled := 0
 	lc := &liveConn{
-		conn: client, cctx: cctx, r: ircv4.NewReader(blr), blr: blr,
+		conn: client, cctx: cctx, r: newLineReader(blr), blr: blr,
 		urgent:   make(chan *ircv4.Message, 8),
 		internal: make(chan *ircv4.Message, 8),
 		send: func(msgs []*ircv4.Message) error {

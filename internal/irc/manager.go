@@ -1841,10 +1841,10 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 	}()
 
 	blr := newBoundedLineReader(conn)
-	r := ircv4.NewReader(blr)
+	r := newLineReader(blr)
 	w := ircv4.NewWriter(conn)
 	if debugEnvFlag(os.Getenv("IRCTHING_DEBUG_RAW")) {
-		r.DebugCallback = func(line string) {
+		r.debug = func(line string) {
 			log.Printf("irc[%q] direction=in %s", m.cfg.Name, summarizeIRCLine(line))
 		}
 		w.DebugCallback = func(line string) {
@@ -1935,7 +1935,7 @@ func (m *Manager) runOnce(ctx context.Context, bo *backoff) error {
 type liveConn struct {
 	conn     net.Conn
 	cctx     context.Context
-	r        *ircv4.Reader
+	r        *lineReader
 	blr      *boundedLineReader
 	send     func([]*ircv4.Message) error
 	internal chan *ircv4.Message
@@ -2766,7 +2766,7 @@ func debugEnvFlag(v string) bool {
 // for an Internet-facing service whose logs may persist in journald/backups.
 func summarizeIRCLine(line string) string {
 	trimmed := strings.TrimRight(line, "\r\n")
-	msg, err := ircv4.ParseMessage(trimmed)
+	msg, err := ParseLine(trimmed)
 	if err != nil {
 		return fmt.Sprintf("command=unparseable bytes=%d", len(trimmed))
 	}

@@ -843,7 +843,7 @@ func storedAnchor(m store.Message) irc.HistoryAnchor {
 	if !strings.Contains(m.Raw, ":60") {
 		return a // nearly always: no need to parse the line
 	}
-	parsed, err := ircv4.ParseMessage(m.Raw)
+	parsed, err := irc.ParseLine(m.Raw)
 	if err != nil {
 		return a
 	}
@@ -2550,7 +2550,7 @@ func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, 
 	if err != nil || !found || stored.Redacted {
 		return false, buffer
 	}
-	line, perr := ircv4.ParseMessage(stored.Raw)
+	line, perr := irc.ParseLine(stored.Raw)
 	if perr != nil || !privateInChannel(line, stored.Target, c) {
 		return false, buffer
 	}
@@ -2590,7 +2590,7 @@ func (h *Hub) markPrivate(ev *EventData) {
 	if ev.Redacted || (ev.Command != "PRIVMSG" && ev.Command != "NOTICE") || !strings.Contains(ev.Raw, "channel-context=") {
 		return // the cheap way out for nearly every row
 	}
-	line, err := ircv4.ParseMessage(ev.Raw)
+	line, err := irc.ParseLine(ev.Raw)
 	if err != nil {
 		return
 	}
@@ -2951,7 +2951,7 @@ func storeMessage(ev irc.Event) store.Message {
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     msg.String(),
+		Raw:     irc.LineWithin(msg, store.MaxMessageBytes),
 		Text:    searchText(msg),
 	}
 }
