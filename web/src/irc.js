@@ -1050,9 +1050,9 @@ export class TypingSender {
 	// target keeps the 3s throttle per TARGET, as the spec words it, rather
 	// than per sender: the composer makes a fresh sender on every buffer
 	// switch, and switching away and back must not reset the interval.
-	constructor(send, now = () => Date.now(), shared) {
+	constructor(send, now, shared) {
 		this.send = send;
-		this.now = now;
+		this.now = now ?? (() => Date.now());
 		this.shared = shared ?? { lastSent: 0 };
 	}
 
