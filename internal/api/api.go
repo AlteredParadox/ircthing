@@ -767,9 +767,9 @@ func (s *Server) authenticate(ctx context.Context, source, username, password st
 // log line: length-clamped and %q-escaped so control characters and
 // newlines can't inject or wrap log lines.
 func quoteAuthField(v string) string {
-	const max = 96
-	if len(v) > max {
-		v = v[:max] + "…"
+	const limit = 96
+	if len(v) > limit {
+		v = v[:limit] + "…"
 	}
 	return fmt.Sprintf("%q", v)
 }

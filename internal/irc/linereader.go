@@ -78,12 +78,12 @@ func (b *boundedLineReader) midLine() bool { return b.run > 0 }
 
 func (b *boundedLineReader) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
-	max := int(b.max.Load())
+	limit := int(b.max.Load())
 	for _, c := range p[:n] {
 		if c == '\n' {
 			b.run = 0
-		} else if b.run++; b.run > max {
-			return n, fmt.Errorf("irc: server sent a line exceeding %d bytes", max)
+		} else if b.run++; b.run > limit {
+			return n, fmt.Errorf("irc: server sent a line exceeding %d bytes", limit)
 		}
 	}
 	return n, err

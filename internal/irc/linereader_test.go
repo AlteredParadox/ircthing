@@ -33,9 +33,9 @@ func (endless) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func newTestReader(r io.Reader, max int) *boundedLineReader {
+func newTestReader(r io.Reader, limit int) *boundedLineReader {
 	b := newBoundedLineReader(r)
-	b.setLimit(max)
+	b.setLimit(limit)
 	return b
 }
 

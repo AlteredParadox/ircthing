@@ -448,8 +448,8 @@ func (s *Session) checkPutPreconditions(ctx context.Context, env Envelope, d Put
 		return nil, false, false
 	}
 	if prevFound && prevRow.Config != "" {
-		copy := prevRow
-		prev = &copy
+		row := prevRow
+		prev = &row
 	}
 	return prev, renamed, true
 }
@@ -665,8 +665,8 @@ func (s *Session) handleDeleteNetwork(ctx context.Context, env Envelope) {
 	}
 	var prev *store.NetworkConfig
 	if found && prevRow.Config != "" {
-		copy := prevRow
-		prev = &copy
+		row := prevRow
+		prev = &row
 	}
 	s.hub.StopNetwork(d.Network)
 	fail := func() {

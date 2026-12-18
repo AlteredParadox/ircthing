@@ -193,11 +193,11 @@ func parsePrefix(value string) (modes, symbols string, ok bool) {
 	if value == "" {
 		return "", "", true
 	}
-	close := strings.IndexByte(value, ')')
-	if !strings.HasPrefix(value, "(") || close == -1 {
+	end := strings.IndexByte(value, ')')
+	if !strings.HasPrefix(value, "(") || end == -1 {
 		return "", "", false
 	}
-	modes, symbols = value[1:close], value[close+1:]
+	modes, symbols = value[1:end], value[end+1:]
 	if len(modes) != len(symbols) {
 		return "", "", false
 	}

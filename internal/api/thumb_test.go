@@ -116,8 +116,8 @@ func TestEncodeThumb(t *testing.T) {
 	}
 	// A NON-OPAQUE image takes PNG, or the transparency would render dark/black
 	// through JPEG.
-	clear := image.NewRGBA(image.Rect(0, 0, 10, 10)) // zero-valued: alpha 0
-	if tr, _ := encodeThumb(clear); tr.contentType != "image/png" {
+	transparent := image.NewRGBA(image.Rect(0, 0, 10, 10)) // zero-valued: alpha 0
+	if tr, _ := encodeThumb(transparent); tr.contentType != "image/png" {
 		t.Fatalf("transparent re-encode = %q, want image/png", tr.contentType)
 	}
 	// A transparent image whose PNG exceeds the serving cap FLATTENS to JPEG
