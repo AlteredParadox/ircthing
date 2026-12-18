@@ -1176,6 +1176,11 @@ input::placeholder {
 .typing-dots span:nth-child(2) { animation-delay: 0.18s; }
 .typing-dots span:nth-child(3) { animation-delay: 0.36s; }
 
+/* The dots stay as a still row for anyone who has asked for less motion. */
+@media (prefers-reduced-motion: reduce) {
+	.typing-dots span { animation: none; }
+}
+
 @keyframes typeBlink {
 	0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
 	30% { transform: translateY(-3px); opacity: 1; }
