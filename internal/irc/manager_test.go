@@ -2348,3 +2348,29 @@ func TestRedirectedJoinMovesIntentToTheNewName(t *testing.T) {
 		t.Fatalf("rejoin list = %q, want #keep untouched", got)
 	}
 }
+
+// A line that does not parse ends that connection, after registration or
+// before it, and the client connects again.
+func TestMalformedLineDropsTheConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := listen(t, ln)
+	m := startManager(t, testCfg(ln.Addr().String()))
+
+	s := accept(t, conns)
+	s.register("AlteredParadox")
+	waitState(t, m, StateRegistered)
+	s.send("@time=2026-01-01T00:00:00.000Z ")
+	waitState(t, m, StateDisconnected)
+
+	s2 := accept(t, conns)
+	s2.readCmd("CAP")
+	s2.send("@a ")
+	waitState(t, m, StateDisconnected)
+
+	s3 := accept(t, conns)
+	s3.register("AlteredParadox")
+	waitState(t, m, StateRegistered)
+}

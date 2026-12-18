@@ -527,7 +527,7 @@ func (s *Session) persistOwn(ctx context.Context, conn Conn, network, target, te
 		Time:    time.Now(),
 		Sender:  conn.Nick(),
 		Command: "PRIVMSG",
-		Raw:     msg.String(),
+		Raw:     irc.LineWithin(msg, store.MaxMessageBytes),
 		// Normalize the same way the event path does (hub.go persistEvent
 		// stores searchText(ev.Msg)): a CTCP ACTION ("/me") is unwrapped to
 		// its bare text so this placeholder's indexed Text matches the

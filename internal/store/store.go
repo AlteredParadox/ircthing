@@ -50,6 +50,10 @@ const (
 	// pathological case of a hostile server raising LINELEN and streaming
 	// huge lines into the hot rings.
 	maxStoredMessageBytes = 16384
+	// MaxMessageBytes is that cap for callers. A Raw line should arrive
+	// already within it (irc.LineWithin, which shortens a line as a line):
+	// the cut made here is by bytes.
+	MaxMessageBytes = maxStoredMessageBytes
 	// maxStoredFieldBytes caps a single server-controlled identifier field
 	// (Sender/MsgID/redaction reason and the buffer target). Real nicks,
 	// channel names and msgids are far under this; the cap plus a detaching

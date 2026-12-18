@@ -288,6 +288,56 @@ func TestChannelContextReplayRefreshesTheChannel(t *testing.T) {
 	}
 }
 
+// A channel's history batch files channel messages, and a private one only
+// through a +channel-context that is honoured and that the stored line
+// keeps. A line addressed to us that turns up in a channel's batch any other
+// way is not filed anywhere: in the channel nothing would mark it private.
+func TestChannelBatchFilesNoUnmarkedPrivateLine(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	for _, line := range []string{
+		":srv BATCH +h1 chathistory #go",
+		"@batch=h1;msgid=ch1;time=2026-07-15T00:00:01.000Z :bot!b@h PRIVMSG #go :to the channel",
+		"@batch=h1;msgid=plain1;time=2026-07-15T00:00:02.000Z :bot!b@h PRIVMSG AlteredParadox :to us, no tag",
+		"@batch=h1;msgid=big1;time=2026-07-15T00:00:03.000Z;+channel-context=#go;p=" + strings.Repeat("x", store.MaxMessageBytes) +
+			" :bot!b@h PRIVMSG AlteredParadox :to us, with more tags than are kept",
+		"@batch=h1;msgid=ctx1;time=2026-07-15T00:00:04.000Z;+channel-context=#go :bot!b@h PRIVMSG AlteredParadox :to us, in context",
+		"@batch=h1;msgid=ops1;time=2026-07-15T00:00:05.000Z :bot!b@h PRIVMSG @#go :to the channel's operators",
+		"@batch=h1;msgid=own1;time=2026-07-15T00:00:06.000Z :AlteredParadox!u@h PRIVMSG #go :our own line",
+		":srv BATCH -h1",
+	} {
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	if got := decode[HistoryChangedData](t, recv(t, s, "history_changed")).Buffer; got != "#go" {
+		t.Fatalf("history_changed for %q, want #go", got)
+	}
+	msgs, err := h.store.Latest(ctx, "libera", "#go", 10)
+	var ids []string
+	for _, m := range msgs {
+		ids = append(ids, m.MsgID)
+	}
+	if got := strings.Join(ids, " "); err != nil || got != "ch1 ctx1 ops1 own1" {
+		t.Fatalf("#go after the batch: %q (err %v), want ch1 ctx1 ops1 own1", got, err)
+	}
+	if h.eventDataFor(msgs[0]).Private || !h.eventDataFor(msgs[1]).Private {
+		t.Errorf("private marks: ch1 %v, ctx1 %v; want false, true", h.eventDataFor(msgs[0]).Private, h.eventDataFor(msgs[1]).Private)
+	}
+	for _, msgid := range []string{"plain1", "big1"} {
+		if row, found, err := h.store.MessageByMsgID(ctx, "libera", msgid); err != nil || found {
+			t.Errorf("%s: stored in %q (found %v, err %v), want it not filed", msgid, row.Target, found, err)
+		}
+	}
+}
+
 // The hub flags private-in-channel rows itself, with the network's own
 // channel types — the browser has neither those nor the status prefixes.
 func TestEventDataMarksPrivateRows(t *testing.T) {
@@ -421,4 +471,95 @@ func (f *fakeConn) InChannel(channel, nick string) (member, known, joined bool) 
 		}
 	}
 	return member, !f.partialNames[channel], true
+}
+
+// A line too long to keep whole is stored shortened, and as a line still:
+// what is read back parses. While the tags leave room it is the text that is
+// cut, so a private message filed in a channel stays there, marked private,
+// and its redaction finds it. Tags that fill the limit by themselves (twice
+// what the spec allows them) are not kept, and a message that would lose
+// its +channel-context that way is not filed in the channel to begin with:
+// it goes where it would without the tag, the sender's query. A stored row
+// that does not parse is read as an ordinary row.
+func TestOverlongLineIsStoredAsALine(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	// feed sends a private message whose tags part ("@" to its space) is
+	// tagBytes long, and returns the row it was stored as, in buffer.
+	feed := func(msgid string, tagBytes int, text, buffer string) store.Message {
+		t.Helper()
+		tags := "msgid=" + msgid + ";+channel-context=#go;p="
+		tags += strings.Repeat("x", tagBytes-2-len(tags))
+		msg, err := irc.ParseLine("@" + tags + " :bot!b@h PRIVMSG AlteredParadox :" + text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: msg, Time: time.Now()}
+		ev := decode[EventData](t, recv(t, s, "event"))
+		if ev.Buffer != buffer || len(ev.Raw) > store.MaxMessageBytes {
+			t.Fatalf("%s: pushed to %q with %d bytes of line, want it in %q", msgid, ev.Buffer, len(ev.Raw), buffer)
+		}
+		row, found, err := h.store.MessageByMsgID(ctx, "libera", msgid)
+		if err != nil || !found || row.Target != buffer {
+			t.Fatalf("%s: stored row: found %v in %q, err %v", msgid, found, row.Target, err)
+		}
+		return row
+	}
+	// redact sends the private REDACT of a message and expects it to be
+	// applied in buffer.
+	redact := func(msgid, buffer string) {
+		t.Helper()
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Time: time.Now(),
+			Msg: ircv4.MustParseMessage(":bot!b@h REDACT AlteredParadox " + msgid + " :oops")}
+		if rd := decode[RedactData](t, recv(t, s, "redact")); rd.Buffer != buffer || rd.MsgID != msgid {
+			t.Errorf("%s: redaction pushed for %q in %q, want it in %q", msgid, rd.MsgID, rd.Buffer, buffer)
+		}
+		if row, _, err := h.store.MessageByMsgID(ctx, "libera", msgid); err != nil || !row.Redacted {
+			t.Errorf("%s: stored row redacted = %v (err %v)", msgid, row.Redacted, err)
+		}
+	}
+
+	row := feed("long1", 12000, strings.Repeat("word ", 2000), "#go")
+	back, err := irc.ParseLine(row.Raw)
+	if err != nil {
+		t.Fatalf("the stored line does not parse: %v", err)
+	}
+	if back.Command != "PRIVMSG" || back.Tags["msgid"] != "long1" || !strings.HasPrefix(back.Trailing(), "word word") {
+		t.Errorf("stored as %s with msgid %q and text %.20q", back.Command, back.Tags["msgid"], back.Trailing())
+	}
+	if !h.eventDataFor(row).Private {
+		t.Error("the stored row is not marked private")
+	}
+	redact("long1", "#go")
+
+	// Tags that fill the limit by themselves: filed with the sender.
+	row = feed("long2", store.MaxMessageBytes-1, "the answer", "bot")
+	if back, err = irc.ParseLine(row.Raw); err != nil {
+		t.Fatalf("the stored line does not parse: %v", err)
+	}
+	if back.Command != "PRIVMSG" || back.Trailing() != "the answer" {
+		t.Errorf("stored as %s with text %q", back.Command, back.Trailing())
+	}
+	redact("long2", "bot")
+
+	cut := store.Message{Network: "libera", Target: "#go", Command: "NOTICE", Sender: "bot", MsgID: "old1",
+		Raw: "@msgid=old1;+channel-context=#go;time=2016-12-31T23:59:60.419Z "}
+	if h.eventDataFor(cut).Private {
+		t.Error("a row that does not parse was marked private")
+	}
+	if _, err := h.store.Append(ctx, "libera", "#go", cut); err != nil {
+		t.Fatal(err)
+	}
+	conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Time: time.Now(),
+		Msg: ircv4.MustParseMessage(":bot!b@h REDACT AlteredParadox old1 :oops")}
+	expectSilence(t, s)
 }

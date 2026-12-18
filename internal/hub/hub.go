@@ -843,7 +843,7 @@ func storedAnchor(m store.Message) irc.HistoryAnchor {
 	if !strings.Contains(m.Raw, ":60") {
 		return a // nearly always: no need to parse the line
 	}
-	parsed, err := ircv4.ParseMessage(m.Raw)
+	parsed, err := irc.ParseLine(m.Raw)
 	if err != nil {
 		return a
 	}
@@ -1104,6 +1104,14 @@ func replayTarget(m *ircv4.Message, batchTarget string, c Conn) (string, bool) {
 	}
 	t := stripStatusPrefix(batchTarget, c.StatusPrefixes(), c.IsChannel)
 	if t == "" {
+		return "", false
+	}
+	// A channel's history is made of channel messages. A line addressed to
+	// a user is in a channel buffer only when its +channel-context was
+	// honoured (channelContext, which persistBuffer asks first), because
+	// that tag is all that marks the row as private afterwards. One that
+	// turns up in a channel's batch without that is not filed.
+	if c.IsChannel(t) && !c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
 		return "", false
 	}
 	// NOTICEs route by the batch target exactly like PRIVMSG — no re-derivation
@@ -2392,12 +2400,21 @@ func clientTag(m *ircv4.Message, names []string) string {
 // otherwise anyone could drop lines into any channel we sit in. "Known"
 // means a NAMES reply has completed (Conn.InChannel), not merely that the
 // roster is non-empty. The browser marks such a row as private.
+//
+// The tag is what marks the stored row as private afterwards (markPrivate)
+// and what lets its redaction find it (scrubRelocated). So a line that is
+// not kept with its tags (irc.LineWithin) is not filed in the channel: it
+// goes where it would without the tag, which for a message is the sender's
+// query.
 func channelContext(m *ircv4.Message, c Conn) (string, bool) {
 	if m.Command != "PRIVMSG" && m.Command != "NOTICE" {
 		return "", false
 	}
 	ch := clientTag(m, contextTagNames)
 	if ch == "" || len(ch) > maxPersistedChannelLen || !c.IsChannel(ch) || m.Prefix == nil || m.Prefix.Name == "" {
+		return "", false
+	}
+	if !irc.KeepsTags(m, store.MaxMessageBytes) {
 		return "", false
 	}
 	if c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
@@ -2550,7 +2567,7 @@ func (h *Hub) scrubRelocated(ctx context.Context, c Conn, ev irc.Event, buffer, 
 	if err != nil || !found || stored.Redacted {
 		return false, buffer
 	}
-	line, perr := ircv4.ParseMessage(stored.Raw)
+	line, perr := irc.ParseLine(stored.Raw)
 	if perr != nil || !privateInChannel(line, stored.Target, c) {
 		return false, buffer
 	}
@@ -2590,7 +2607,7 @@ func (h *Hub) markPrivate(ev *EventData) {
 	if ev.Redacted || (ev.Command != "PRIVMSG" && ev.Command != "NOTICE") || !strings.Contains(ev.Raw, "channel-context=") {
 		return // the cheap way out for nearly every row
 	}
-	line, err := ircv4.ParseMessage(ev.Raw)
+	line, err := irc.ParseLine(ev.Raw)
 	if err != nil {
 		return
 	}
@@ -2951,7 +2968,7 @@ func storeMessage(ev irc.Event) store.Message {
 		MsgID:   ev.Msg.Tags["msgid"],
 		Sender:  sender,
 		Command: ev.Msg.Command,
-		Raw:     msg.String(),
+		Raw:     irc.LineWithin(msg, store.MaxMessageBytes),
 		Text:    searchText(msg),
 	}
 }
