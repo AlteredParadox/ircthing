@@ -235,15 +235,6 @@ func (r *roster) visibleLocked(key string) bool {
 	return false
 }
 
-// dropMetaIfGone forgets a user's metadata once we share no channel with
-// them: the server stops telling us about changes, so what we hold would go
-// stale. Caller holds r.mu.
-func (r *roster) dropMetaIfGone(key string) {
-	if _, ok := r.meta[key]; ok && !r.visibleLocked(key) {
-		delete(r.meta, key)
-	}
-}
-
 // withMeta fills a member's display name and avatar in from the table.
 func (r *roster) withMeta(key string, m Member) Member {
 	if meta, ok := r.meta[key]; ok {
@@ -401,26 +392,25 @@ func (m *Manager) dueMetadataSyncs(now time.Time) []*ircv4.Message {
 	return out
 }
 
-// dropMetaUnseen forgets the metadata of whoever we saw only in left, a
-// channel just removed from the roster. Caller holds r.mu.
+// noteUnseen adds key to unseen if we hold metadata for it. Caller holds
+// r.mu.
+func (r *roster) noteUnseen(unseen map[string]struct{}, key string) {
+	if _, ok := r.meta[key]; ok {
+		unseen[key] = struct{}{}
+	}
+}
+
+// dropMetaUnseen forgets the metadata of those in gone whom we no longer
+// share a channel with: the server stops telling us about their changes,
+// so what we hold would go stale. They are the people a PART or KICK line
+// may have taken out of our sight, collected while the line was applied
+// (memberLeft). It empties gone. Caller holds r.mu.
 //
 // The work is bounded by the roster's own size, whatever the line that
-// caused it: the candidates are left's members, and each remaining channel
-// is checked against them from whichever side is smaller — so the total is
-// at most one pass over every member we track (maxRosterMembers), not
-// candidates times channels.
-func (r *roster) dropMetaUnseen(left *channelState) {
-	gone := make(map[string]struct{})
-	for k := range left.members {
-		if _, ok := r.meta[k]; ok {
-			gone[k] = struct{}{}
-		}
-	}
-	for k := range left.pending {
-		if _, ok := r.meta[k]; ok {
-			gone[k] = struct{}{}
-		}
-	}
+// caused it: each channel is checked against the candidates from whichever
+// side is smaller, so the total is at most one pass over every member we
+// track (maxRosterMembers), once per line, not candidates times channels.
+func (r *roster) dropMetaUnseen(gone map[string]struct{}) {
 	for _, st := range r.chans {
 		if len(gone) == 0 {
 			return

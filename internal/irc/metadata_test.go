@@ -512,6 +512,51 @@ func TestLeavingAChannelDropsOnlyItsMetadata(t *testing.T) {
 	}
 }
 
+// One line can remove several people, or take us out of several channels.
+// Metadata is settled once, against the roster as the whole line leaves it:
+// whoever is still in a channel with us — a NAMES reply still arriving
+// counts — keeps theirs.
+func TestOneDepartureLineSettlesMetadataOnce(t *testing.T) {
+	r := testRoster()
+	feed(t, r,
+		joinGo,
+		":srv 353 AlteredParadox = #go :alice bob carol erin frank AlteredParadox",
+		":srv 366 AlteredParadox #go :end",
+		":AlteredParadox!u@h JOIN #rust",
+		":srv 353 AlteredParadox = #rust :bob dave AlteredParadox",
+		":srv 366 AlteredParadox #rust :end",
+		":AlteredParadox!u@h JOIN #zig",
+		":srv 353 AlteredParadox = #zig :carol", // NAMES still arriving
+	)
+	for _, nick := range []string{"alice", "bob", "carol", "dave", "erin", "frank"} {
+		feed(t, r, ":srv METADATA "+nick+" display-name * :"+strings.ToUpper(nick))
+	}
+	held := func() string {
+		var nicks []string
+		for k := range r.meta {
+			nicks = append(nicks, k)
+		}
+		slices.Sort(nicks)
+		return strings.Join(nicks, " ")
+	}
+	// Three people out of #go: alice was nowhere else, bob is in #rust,
+	// carol is in the NAMES reply for #zig.
+	feed(t, r, ":op!o@h KICK #go alice,bob,carol")
+	if got := held(); got != "bob carol dave erin frank" {
+		t.Fatalf("after the kick from #go: metadata for %q", got)
+	}
+	// The channel[i]/nick[i] form: each was only in the channel named.
+	feed(t, r, ":op!o@h KICK #go,#rust erin,dave")
+	if got := held(); got != "bob carol frank" {
+		t.Fatalf("after the kick from two channels: metadata for %q", got)
+	}
+	// We leave both: frank was only in #go, bob only in #rust by now.
+	feed(t, r, ":AlteredParadox!u@h PART #go,#rust")
+	if got := held(); got != "carol" {
+		t.Fatalf("after leaving #go and #rust: metadata for %q", got)
+	}
+}
+
 // One departure line costs work in proportion to the roster, whatever it
 // lists.
 func TestLeavingAChannelAtRosterLimits(t *testing.T) {
@@ -562,5 +607,37 @@ func TestLeavingAChannelAtRosterLimits(t *testing.T) {
 	}
 	if _, ok := r.meta["bob"]; !ok {
 		t.Error("metadata dropped for someone still in a channel with us")
+	}
+
+	// Many different departures on one line: we leave many channels that
+	// each hold people with metadata, and many such people are removed
+	// from one channel.
+	var left, kicked []string
+	for i := 1000; i < 2000; i++ {
+		ch := fmt.Sprintf("#c%d", i)
+		left = append(left, ch)
+		for j := 0; j < 4; j++ {
+			nick := fmt.Sprintf("p%d-%d", i, j)
+			r.chans[r.foldKey(ch)].members[nick] = Member{Nick: nick}
+			r.meta[nick] = userMeta{displayName: "User"}
+		}
+	}
+	for i := 0; i < 4000; i++ {
+		nick := fmt.Sprintf("k%d", i)
+		kicked = append(kicked, nick)
+		r.chans[r.foldKey("#c5")].members[nick] = Member{Nick: nick}
+		r.meta[nick] = userMeta{displayName: "User"}
+	}
+	start = time.Now()
+	feed(t, r,
+		":AlteredParadox!u@h PART "+strings.Join(left, ","),
+		":op!o@h KICK #c5 "+strings.Join(kicked, ","))
+	took = time.Since(start)
+	t.Logf("many departures on one line took %v", took)
+	if took > 250*time.Millisecond {
+		t.Errorf("many departures on one line took %v", took)
+	}
+	if len(r.meta) != 1 || len(r.chans) != maxRosterChannels-1001 {
+		t.Errorf("left with %d metadata entries in %d channels", len(r.meta), len(r.chans))
 	}
 }
