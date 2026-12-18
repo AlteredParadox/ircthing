@@ -1245,6 +1245,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue // undecodable frames are ignored, never fatal
 		}
+		// A session that has ended handles nothing more. Logout and
+		// password rotation cancel ctx before they answer; the pump then
+		// closes the socket, but a frame can be read in the moment before
+		// it does. Dropped, not a return: returning runs CloseNow, which
+		// would cut off the pump's close frame.
+		if ctx.Err() != nil {
+			continue
+		}
 		sess.Handle(ctx, env)
 	}
 }
