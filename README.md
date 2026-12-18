@@ -374,6 +374,13 @@ sudo cp deploy/fail2ban/jail.local    /etc/fail2ban/jail.d/ircthing.conf
 sudo systemctl reload fail2ban
 ```
 
+Check that it sees the lines: fail a login on purpose, then run the filter
+over the journal. It should report one matched line per failed attempt.
+
+```sh
+sudo fail2ban-regex systemd-journal -m _SYSTEMD_UNIT=ircthing.service /etc/fail2ban/filter.d/ircthing.conf
+```
+
 The jail reads the journal (`backend = systemd`) and matches both the
 failed-auth and rate-limited lines, so a source is banned whether it is
 still guessing or already in the app's own backoff. It bans with the

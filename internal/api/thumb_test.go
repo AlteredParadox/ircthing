@@ -351,6 +351,18 @@ func TestIsProgressiveJPEG(t *testing.T) {
 		}
 	}
 
+	// Stray "\xff\x00" before the frame header: the decoder reads on and
+	// finds a progressive frame, so the scan must as well.
+	stray := []byte{0xFF, 0xD8, 0xFF, 0x00, 0x00, 0x20,
+		0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+		0xFF, 0xDA, 0x00, 0x02}
+	if cfg, format, err := image.DecodeConfig(bytes.NewReader(stray)); err != nil || format != "jpeg" || cfg.Width != 16 || cfg.Height != 16 {
+		t.Fatalf("the decoder reads the stray-bytes header as %q %dx%d (err %v), want a 16x16 jpeg", format, cfg.Width, cfg.Height, err)
+	}
+	if !isProgressiveJPEG(stray) {
+		t.Error("a progressive frame after stray \\xff\\x00 bytes was not detected")
+	}
+
 	// The gate charges progressive JPEG the coefficient overhead: a ~4 MP
 	// progressive image (4M * 16 = 64 MB) exceeds maxDecodeBytes, where the
 	// same pixels baseline (4M * 4 = 16 MB) pass.

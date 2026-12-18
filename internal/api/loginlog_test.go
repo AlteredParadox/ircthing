@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -138,5 +140,86 @@ func TestLoginLoggingPasswordChanged(t *testing.T) {
 	}
 	if got := buf.String(); !strings.Contains(got, "login: password changed from 127.0.0.1") {
 		t.Fatalf("password-change audit log missing: %q", got)
+	}
+}
+
+// fail2banRegexes reads the shipped filter and returns its failregex lines
+// as Go regular expressions, with <HOST> as a capture group.
+func fail2banRegexes(t *testing.T) []*regexp.Regexp {
+	t.Helper()
+	conf, err := os.ReadFile("../../deploy/fail2ban/ircthing.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefix string
+	var out []*regexp.Regexp
+	inFail := false
+	for _, line := range strings.Split(string(conf), "\n") {
+		switch {
+		case strings.HasPrefix(line, "_prefix = "):
+			prefix = strings.TrimPrefix(line, "_prefix = ")
+			continue
+		case strings.HasPrefix(line, "failregex = "):
+			inFail, line = true, strings.TrimPrefix(line, "failregex = ")
+		case inFail && strings.HasPrefix(line, " "):
+			line = strings.TrimSpace(line)
+		default:
+			inFail = false
+			continue
+		}
+		line = strings.ReplaceAll(line, "%(_prefix)s", prefix)
+		out = append(out, regexp.MustCompile(strings.ReplaceAll(line, "<HOST>", `(\S+)`)))
+	}
+	if prefix == "" || len(out) != 3 {
+		t.Fatalf("read prefix %q and %d failregex lines from the filter, want 3", prefix, len(out))
+	}
+	return out
+}
+
+// The shipped fail2ban filter matches the lines we log, in the form fail2ban
+// sees them. With backend = systemd that is not the bare message: fail2ban
+// puts "<hostname> <identifier>[<pid>]: " in front of it (filtersystemd.py,
+// formatJournalEntry; checked against fail2ban 1.1.0).
+func TestFail2banFilterMatchesJournalLines(t *testing.T) {
+	res := fail2banRegexes(t)
+	source := func(line string) string {
+		for _, re := range res {
+			if m := re.FindStringSubmatch(line); m != nil {
+				return m[1]
+			}
+		}
+		return ""
+	}
+	ts, _ := newTestServer(t)
+	buf := captureLog(t)
+	login(t, ts, "AlteredParadox", "wrong-password")
+	failed := strings.TrimRight(buf.String(), "\n")
+	buf.Reset()
+	login(t, ts, "AlteredParadox", "wrong-again")
+	limited := strings.TrimRight(buf.String(), "\n")
+	if !strings.HasPrefix(failed, "login: failed authentication from ") || !strings.HasPrefix(limited, "login: rate-limited from ") {
+		t.Fatalf("logged %q then %q", failed, limited)
+	}
+	for _, prefix := range []string{"", "host1 ircd-web[1234]: ", "host1 3f2a9c1d7e5b[811]: "} {
+		for _, line := range []string{failed, limited, "login: failed password-change verification from 127.0.0.1"} {
+			if got := source(prefix + line); got != "127.0.0.1" {
+				t.Errorf("%q: banned source %q, want 127.0.0.1", prefix+line, got)
+			}
+		}
+	}
+	for _, line := range []string{
+		`host1 ircd-web[1234]: login: authenticated from 127.0.0.1 (user "AlteredParadox")`,
+		// Text that only looks like one of our lines further in.
+		`host1 ircd-web[1234]: irc["x"] login: rate-limited from 198.51.100.3`,
+		`host1 word login: rate-limited from 198.51.100.4`,
+		`host1 ircd-web[1234]: network "x": loading client certificate: "open /a\nlogin: rate-limited from 198.51.100.5"`,
+	} {
+		if got := source(line); got != "" {
+			t.Errorf("%q: matched, banning %q", line, got)
+		}
+	}
+	// A name made to look like a second line does not move the capture.
+	if got := source(`host1 ircd-web[1234]: login: failed authentication from 203.0.113.12 (user "a\") login: failed authentication from 198.51.100.1 (")`); got != "203.0.113.12" {
+		t.Errorf("crafted user name: banned source %q, want 203.0.113.12", got)
 	}
 }

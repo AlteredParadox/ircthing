@@ -294,10 +294,19 @@ func (h *Hub) claimHistoryOf(network, folded string, kinds []histKind) (kind his
 	return 0, "", false
 }
 
+// maxHistoryTargetBytes is the longest target history is asked for: the
+// store's limit on a buffer name (maxStoredFieldBytes there).
+const maxHistoryTargetBytes = 512
+
 // sendHistory records a request's kind and enqueues it as ONE step, so the
 // FIFO order is the wire order whichever goroutine sends. It reports whether
 // the request went out; if not, nothing stays recorded.
 func (h *Hub) sendHistory(c Conn, target string, kind histKind, send func() bool) bool {
+	// No buffer has a name this long (the store keeps at most this much of
+	// one), so there is nowhere the reply could go.
+	if len(target) > maxHistoryTargetBytes {
+		return false
+	}
 	folded := c.Fold(target)
 	h.histSendMu.Lock()
 	defer h.histSendMu.Unlock()

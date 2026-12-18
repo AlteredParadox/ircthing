@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1585,5 +1586,81 @@ func TestShutdownSendsGoingAwayCloseFrame(t *testing.T) {
 	case <-drained:
 	case <-time.After(5 * time.Second):
 		t.Fatal("DrainSessions did not return after the close handshake")
+	}
+}
+
+// sendCounter is a fakeConn that counts what it is asked to send.
+type sendCounter struct {
+	*fakeConn
+	sent atomic.Int64
+}
+
+func (c *sendCounter) Send(*ircv4.Message) error { c.sent.Add(1); return nil }
+func (c *sendCounter) SendAll(msgs []*ircv4.Message) error {
+	c.sent.Add(int64(len(msgs)))
+	return nil
+}
+
+// Once logout has answered, nothing written to the old socket is acted on —
+// not even a frame that arrives before the server has closed it.
+func TestWSHandlesNothingAfterLogout(t *testing.T) {
+	old := sessionRecheckInterval.Load()
+	sessionRecheckInterval.Store(int64(time.Hour))
+	defer sessionRecheckInterval.Store(old)
+
+	ts, h := newTestServer(t)
+	cookie := sessionCookieOf(t, login(t, ts, "AlteredParadox", "hunter2"))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn := &sendCounter{fakeConn: &fakeConn{ch: make(chan irc.Event, 4), name: "libera", nick: "AlteredParadox"}}
+	go h.Run(ctx, conn)
+
+	header := http.Header{}
+	header.Set("Cookie", cookie.Name+"="+cookie.Value)
+	header.Set("Origin", ts.URL)
+	c, _, err := websocket.Dial(ctx, ts.URL+"/api/ws", &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.CloseNow()
+	frame := func(seq int) []byte {
+		raw, _ := json.Marshal(map[string]any{
+			"v": 1, "type": "send", "seq": seq,
+			"data": map[string]any{"network": "libera", "target": "#go", "text": "hello"},
+		})
+		return raw
+	}
+	// While signed in, a frame is acted on. (Retried: the hub may not have
+	// registered the network yet.)
+	deadline := time.Now().Add(5 * time.Second)
+	for seq := 1; conn.sent.Load() == 0; seq++ {
+		if time.Now().After(deadline) {
+			t.Fatal("no frame was acted on while signed in")
+		}
+		if err := c.Write(ctx, websocket.MessageText, frame(seq)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond) // let any retries still in flight land
+	before := conn.sent.Load()
+
+	req, _ := http.NewRequest("POST", ts.URL+"/api/logout", nil)
+	req.Header.Set("Origin", ts.URL)
+	req.AddCookie(cookie)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	for seq := 1000; seq < 1050; seq++ {
+		if c.Write(ctx, websocket.MessageText, frame(seq)) != nil {
+			break // the server has closed the socket
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if after := conn.sent.Load(); after != before {
+		t.Errorf("%d messages were sent to IRC after logout", after-before)
 	}
 }

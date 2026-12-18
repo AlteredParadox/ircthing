@@ -178,6 +178,11 @@ func (h *Hub) StopNetwork(name string) {
 	delete(h.presence, name)
 	delete(h.motdWanted, name)
 	delete(h.recoveryRows, name)
+	// Connection-scoped state, otherwise cleared when the network next
+	// connects — which a stopped network never does.
+	delete(h.histSync, name)
+	delete(h.renameRedirects, name)
+	delete(h.renamed, name)
 	h.mu.Unlock()
 }
 

@@ -52,6 +52,8 @@ func TestParse(t *testing.T) {
 		{"space in nick", `{"addr": "a:1", "nick": "John Doe"}`, "nick must not contain spaces"},
 		{"space in username", `{"addr": "a:1", "nick": "me", "username": "John Doe"}`, "username must not contain spaces"},
 		{"CRLF in sasl password", `{"addr": "a:1", "nick": "me", "sasl": {"login": "u", "password": "p\r\nx"}}`, "CR, LF, or NUL"},
+		{"newline in cert_file", `{"addr": "a:1", "nick": "me", "sasl": {"mechanism": "EXTERNAL", "cert_file": "/c.pem\nx", "key_file": "/k.pem"}}`, "sasl.cert_file must not contain CR, LF, or NUL"},
+		{"CR in key_file", `{"addr": "a:1", "nick": "me", "sasl": {"mechanism": "EXTERNAL", "cert_file": "/c.pem", "key_file": "/k.pem\rx"}}`, "sasl.key_file must not contain CR, LF, or NUL"},
 		{"EXTERNAL without keypair", `{"addr": "a:1", "nick": "me", "sasl": {"mechanism": "EXTERNAL"}}`, "cert_file and key_file"},
 		{"EXTERNAL missing key", `{"addr": "a:1", "nick": "me", "sasl": {"mechanism": "EXTERNAL", "cert_file": "/c.pem"}}`, "cert_file and key_file"},
 		{"EXTERNAL with keypair", `{"addr": "a:1", "nick": "me", "sasl": {"mechanism": "EXTERNAL", "cert_file": "/c.pem", "key_file": "/k.pem"}}`, ""},
@@ -210,5 +212,26 @@ func TestIRCConfigCertErrorIsOpaque(t *testing.T) {
 	// The operator still gets the detail, server-side only.
 	if !strings.Contains(logged.String(), dir) {
 		t.Errorf("server log lacks the failing path; got:\n%s", logged.String())
+	}
+}
+
+// A path that fails to load is logged on ONE line, whatever bytes are in
+// it. Validate refuses line breaks in the paths; a definition stored before
+// it did may still hold them.
+func TestIRCConfigCertErrorLogsOneLine(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	path := filepath.Join(t.TempDir(), "missing.pem\nsecond line")
+	n := &Network{Name: "x", Addr: "irc.x.net:6697", Nick: "me", SASL: &SASL{Mechanism: "EXTERNAL", CertFile: path, KeyFile: path}}
+	if _, err := n.IRCConfig(); !errors.Is(err, ErrClientCert) {
+		t.Fatalf("IRCConfig() error = %v, want ErrClientCert", err)
+	}
+	if got := strings.Count(logged.String(), "\n"); got != 1 {
+		t.Errorf("logged %d lines, want 1:\n%s", got, logged.String())
+	}
+	if err := n.Validate(); err == nil || !strings.Contains(err.Error(), "must not contain CR, LF, or NUL") {
+		t.Errorf("Validate() = %v, want the path refused", err)
 	}
 }

@@ -146,6 +146,12 @@ func isProgressiveJPEG(b []byte) bool {
 		}
 		i += 2
 		switch {
+		case marker == 0x00:
+			// Not a marker: the decoder reads "\xff\x00" between segments
+			// as stray data and carries on (image/jpeg reader.go, "Treat
+			// \xff\x00 as extraneous data"). This scan reads a header the
+			// way the decoder does, so the two agree on what the file is.
+			continue
 		case marker == 0xC2: // SOF2: progressive
 			return true
 		case marker == 0xDA: // SOS: entropy data begins, no frame header past here

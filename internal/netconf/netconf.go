@@ -259,6 +259,10 @@ func (n *Network) validateFraming() error {
 	if n.SASL != nil {
 		fields["sasl.login"] = n.SASL.Login
 		fields["sasl.password"] = n.SASL.Password
+		// Not sent anywhere, but a path that fails to load is logged, and
+		// a log entry is one line.
+		fields["sasl.cert_file"] = n.SASL.CertFile
+		fields["sasl.key_file"] = n.SASL.KeyFile
 	}
 	for name, v := range fields {
 		if strings.ContainsAny(v, "\r\n\x00") {
@@ -402,7 +406,9 @@ func (n *Network) IRCConfig() (irc.Config, error) {
 			if err != nil {
 				// Full detail (path, OS reason) server-side only; the
 				// caller gets the fixed ErrClientCert — see its doc.
-				log.Printf("network %q: loading client certificate: %v", n.EffectiveName(), err)
+				// Quoted: the error carries the path, and a definition
+				// stored before paths were checked may hold any bytes.
+				log.Printf("network %q: loading client certificate: %q", n.EffectiveName(), err)
 				return irc.Config{}, fmt.Errorf("network %q: %w", n.EffectiveName(), ErrClientCert)
 			}
 			cfg.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}

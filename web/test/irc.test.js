@@ -402,6 +402,20 @@ test("linkify", () => {
 		link: true,
 		text: "https://en.example.org/wiki/Go_(language)",
 	});
+	// Trailing punctuation is not part of the link, however much there is.
+	for (const [text, url] of [
+		["https://example.com/a?!", "https://example.com/a"],
+		["https://example.com/a.,;:!?)]}", "https://example.com/a"],
+		["https://example.com/a)", "https://example.com/a"],
+		["https://example.com/f(x)).", "https://example.com/f(x))"],
+		["https://example.com/f(x).]", "https://example.com/f(x)"],
+		["https://example.com/a" + ".".repeat(5000), "https://example.com/a"],
+		["https://example.com/a" + ")".repeat(5000), "https://example.com/a"],
+	]) {
+		const segs = linkify(text);
+		eq(segs[0], { link: true, text: url });
+		is(segs.map((s) => s.text).join(""), text, "nothing is lost");
+	}
 	// The scheme is case-insensitive (RFC 3986 §3.1); the text stays as typed.
 	eq(linkify("try HTTP://UPPER.example/Path or Https://x.example/"), [
 		{ link: false, text: "try " },
