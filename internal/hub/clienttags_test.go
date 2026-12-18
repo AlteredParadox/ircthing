@@ -288,6 +288,56 @@ func TestChannelContextReplayRefreshesTheChannel(t *testing.T) {
 	}
 }
 
+// A channel's history batch files channel messages, and a private one only
+// through a +channel-context that is honoured and that the stored line
+// keeps. A line addressed to us that turns up in a channel's batch any other
+// way is not filed anywhere: in the channel nothing would mark it private.
+func TestChannelBatchFilesNoUnmarkedPrivateLine(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 8), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#go": {{Nick: "AlteredParadox"}, {Nick: "bot"}}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.Run(ctx, conn)
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+	for _, line := range []string{
+		":srv BATCH +h1 chathistory #go",
+		"@batch=h1;msgid=ch1;time=2026-07-15T00:00:01.000Z :bot!b@h PRIVMSG #go :to the channel",
+		"@batch=h1;msgid=plain1;time=2026-07-15T00:00:02.000Z :bot!b@h PRIVMSG AlteredParadox :to us, no tag",
+		"@batch=h1;msgid=big1;time=2026-07-15T00:00:03.000Z;+channel-context=#go;p=" + strings.Repeat("x", store.MaxMessageBytes) +
+			" :bot!b@h PRIVMSG AlteredParadox :to us, with more tags than are kept",
+		"@batch=h1;msgid=ctx1;time=2026-07-15T00:00:04.000Z;+channel-context=#go :bot!b@h PRIVMSG AlteredParadox :to us, in context",
+		"@batch=h1;msgid=ops1;time=2026-07-15T00:00:05.000Z :bot!b@h PRIVMSG @#go :to the channel's operators",
+		"@batch=h1;msgid=own1;time=2026-07-15T00:00:06.000Z :AlteredParadox!u@h PRIVMSG #go :our own line",
+		":srv BATCH -h1",
+	} {
+		conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Msg: ircv4.MustParseMessage(line), Time: time.Now()}
+	}
+	if got := decode[HistoryChangedData](t, recv(t, s, "history_changed")).Buffer; got != "#go" {
+		t.Fatalf("history_changed for %q, want #go", got)
+	}
+	msgs, err := h.store.Latest(ctx, "libera", "#go", 10)
+	var ids []string
+	for _, m := range msgs {
+		ids = append(ids, m.MsgID)
+	}
+	if got := strings.Join(ids, " "); err != nil || got != "ch1 ctx1 ops1 own1" {
+		t.Fatalf("#go after the batch: %q (err %v), want ch1 ctx1 ops1 own1", got, err)
+	}
+	if h.eventDataFor(msgs[0]).Private || !h.eventDataFor(msgs[1]).Private {
+		t.Errorf("private marks: ch1 %v, ctx1 %v; want false, true", h.eventDataFor(msgs[0]).Private, h.eventDataFor(msgs[1]).Private)
+	}
+	for _, msgid := range []string{"plain1", "big1"} {
+		if row, found, err := h.store.MessageByMsgID(ctx, "libera", msgid); err != nil || found {
+			t.Errorf("%s: stored in %q (found %v, err %v), want it not filed", msgid, row.Target, found, err)
+		}
+	}
+}
+
 // The hub flags private-in-channel rows itself, with the network's own
 // channel types — the browser has neither those nor the status prefixes.
 func TestEventDataMarksPrivateRows(t *testing.T) {

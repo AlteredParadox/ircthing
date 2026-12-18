@@ -1106,6 +1106,14 @@ func replayTarget(m *ircv4.Message, batchTarget string, c Conn) (string, bool) {
 	if t == "" {
 		return "", false
 	}
+	// A channel's history is made of channel messages. A line addressed to
+	// a user is in a channel buffer only when its +channel-context was
+	// honoured (channelContext, which persistBuffer asks first), because
+	// that tag is all that marks the row as private afterwards. One that
+	// turns up in a channel's batch without that is not filed.
+	if c.IsChannel(t) && !c.IsChannel(stripStatusPrefix(m.Param(0), c.StatusPrefixes(), c.IsChannel)) {
+		return "", false
+	}
 	// NOTICEs route by the batch target exactly like PRIVMSG — no re-derivation
 	// from the sender or our current nick. Per draft/chathistory, a TARGET
 	// query replays only messages belonging to that target's conversation, so
