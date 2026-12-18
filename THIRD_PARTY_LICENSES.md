@@ -415,7 +415,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## golang.org/x/crypto@v0.60.0
+## golang.org/x/crypto@v0.61.0
 
 ### LICENSE
 
@@ -478,7 +478,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/image@v0.48.0
+## golang.org/x/image@v0.49.0
 
 ### LICENSE
 
@@ -541,7 +541,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/net@v0.64.0
+## golang.org/x/net@v0.65.0
 
 ### LICENSE
 
@@ -667,7 +667,7 @@ shall terminate as of the date such litigation is filed.
 
 ---
 
-## golang.org/x/term@v0.48.0
+## golang.org/x/term@v0.49.0
 
 ### LICENSE
 
