@@ -28,15 +28,16 @@ const V = 1;
 const STABLE_MS = 5000;
 
 export class Socket {
+	ws = null;
+	seq = 0;
+	backoff = 1000;
+	closed = false;
+	stable = false; // current connection survived STABLE_MS or got a frame
+
 	constructor(url) {
 		this.url = url;
-		this.ws = null;
-		this.seq = 0;
 		this.pending = new Map(); // seq -> {resolve, reject, timer}
 		this.handlers = new Map(); // type -> [fn]
-		this.backoff = 1000;
-		this.closed = false;
-		this.stable = false; // current connection survived STABLE_MS or got a frame
 	}
 
 	// markStable: the current connection is trustworthy — reset reconnect

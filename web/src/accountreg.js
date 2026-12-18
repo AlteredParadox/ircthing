@@ -77,7 +77,8 @@ export function requestOutcome(error) {
 export function registrationSent(state, step, attempt, error) {
 	const outcome = requestOutcome(error);
 	const waiting = state.phase === "sending" || state.phase === "verifying";
-	const back = waiting ? (state.phase === "verifying" ? "verify" : "form") : state.phase;
+	let back = state.phase;
+	if (waiting) back = state.phase === "verifying" ? "verify" : "form";
 	const own = (st) => ({ ...st, pending: step, cred: step === "register" ? attempt : st.cred });
 	if (outcome === "accepted") return own(state);
 	if (outcome === "refused") {
@@ -104,9 +105,11 @@ export function registrationStep(state, ev) {
 	if (ev.result === "failed") {
 		const waiting = state.phase === "sending" || state.phase === "verifying";
 		const registering = state.pending === "register";
+		let phase = state.phase;
+		if (waiting) phase = registering ? "form" : "verify";
 		return {
 			...state,
-			phase: waiting ? (registering ? "form" : "verify") : state.phase,
+			phase,
 			error: (said || "The server refused the request.") + (ev.code ? ` (${ev.code})` : ""),
 			pending: "",
 			cred: registering ? null : state.cred,

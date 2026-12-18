@@ -234,8 +234,8 @@ function fetchThumb(url, net) {
 	if (spent(key)) return { promise: Promise.resolve(null), release() {} }; // budget gate (see fetchPreview)
 	return shared(thumbInflight, key, (signal) =>
 		mediaFetch503("/api/thumb", url, net, signal, key)
-			.then((r) => {
-				if (r.ok) return r.blob().then((b) => ({ blob: b }));
+			.then(async (r) => {
+				if (r.ok) return { blob: await r.blob() };
 				// A real image the server won't inline (too large / undecodable): a
 				// definitive answer, not a failure — cache the sentinel, don't retry.
 				if (r.headers.get("X-Thumb-Unpreviewable")) return { unpreviewable: true };

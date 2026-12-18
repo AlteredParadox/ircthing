@@ -147,7 +147,7 @@ export function reactedBy(nicks, nick, fold = foldFor("")) {
 // toLowerCase, which also folds what IRC treats as distinct ("É"/"é", and
 // the Turkish and Kelvin-sign cases of "i" and "k").
 export function foldFor(casemapping) {
-	const lower = (s) => String(s).replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+	const lower = (s) => String(s).replace(/[A-Z]/g, (c) => String.fromCodePoint(c.codePointAt(0) + 32));
 	if (casemapping === "ascii") return lower;
 	const strict = { "[": "{", "]": "}", "\\": "|" };
 	if (casemapping === "rfc1459-strict") return (s) => lower(s).replace(/[[\]\\]/g, (c) => strict[c]);
@@ -247,7 +247,7 @@ export function reactionBytes(ev) {
 // hasReply is the cheap test the row-height estimator uses: does this raw
 // line carry a reply tag (and so render the one-line reply header)?
 export function hasReply(raw) {
-	if (!raw || raw[0] !== "@") return false;
+	if (raw?.[0] !== "@") return false;
 	const tags = raw.slice(0, raw.indexOf(" "));
 	return tags.includes("+reply=") || tags.includes("+draft/reply=");
 }
@@ -1043,16 +1043,17 @@ export function groupMembers(members) {
 // Slash commands never trigger notifications. Sending the message ends
 // the session silently — the message itself clears remote indicators.
 export class TypingSender {
+	state = "none"; // none | active | paused
+
 	// `shared` is where the time of the last notification lives. Passing one
 	// object per target (see typingClock) to every sender created for that
 	// target keeps the 3s throttle per TARGET, as the spec words it, rather
 	// than per sender: the composer makes a fresh sender on every buffer
 	// switch, and switching away and back must not reset the interval.
-	constructor(send, now = () => Date.now(), shared = { lastSent: 0 }) {
+	constructor(send, now = () => Date.now(), shared) {
 		this.send = send;
 		this.now = now;
-		this.shared = shared;
-		this.state = "none"; // none | active | paused
+		this.shared = shared ?? { lastSent: 0 };
 	}
 
 	throttled() {
