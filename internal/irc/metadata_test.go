@@ -544,4 +544,23 @@ func TestLeavingAChannelAtRosterLimits(t *testing.T) {
 	if len(r.meta) != 0 || len(r.chans) != maxRosterChannels-1 {
 		t.Errorf("left with %d metadata entries in %d channels", len(r.meta), len(r.chans))
 	}
+
+	// Somebody else's departure, listed many times over: they leave once,
+	// and the rest of the line changes nothing.
+	for _, ch := range []string{"#c1", "#c2", "#c3"} {
+		r.chans[r.foldKey(ch)].members["bob"] = Member{Nick: "bob"}
+	}
+	r.meta["bob"] = userMeta{displayName: "Bob"}
+	start = time.Now()
+	feed(t, r,
+		":bob!b@h PART "+strings.TrimSuffix(strings.Repeat("#c1,", 2000), ","),
+		":op!o@h KICK #c2 "+strings.TrimSuffix(strings.Repeat("bob,", 2000), ","))
+	took = time.Since(start)
+	t.Logf("someone else's repeated departure took %v", took)
+	if took > 250*time.Millisecond {
+		t.Errorf("someone else's repeated departure took %v", took)
+	}
+	if _, ok := r.meta["bob"]; !ok {
+		t.Error("metadata dropped for someone still in a channel with us")
+	}
 }

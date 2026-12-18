@@ -492,6 +492,11 @@ func (r *roster) memberLeft(channel, nick string, ours bool) {
 	}
 	if st := r.chans[r.foldKey(channel)]; st != nil {
 		fk := r.foldKey(nick)
+		_, member := st.members[fk]
+		_, pending := st.pending[fk]
+		if !member && !pending {
+			return // not there: nothing changes
+		}
 		st.del(st.members, fk)
 		st.del(st.pending, fk)
 		r.dropMetaIfGone(fk)
