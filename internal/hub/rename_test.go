@@ -848,3 +848,49 @@ func TestRenameMuteDoesNotOutwaitItsNetwork(t *testing.T) {
 		t.Fatal("renameMute still waiting after its network's context ended")
 	}
 }
+
+// The same through the event loop, as an edit of the network meets it: the
+// edit holds the settings lock and stops the network, which cancels the
+// loop's context and waits for the loop to return. A RENAME being handled
+// at that moment must not keep it from returning.
+func TestNetworkStopsWhileARenameWaitsForTheSettingsLock(t *testing.T) {
+	h := newTestHub(t)
+	conn := &fakeConn{
+		ch: make(chan irc.Event, 16), name: "libera", nick: "AlteredParadox",
+		chans: map[string][]irc.Member{"#here": {{Nick: "AlteredParadox"}}},
+	}
+	bg := context.Background()
+	if _, err := h.store.Append(bg, "libera", "#boaring", store.Message{
+		Time: time.UnixMilli(1000), MsgID: "a", Sender: "bob", Command: "PRIVMSG", Raw: ":bob!u@h PRIVMSG #boaring :a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := json.Marshal(FiltersData{Ignores: map[string][]string{}, Mutes: []string{"libera\n#boaring"}})
+	if err := h.store.SetSetting(bg, filtersKey, string(blob)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		h.Run(ctx, conn)
+	}()
+	waitForNetwork(t, h, "libera")
+	s := h.NewSession()
+	defer s.Close()
+
+	h.syncedSettingsMu.Lock() // the edit, from here to the end of the test
+	defer h.syncedSettingsMu.Unlock()
+	conn.ch <- irc.Event{Network: "libera", Kind: irc.EventMessage, Time: time.Now(),
+		Msg: ircv4.MustParseMessage(":op!u@h RENAME #boaring #boring :Typo fix")}
+	// The buffer has moved once this arrives; the mute is what comes next.
+	recv(t, s, "buffer_renamed")
+	time.Sleep(30 * time.Millisecond)
+	cancel() // StopNetwork
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the network's event loop did not stop while the settings lock was held")
+	}
+}
