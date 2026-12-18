@@ -19,6 +19,7 @@ package api
 import (
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // parseHeadMeta must bound the work a hostile page controls: an oversized
@@ -202,6 +203,38 @@ func TestIsImageType(t *testing.T) {
 	for _, ct := range no {
 		if isImageType(ct) {
 			t.Errorf("isImageType(%q) = true", ct)
+		}
+	}
+}
+
+// What extractMeta returns is cached. None of it may be a piece of the
+// fetched document: every field is its own copy, whatever its length.
+func TestExtractMetaCopiesOutOfTheDocument(t *testing.T) {
+	inside := func(doc, s string) bool {
+		if s == "" {
+			return false
+		}
+		start := uintptr(unsafe.Pointer(unsafe.StringData(doc)))
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		return p >= start && p < start+uintptr(len(doc))
+	}
+	pad := "<!-- " + strings.Repeat("x", 64<<10) + " -->"
+	for _, doc := range []string{
+		`<html><head><meta property="og:title" content="Title"><meta property="og:description" content="Description">` +
+			`<meta property="og:site_name" content="ExampleSite"><meta property="og:image" content="https://example.org/i.png">` + pad + `</head></html>`,
+		`<html><head><title>Word</title><meta name="description" content="single">` + pad + `</head></html>`,
+		`<html><head><title>Several words here</title><meta name="description" content="a &amp; b">` +
+			`<meta property="og:image" content="/relative.png">` + pad + `</head></html>`,
+	} {
+		var pv PreviewData
+		extractMeta(doc, "https://example.org/page", &pv)
+		if pv.Title == "" || pv.Description == "" {
+			t.Fatalf("nothing extracted: %+v", pv)
+		}
+		for name, v := range map[string]string{"title": pv.Title, "description": pv.Description, "site name": pv.SiteName, "image": pv.Image} {
+			if inside(doc, v) {
+				t.Errorf("the %s %q points into the document", name, v)
+			}
 		}
 	}
 }

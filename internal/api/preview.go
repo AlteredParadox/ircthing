@@ -325,10 +325,13 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// clip collapses whitespace and bounds s. The result never shares memory
+// with s: s is usually a piece of the fetched document, and what is cached
+// should hold its own few bytes, not a reference into the document.
 func clip(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ") // collapse whitespace/newlines
 	if len(s) <= max {
-		return s
+		return strings.Clone(s)
 	}
 	return strings.TrimSpace(s[:max]) + "…"
 }
